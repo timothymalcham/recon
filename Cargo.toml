@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/recon-core", "crates/recon-cli", "crates/recon-canvas-spike", "crates/recon-codex-spike"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

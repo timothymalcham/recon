@@ -1,0 +1,17 @@
+[package]
+name = "recon-canvas-spike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "recon-canvas-spike"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+# font-kit: without it the macOS backend draws no text. runtime_shaders: compile the Metal
+# shaders at launch, so the build does not need Xcode's separately downloaded Metal Toolchain.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+ttf-parser = "0.25"
