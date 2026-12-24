@@ -1,0 +1,479 @@
+//! TypeScript / JavaScript resolution: module specifiers to files (relative
+//! paths, tsconfig `paths`, workspace packages), then names through import
+//! bindings and re-exports.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use super::*;
+
+const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+
+#[derive(Clone, Copy)]
+enum Bind {
+    /// `import * as ns` or a CommonJS module object.
+    Namespace(i64),
+    Sym(i64),
+}
+
+#[derive(Default)]
+struct TsConfig {
+    /// (prefix, suffix, targets) for each `paths` pattern; targets are repo-relative.
+    paths: Vec<(String, String, Vec<String>)>,
+    base_url: Option<String>,
+}
+
+struct Package {
+    dir: String,
+    entries: Vec<String>,
+}
+
+pub struct JsWorld<'a> {
+    w: &'a World,
+    root: PathBuf,
+    packages: HashMap<String, Package>,
+    tsconfig_cache: RefCell<HashMap<String, Option<Rc<TsConfig>>>>,
+    spec_cache: RefCell<HashMap<(String, String), Option<i64>>>,
+    export_cache: RefCell<HashMap<(i64, String), Option<i64>>>,
+    visible_cache: RefCell<HashMap<i64, Rc<HashSet<i64>>>>,
+}
+
+/// Removes `//` and `/* */` comments and trailing commas so tsconfig files parse
+/// as plain JSON.
+fn strip_jsonc(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1] as char);
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+            out.push('"');
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        } else if c == b',' {
+            let next = b[i + 1..].iter().find(|x| !x.is_ascii_whitespace());
+            if !matches!(next, Some(b'}') | Some(b']')) {
+                out.push(',');
+            }
+        } else if c.is_ascii() {
+            out.push(c as char);
+        } else {
+            // Non-ASCII outside strings does not occur in valid JSON; skip it.
+        }
+        i += 1;
+    }
+    out
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok().or_else(|| serde_json::from_str(&strip_jsonc(&text)).ok())
+}
+
+impl<'a> JsWorld<'a> {
+    pub fn build(w: &'a World, root: &Path) -> JsWorld<'a> {
+        // Workspace packages: every ancestor directory of a JS file that has a
+        // package.json with a name.
+        let mut dirs: HashSet<&str> = HashSet::new();
+        for f in w.files.values().filter(|f| f.lang.family() == Family::Js) {
+            let mut d = dir_of(&f.path);
+            while dirs.insert(d) && !d.is_empty() {
+                d = dir_of(d);
+            }
+        }
+        let mut packages = HashMap::new();
+        for dir in dirs {
+            let Some(json) = read_json(&root.join(dir).join("package.json")) else { continue };
+            let Some(name) = json.get("name").and_then(|n| n.as_str()) else { continue };
+            let mut entries = Vec::new();
+            for key in ["source", "types", "module", "main"] {
+                if let Some(v) = json.get(key).and_then(|v| v.as_str()) {
+                    entries.push(v.trim_start_matches("./").to_string());
+                }
+            }
+            packages.insert(name.to_string(), Package { dir: dir.to_string(), entries });
+        }
+        JsWorld {
+            w,
+            root: root.to_path_buf(),
+            packages,
+            tsconfig_cache: RefCell::new(HashMap::new()),
+            spec_cache: RefCell::new(HashMap::new()),
+            export_cache: RefCell::new(HashMap::new()),
+            visible_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A repo-relative path with or without an extension → an indexed file.
+    fn try_file(&self, base: &str) -> Option<i64> {
+        let base = norm_path(base)?;
+        if let Some(&f) = self.w.by_path.get(&base) {
+            return Some(f);
+        }
+        // TypeScript sources are imported with the extension of their output.
+        let stem = [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|e| base.strip_suffix(e)).unwrap_or(&base);
+        for ext in EXTS {
+            if let Some(&f) = self.w.by_path.get(&format!("{stem}.{ext}")) {
+                return Some(f);
+            }
+        }
+        for ext in EXTS {
+            if let Some(&f) = self.w.by_path.get(&format!("{base}/index.{ext}")) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// The nearest tsconfig.json or jsconfig.json at or above `dir`.
+    fn tsconfig(&self, dir: &str) -> Option<Rc<TsConfig>> {
+        if let Some(hit) = self.tsconfig_cache.borrow().get(dir) {
+            return hit.clone();
+        }
+        let mut found = None;
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            if let Some(cfg) = self.load_tsconfig(&join_path(dir, name), 0) {
+                found = Some(Rc::new(cfg));
+                break;
+            }
+        }
+        if found.is_none() && !dir.is_empty() {
+            found = self.tsconfig(dir_of(dir));
+        }
+        self.tsconfig_cache.borrow_mut().insert(dir.to_string(), found.clone());
+        found
+    }
+
+    fn load_tsconfig(&self, rel: &str, depth: u8) -> Option<TsConfig> {
+        let json = read_json(&self.root.join(rel))?;
+        let dir = dir_of(rel);
+        let mut cfg = TsConfig::default();
+        if depth < 4 {
+            if let Some(ext) = json.get("extends").and_then(|e| e.as_str()) {
+                if ext.starts_with('.') {
+                    let mut target = join_path(dir, ext);
+                    if !target.ends_with(".json") {
+                        target.push_str(".json");
+                    }
+                    if let Some(parent) = norm_path(&target).and_then(|t| self.load_tsconfig(&t, depth + 1)) {
+                        cfg = parent;
+                    }
+                }
+            }
+        }
+        let opts = json.get("compilerOptions");
+        let base = opts.and_then(|o| o.get("baseUrl")).and_then(|b| b.as_str());
+        if let Some(b) = base {
+            cfg.base_url = norm_path(&join_path(dir, b));
+        }
+        if let Some(paths) = opts.and_then(|o| o.get("paths")).and_then(|p| p.as_object()) {
+            let anchor = base.and_then(|b| norm_path(&join_path(dir, b))).unwrap_or_else(|| dir.to_string());
+            cfg.paths.clear();
+            for (pattern, targets) in paths {
+                let (prefix, suffix) = pattern.split_once('*').unwrap_or((pattern, "\0"));
+                let targets = targets
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| join_path(&anchor, t)).collect())
+                    .unwrap_or_default();
+                cfg.paths.push((prefix.to_string(), suffix.to_string(), targets));
+            }
+            // Longest prefix wins, as in TypeScript.
+            cfg.paths.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        }
+        Some(cfg)
+    }
+
+    fn resolve_spec(&self, from_file: i64, spec: &str) -> Option<i64> {
+        let dir = dir_of(&self.w.files[&from_file].path);
+        let key = (dir.to_string(), spec.to_string());
+        if let Some(hit) = self.spec_cache.borrow().get(&key) {
+            return *hit;
+        }
+        let res = self.resolve_spec_uncached(dir, spec);
+        self.spec_cache.borrow_mut().insert(key, res);
+        res
+    }
+
+    fn resolve_spec_uncached(&self, dir: &str, spec: &str) -> Option<i64> {
+        if spec.starts_with('.') {
+            return self.try_file(&join_path(dir, spec));
+        }
+        if let Some(cfg) = self.tsconfig(dir) {
+            for (prefix, suffix, targets) in &cfg.paths {
+                let star = if suffix == "\0" {
+                    if spec == prefix { Some("") } else { None }
+                } else {
+                    spec.strip_prefix(prefix.as_str()).and_then(|r| r.strip_suffix(suffix.as_str()))
+                };
+                let Some(star) = star else { continue };
+                for t in targets {
+                    if let Some(f) = self.try_file(&t.replace('*', star)) {
+                        return Some(f);
+                    }
+                }
+            }
+            if let Some(base) = &cfg.base_url {
+                if let Some(f) = self.try_file(&join_path(base, spec)) {
+                    return Some(f);
+                }
+            }
+        }
+        // Workspace package: longest package name that prefixes the specifier.
+        let mut name = spec;
+        loop {
+            if let Some(pkg) = self.packages.get(name) {
+                let sub = spec[name.len()..].trim_start_matches('/');
+                if sub.is_empty() {
+                    for e in &pkg.entries {
+                        let src = e.replacen("dist/", "src/", 1).replacen("lib/", "src/", 1).replacen("build/", "src/", 1);
+                        for cand in [src.as_str(), e.as_str()] {
+                            if let Some(f) = self.try_file(&join_path(&pkg.dir, cand)) {
+                                return Some(f);
+                            }
+                        }
+                    }
+                    for cand in ["src/index", "index", "src/main", "lib/index"] {
+                        if let Some(f) = self.try_file(&join_path(&pkg.dir, cand)) {
+                            return Some(f);
+                        }
+                    }
+                } else {
+                    for base in ["", "src"] {
+                        if let Some(f) = self.try_file(&join_path(&join_path(&pkg.dir, base), sub)) {
+                            return Some(f);
+                        }
+                    }
+                }
+                return None;
+            }
+            match name.rfind('/') {
+                Some(i) => name = &name[..i],
+                None => break,
+            }
+        }
+        // Conventional root aliases when no tsconfig declares them.
+        if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
+            let mut d = dir;
+            loop {
+                for base in ["src", ""] {
+                    if let Some(f) = self.try_file(&join_path(&join_path(d, base), rest)) {
+                        return Some(f);
+                    }
+                }
+                if d.is_empty() {
+                    break;
+                }
+                d = dir_of(d);
+            }
+        }
+        None
+    }
+
+    /// The symbol a file exports under `name`, following re-exports.
+    fn resolve_export(&self, file: i64, name: &str, depth: u8) -> Option<i64> {
+        if depth > 8 {
+            return None;
+        }
+        let key = (file, name.to_string());
+        if let Some(hit) = self.export_cache.borrow().get(&key) {
+            return *hit;
+        }
+        self.export_cache.borrow_mut().insert(key.clone(), None);
+        let res = self.resolve_export_uncached(file, name, depth);
+        self.export_cache.borrow_mut().insert(key, res);
+        res
+    }
+
+    fn resolve_export_uncached(&self, file: i64, name: &str, depth: u8) -> Option<i64> {
+        let w = self.w;
+        if let Some(top) = w.top.get(&file) {
+            if name == "default" {
+                let hit = top.values().flatten().find(|id| w.syms[id].flags & F_DEFAULT != 0);
+                if let Some(&id) = hit {
+                    return Some(id);
+                }
+            } else if let Some(&id) = top.get(name).and_then(|v| v.iter().find(|id| w.syms[id].flags & F_EXPORTED != 0)) {
+                return Some(id);
+            }
+        }
+        let imports = w.imports.get(&file).map(|v| v.as_slice()).unwrap_or(&[]);
+        for imp in imports.iter().filter(|i| i.flags & I_REEXPORT != 0) {
+            if imp.module.is_empty() {
+                // `export { local as name }` or `export default local`.
+                if imp.alias == name {
+                    if let Some(id) = w.top_sym(file, &imp.name) {
+                        return Some(id);
+                    }
+                    if let Some(Bind::Sym(id)) = self.binding(file, &imp.name, depth + 1) {
+                        return Some(id);
+                    }
+                }
+                continue;
+            }
+            if imp.name == "*" {
+                if imp.alias.is_empty() && name != "default" {
+                    if let Some(f) = self.resolve_spec(file, &imp.module) {
+                        if let Some(id) = self.resolve_export(f, name, depth + 1) {
+                            return Some(id);
+                        }
+                    }
+                }
+            } else if imp.alias == name {
+                if let Some(f) = self.resolve_spec(file, &imp.module) {
+                    if let Some(id) = self.resolve_export(f, &imp.name, depth + 1) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        // CommonJS and loosely-exported files: accept an unexported top-level name.
+        if name != "default" { w.top_sym(file, name) } else { None }
+    }
+
+    /// What a locally bound import name refers to.
+    fn binding(&self, file: i64, local: &str, depth: u8) -> Option<Bind> {
+        let imports = self.w.imports.get(&file)?;
+        for imp in imports.iter().filter(|i| i.alias == local && i.flags & I_REEXPORT == 0 && !i.module.is_empty()) {
+            let Some(f) = self.resolve_spec(file, &imp.module) else { continue };
+            return match imp.name.as_str() {
+                "*" => Some(Bind::Namespace(f)),
+                "default" => Some(self.resolve_export(f, "default", depth).map(Bind::Sym).unwrap_or(Bind::Namespace(f))),
+                n => self.resolve_export(f, n, depth).map(Bind::Sym),
+            };
+        }
+        None
+    }
+
+    pub fn import_file(&self, file: i64, imp: &ImportRow) -> Option<i64> {
+        if imp.module.is_empty() { None } else { self.resolve_spec(file, &imp.module) }
+    }
+
+    /// A bare name: nested declaration, file-level declaration, or import.
+    fn in_scope(&self, from: Option<i64>, file: i64, name: &str) -> Option<Bind> {
+        self.w
+            .nested(from, name)
+            .or_else(|| self.w.top_sym(file, name))
+            .map(Bind::Sym)
+            .or_else(|| self.binding(file, name, 0))
+    }
+
+    fn bases(&self, class: i64) -> Vec<i64> {
+        let s = &self.w.syms[&class];
+        let Some(list) = self.w.extends.get(&class) else { return Vec::new() };
+        list.iter()
+            .filter(|(qual, _)| qual.is_empty())
+            .filter_map(|(_, name)| match self.in_scope(s.parent, s.file, name)? {
+                Bind::Sym(id) if id != class => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find_member(&self, class: i64, name: &str, depth: u8) -> Option<i64> {
+        if depth > 8 {
+            return None;
+        }
+        self.w.child(class, name).or_else(|| self.bases(class).into_iter().find_map(|b| self.find_member(b, name, depth + 1)))
+    }
+
+    fn visible(&self, file: i64) -> Rc<HashSet<i64>> {
+        if let Some(hit) = self.visible_cache.borrow().get(&file) {
+            return hit.clone();
+        }
+        let mut set = HashSet::new();
+        if let Some(top) = self.w.top.get(&file) {
+            set.extend(top.values().flatten().copied());
+        }
+        for imp in self.w.imports.get(&file).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if let Some(Bind::Sym(id)) = self.binding(file, &imp.alias, 0) {
+                set.insert(id);
+            }
+        }
+        let set = Rc::new(set);
+        self.visible_cache.borrow_mut().insert(file, set.clone());
+        set
+    }
+
+    fn by_name(&self, r: &RefRow) -> Outcome {
+        if r.kind != RefKind::Method {
+            return Outcome::External;
+        }
+        let visible = self.visible(r.file);
+        let owner_of = |m: i64| self.w.syms[&m].parent.unwrap_or(m);
+        self.w.by_name(Family::Js, &r.name, &|_| true, &owner_of, &|o| visible.contains(&o))
+    }
+
+    pub fn resolve_ref(&self, r: &RefRow) -> Outcome {
+        let w = self.w;
+        if r.qual.is_empty() {
+            if r.kind == RefKind::Method {
+                return self.by_name(r);
+            }
+            return match self.in_scope(r.from, r.file, &r.name) {
+                Some(Bind::Sym(id)) => Outcome::Edge(id, Prov::Resolved),
+                Some(Bind::Namespace(_)) => Outcome::Skip,
+                None => Outcome::External,
+            };
+        }
+        let class = w.enclosing(r.from, |k| k == SymKind::Class);
+        let qual = r.qual.trim_end_matches('?');
+        match qual {
+            "this" => match class.and_then(|c| self.find_member(c, &r.name, 0)) {
+                Some(m) => Outcome::Edge(m, Prov::SelfType),
+                None => self.by_name(r),
+            },
+            "super" => {
+                let hit = class.and_then(|c| self.bases(c).into_iter().find_map(|b| self.find_member(b, &r.name, 0)));
+                match hit {
+                    Some(m) => Outcome::Edge(m, Prov::SelfType),
+                    None => self.by_name(r),
+                }
+            }
+            q if !q.contains('.') => match self.in_scope(r.from, r.file, q) {
+                Some(Bind::Namespace(f)) => match self.resolve_export(f, &r.name, 0) {
+                    Some(id) => Outcome::Edge(id, Prov::Resolved),
+                    None => Outcome::External,
+                },
+                Some(Bind::Sym(id)) => {
+                    let s = &w.syms[&id];
+                    if matches!(s.kind, SymKind::Class | SymKind::Module | SymKind::Enum) {
+                        match self.find_member(id, &r.name, 0) {
+                            Some(m) => Outcome::Edge(m, Prov::Resolved),
+                            None => Outcome::Edge(id, Prov::TypeLevel),
+                        }
+                    } else if s.file != r.file {
+                        // A member of an imported value (`api.fetchUser()`): the
+                        // dependency on the value is certain, the member is not.
+                        Outcome::Edge(id, Prov::TypeLevel)
+                    } else {
+                        self.by_name(r)
+                    }
+                }
+                None => self.by_name(r),
+            },
+            _ => self.by_name(r),
+        }
+    }
+}
