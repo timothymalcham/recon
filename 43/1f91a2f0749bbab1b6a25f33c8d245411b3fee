@@ -1,0 +1,53 @@
+crates/recon-canvas-spike/src/outline.rs
+  s_31df2e058c7e79::t_cb21fef8167ea7 1-141
+crates/recon-canvas-spike/src/canvas.rs
+  s_31df2e058c7e79::t_d92e59ef1b8b3b 176-177,261,424,735,737-754,756-762,764,766-768,772-782,784,792-824,826-829,831-835,837-840,844,846-876,878-902,904,1229-1232
+  s_31df2e058c7e79::t_a818b8357cb8b4 425,427-431,433-437,1270-1279,1285-1288,1294-1295,1297,1303
+  s_31df2e058c7e79::t_a3357cfd468d21 1012
+  s_31df2e058c7e79::t_90e67047459fb5 140,178,260,262,911-929,1188-1190,1302
+  s_31df2e058c7e79::t_00952608cc0b35 1289-1293
+  s_31df2e058c7e79::t_b3ab7a59a965f7 134-135,609-612,663,666,934
+  s_31df2e058c7e79::t_4f6d2976c948af 426,432
+  s_31df2e058c7e79::t_3f57fddbecfdd4 1-133,136-139,141-175,179-259,263-423,438-608,613-662,664-665,667-734,736,755,763,765,769-771,783,785-791,825,830,836,841-843,845,877,903,905-910,930-933,935-1011,1013-1187,1191-1228,1233-1269,1280-1284,1296,1298-1301,1304-1427
+crates/recon-canvas-spike/src/main.rs
+  s_31df2e058c7e79::t_b2f489a037ccf8 1-13,15-21,29-32,35-37
+  s_31df2e058c7e79::t_922b0794ae877a 14
+  s_31df2e058c7e79::t_a3357cfd468d21 33-34
+  s_31df2e058c7e79::t_86c2083d204029 22-28
+Cargo.toml
+  s_56f6d0e466a12a::t_8b7c8e11513e52 1-2,4-14
+  s_56f6d0e466a12a::t_9252b0fa0e4f4b 3
+crates/recon-canvas-spike/src/scene.rs
+  s_31df2e058c7e79::t_66aad7d796c819 208-209,324-325,333-334,348-352,357-358,361-364,366-367,372-378,381-393,412-421
+  s_31df2e058c7e79::t_a42789d7a1017e 1-207,210-323,326-332,335-347,353-356,359-360,365,368-371,379-380,394-411,422-452
+crates/recon-canvas-spike/Cargo.toml
+  s_31df2e058c7e79::t_619f8dae266b13 1-13
+  s_31df2e058c7e79::t_9c170b86211fbe 17
+  s_31df2e058c7e79::t_7542ddd71a4afe 14-16
+Cargo.lock
+  s_56f6d0e466a12a::t_dd40512184f207 1-6358
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "431f91a2f0749bbab1b6a25f33c8d245411b3fee",
+  "prompts": {},
+  "sessions": {
+    "s_31df2e058c7e79": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4593f424-c9ec-4ac8-b811-cdc21f30943d",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    },
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
