@@ -107,6 +107,46 @@ fn rust_follows_modules_declared_types_and_return_types() {
 }
 
 #[test]
+fn a_place_is_found_by_line_path_name_or_directory() {
+    let r = build(
+        "place",
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo-app\"\n"),
+            ("src/lib.rs", "pub mod store;\n"),
+            (
+                "src/store.rs",
+                "pub struct Store;\n\
+                 impl Store {\n  pub fn open() -> Option<Store> { None }\n\
+                 pub fn save(&self) {\n    helper();\n  }\n}\n\
+                 pub fn helper() {}\n",
+            ),
+        ],
+    );
+    let place = |what: &str| query::place(&r.store, what);
+    // A line is placed in the function around it, not the impl block or the file.
+    let by_line = place("src/store.rs:5").unwrap();
+    assert_eq!((by_line.name.as_str(), by_line.path.as_str(), by_line.line), ("Store::save", "src/store.rs", 5));
+    assert!(by_line.sym.is_some() && by_line.file.is_some());
+    assert_eq!(place("src/store.rs:4-6").unwrap().sym, by_line.sym);
+    // A name finds where the thing is defined; backticks from an answer are ignored.
+    let by_name = place("`Store::save`").unwrap();
+    assert_eq!((by_name.sym, by_name.line), (by_line.sym, 4));
+    assert_eq!(place("helper").unwrap().line, 8);
+    // A module path, as a model tends to write one.
+    assert_eq!(place("store::helper").unwrap().line, 8);
+    assert!(place("api::helper").is_err());
+    // A file, and a line of one outside every symbol.
+    let file = place("src/store.rs").unwrap();
+    assert_eq!((file.name.as_str(), file.sym, file.line), ("store.rs", None, 0));
+    assert_eq!(file.file, by_line.file);
+    // A directory that holds indexed files has no file of its own.
+    let dir = place("src/").unwrap();
+    assert_eq!((dir.path.as_str(), dir.file, dir.sym), ("src", None, None));
+    assert!(place("src/nothing.rs:3").is_err());
+    assert!(place("no_such_thing").is_err());
+}
+
+#[test]
 fn python_follows_imports_reexports_and_base_classes() {
     let r = build(
         "python",
@@ -187,6 +227,60 @@ fn typescript_follows_aliases_reexports_and_jsx() {
     // JSX use of a default export re-exported under a name.
     assert_eq!(r.edge("App", "", "Button"), Some(RESOLVED));
     assert!(r.file_dep("src/app.tsx", "src/lib/math.ts"));
+}
+
+/// A function called through `bind`, `call` or `apply` is still called.
+#[test]
+fn typescript_follows_bind_call_and_apply() {
+    let r = build(
+        "ts-bind",
+        &[
+            ("src/work.ts", "export function handler(this: unknown, input: string) {\n  return input;\n}\n\nexport function other() {}\n"),
+            (
+                "src/service.ts",
+                "import { handler, other } from './work';\n\n\
+                 export class Service {\n  create(input: string) {\n    return handler.bind(this)(input);\n  }\n\
+                 \x20 again(input: string) {\n    return handler.call(this, input);\n  }\n\
+                 \x20 none(items: string[]) {\n    return items.map(String).join();\n  }\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(r.edge("create", "", "handler"), Some(RESOLVED));
+    assert_eq!(r.edge("again", "", "handler"), Some(RESOLVED));
+    assert_eq!(r.edge("none", "", "other"), None);
+
+    // A method wrapped as it is assigned to a field is still a method: it
+    // can be called, and it calls what it wraps.
+    let w = build(
+        "ts-wrapped",
+        &[(
+            "src/avail.ts",
+            "function traced<T>(f: T, name: string): T {\n  return f;\n}\n\n\
+             export class Avail {\n  async _forUsers(ids: number[]) {\n    return ids;\n  }\n\n\
+             \x20 forUsers = traced(this._forUsers.bind(this), \"forUsers\");\n}\n\n\
+             export class Slots {\n  constructor(private deps: { avail: Avail }) {}\n\n\
+             \x20 list() {\n    return this.deps.avail.forUsers([1]);\n  }\n}\n",
+        )],
+    );
+    // The same at the top of a file: `export const save = traced(_save)`.
+    let m = build(
+        "ts-wrapped-const",
+        &[
+            (
+                "src/save.ts",
+                "function traced<T>(f: T, name: string): T {\n  return f;\n}\n\n\
+                 const _save = async (id: number) => {\n  return id;\n};\n\n\
+                 export const save = traced(_save, \"save\");\n\nconst limits = { max: 3 };\nexport const app = traced(limits, \"app\");\n",
+            ),
+            ("src/use.ts", "import { save } from './save';\n\nexport function book() {\n  return save(1);\n}\n"),
+        ],
+    );
+    assert_eq!(m.edge("book", "", "save"), Some(RESOLVED));
+    assert_eq!(m.edge("save", "", "_save"), Some(RESOLVED));
+    assert_eq!(m.edge("app", "", "limits"), None);
+
+    assert_eq!(w.edge("forUsers", "Avail", "_forUsers"), Some(SELF_TYPE));
+    assert!(w.edge("list", "Avail", "forUsers").is_some());
 }
 
 /// `const x = new Thing(); x.go()` is followed to `Thing.go`.
@@ -273,6 +367,21 @@ fn trace_and_read_are_capped() {
     assert!(tree.contains("\n  middle  src/lib.rs:2\n    bottom  src/lib.rs:3\n      leaf  src/lib.rs:4\n"), "{tree}");
     let shallow = query::trace(&r.store, "top", 1, 500).unwrap();
     assert!(shallow.contains("middle") && !shallow.contains("bottom"), "{shallow}");
+
+    // A function that calls more than eight others names the rest.
+    let calls: String = (1..=12).map(|n| format!("step{n}(); ")).collect();
+    let defs: String = (1..=12).map(|n| format!("fn step{n}() {{}}\n")).collect();
+    let wide = build("trace-wide", &[("Cargo.toml", "[package]\nname = \"wide\"\n"), ("src/lib.rs", &format!("pub fn all() {{ {calls} }}\n{defs}"))]);
+    let tree = query::trace(&wide.store, "all", 4, 500).unwrap();
+    assert!(tree.contains("\n  step8  src/lib.rs:9\n"), "{tree}");
+    assert!(tree.contains("(then calls, in order: step9, step10, step11, step12)"), "{tree}");
+    // Methods of one type that follow one another are named under it once.
+    let calls: String = (1..=11).map(|n| format!("b.with{n}(); ")).collect();
+    let defs: String = (1..=11).map(|n| format!("    pub fn with{n}(&self) {{}}\n")).collect();
+    let src = format!("pub struct B;\nimpl B {{\n{defs}}}\npub fn make(b: &B) {{ {calls} done(); }}\nfn done() {{}}\n");
+    let grouped = build("trace-grouped", &[("Cargo.toml", "[package]\nname = \"grouped\"\n"), ("src/lib.rs", &src)]);
+    let tree = query::trace(&grouped.store, "make", 4, 500).unwrap();
+    assert!(tree.contains("(then calls, in order: B::{with9, with10, with11}, done)"), "{tree}");
 
     // A symbol is read by name, and a read never returns more lines than its cap.
     let whole = query::read(&r.store, &r.root, "long", 60).unwrap();

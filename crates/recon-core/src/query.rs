@@ -141,7 +141,9 @@ struct Named {
 }
 
 /// Symbols called `target` (`name`, `Type::method` or `Type.method`), code
-/// that ships before tests. Impl blocks are never returned.
+/// that ships before tests. Impl blocks are never returned. When nothing is
+/// owned by the first part, it is taken as a module: `flags::parse` finds
+/// the free `parse` in a file or folder called `flags`.
 fn named(store: &Store, target: &str, functions_only: bool) -> Result<Vec<Named>> {
     let (owner, member) = match target.rsplit_once("::").or_else(|| target.rsplit_once('.')) {
         Some((o, m)) => (Some(o), m),
@@ -153,6 +155,8 @@ fn named(store: &Store, target: &str, functions_only: bool) -> Result<Vec<Named>
          WHERE s.id = ?1",
     )?;
     let mut out: Vec<(bool, Named)> = Vec::new();
+    let mut in_module: Vec<(bool, Named)> = Vec::new();
+    let module = owner.map(|o| o.rsplit("::").next().unwrap_or(o));
     for id in store.ids_named(member)? {
         let (n, kind, test) = stmt.query_row([id], |r| {
             let n = Named { id, owner: r.get(0)?, path: r.get(1)?, start: r.get(2)?, end: r.get(3)? };
@@ -161,7 +165,15 @@ fn named(store: &Store, target: &str, functions_only: bool) -> Result<Vec<Named>
         let wanted = if functions_only { matches!(kind, 2 | 3) } else { kind != SymKind::Impl as u8 };
         if wanted && owner.is_none_or(|o| n.owner == o) {
             out.push((test, n));
+        } else if wanted
+            && n.owner.is_empty()
+            && module.is_some_and(|m| n.path.split('/').any(|part| part == m || part.split('.').next() == Some(m)))
+        {
+            in_module.push((test, n));
         }
+    }
+    if out.is_empty() {
+        out = in_module;
     }
     out.sort_by(|a, b| (a.0, &a.1.path, a.1.start).cmp(&(b.0, &b.1.path, b.1.start)));
     Ok(out.into_iter().map(|(_, n)| n).collect())
@@ -261,8 +273,14 @@ pub fn read(store: &Store, root: &std::path::Path, target: &str, max_lines: usiz
 /// The call tree below one symbol, as an indented list. Goes as deep as
 /// `max_depth` allows while the text stays within `budget` tokens, so the answer
 /// to "what happens after X is called" arrives in one piece.
+///
+/// Each function shows its first eight callees and then names the rest,
+/// since a function that does everything calls far more than eight and the
+/// one that matters may be the sixtieth. Those names are outside `budget`:
+/// at most `ALSO_CHARS` more, spent on the traced function first.
 pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Result<String> {
     const PER_NODE: usize = 8;
+    const ALSO_CHARS: usize = 2_400;
     let c = &store.conn;
     let Some(root) = named(store, name, true)?.into_iter().next() else {
         return Err(anyhow!("no function named {name}"));
@@ -286,12 +304,21 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
 
+    /// How many characters of names may still be spent on callees past the
+    /// eighth: the traced function's own first, then the ones below it.
+    struct Also {
+        on: bool,
+        root: usize,
+        deep: usize,
+    }
+
     fn walk(
         id: i64,
         indent: usize,
         depth_left: usize,
         callees: &dyn Fn(i64) -> Result<Vec<(i64, String, u8)>>,
         seen: &mut std::collections::HashSet<i64>,
+        also: &mut Also,
         out: &mut String,
     ) -> Result<()> {
         if depth_left == 0 {
@@ -303,11 +330,49 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
             let note = if again { " (shown above)" } else { "" };
             out.push_str(&format!("{}{label}{}{note}\n", "  ".repeat(indent), prov_mark(*prov)));
             if !again {
-                walk(*kid, indent + 1, depth_left - 1, callees, seen, out)?;
+                walk(*kid, indent + 1, depth_left - 1, callees, seen, also, out)?;
             }
         }
         if kids.len() > PER_NODE {
-            out.push_str(&format!("{}(+{} more)\n", "  ".repeat(indent), kids.len() - PER_NODE));
+            let mut names = String::new();
+            let mut listed = 0;
+            if also.on {
+                let room = if indent == 1 { &mut also.root } else { &mut also.deep };
+                // Methods of one type that follow one another share its
+                // name: `Builder::{with_a, with_b}`.
+                let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+                for (_, label, _) in kids.iter().skip(PER_NODE) {
+                    let name = label.split("  ").next().unwrap_or(label);
+                    let (owner, member) = name.rsplit_once("::").unwrap_or(("", name));
+                    let joins = !owner.is_empty() && groups.last().is_some_and(|g| g.0 == owner);
+                    let cost = if joins { member.len() + 2 } else { name.len() + 4 };
+                    if cost > *room {
+                        break;
+                    }
+                    match groups.last_mut() {
+                        Some(group) if joins => group.1.push(member),
+                        _ => groups.push((owner, vec![member])),
+                    }
+                    *room -= cost;
+                    listed += 1;
+                }
+                let parts: Vec<String> = groups
+                    .iter()
+                    .map(|(owner, members)| match (owner.is_empty(), members.len()) {
+                        (true, _) => members[0].to_string(),
+                        (false, 1) => format!("{owner}::{}", members[0]),
+                        _ => format!("{owner}::{{{}}}", members.join(", ")),
+                    })
+                    .collect();
+                names = parts.join(", ");
+            }
+            let left = kids.len() - PER_NODE - listed;
+            let pad = "  ".repeat(indent);
+            match (listed, left) {
+                (0, _) => out.push_str(&format!("{pad}(+{left} more)\n")),
+                (_, 0) => out.push_str(&format!("{pad}(then calls, in order: {names})\n")),
+                _ => out.push_str(&format!("{pad}(then calls, in order: {names}, +{left} more)\n")),
+            }
         }
         Ok(())
     }
@@ -316,12 +381,14 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
         let full = if root.owner.is_empty() { member.to_string() } else { format!("{}::{member}", root.owner) };
         format!("{full}  {}:{}\n", root.path, root.start)
     };
+    // How deep to go is settled with the remainders as bare counts, so that
+    // naming them never costs a level of the tree.
     let mut best = head.clone();
     let mut shown = 0;
     for depth in 1..=max_depth {
         let mut out = head.clone();
         let mut seen = std::collections::HashSet::from([root.id]);
-        walk(root.id, 1, depth, &callees, &mut seen, &mut out)?;
+        walk(root.id, 1, depth, &callees, &mut seen, &mut Also { on: false, root: 0, deep: 0 }, &mut out)?;
         if approx_tokens(&out) > budget && depth > 1 {
             break;
         }
@@ -331,6 +398,15 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
         if !grew && depth > 1 {
             break;
         }
+    }
+    if best != head {
+        let own: usize = callees(root.id)?.iter().skip(PER_NODE).map(|k| k.1.split("  ").next().unwrap_or("").len() + 4).sum();
+        let root_room = own.min(ALSO_CHARS);
+        let mut also = Also { on: true, root: root_room, deep: ALSO_CHARS - root_room };
+        let mut out = head.clone();
+        let mut seen = std::collections::HashSet::from([root.id]);
+        walk(root.id, 1, shown, &callees, &mut seen, &mut also, &mut out)?;
+        best = out;
     }
     if best == head {
         best.push_str("  (calls nothing the index could place)\n");
@@ -374,6 +450,7 @@ pub fn entries(store: &Store) -> Result<Vec<EntryPoint>> {
 }
 
 /// One step of a flow.
+#[derive(Clone)]
 pub struct Hop {
     /// The function reached, or None for the file-level code of a script.
     pub sym: Option<i64>,
@@ -388,6 +465,7 @@ pub struct Hop {
 
 /// A path through the call graph from a starting point to code that leaves
 /// the process.
+#[derive(Clone)]
 pub struct Flow {
     pub hops: Vec<Hop>,
     /// What the last hop touches: (kind, library, line).
@@ -560,6 +638,67 @@ pub fn source(store: &Store, root: &std::path::Path, file: i64, sym: Option<i64>
         text.lines().skip(start as usize - 1).take((end + 1).saturating_sub(start) as usize).take(max_lines).map(str::to_string).collect();
     let cut = (end + 1).saturating_sub(start).saturating_sub(lines.len() as u32);
     Ok(Source { path, start, lines, cut })
+}
+
+/// Where something named in words is: what a model's answer cites, or what
+/// it asks the map to point at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// Repository-relative path of the file, or of a directory.
+    pub path: String,
+    /// None for a directory.
+    pub file: Option<i64>,
+    pub sym: Option<i64>,
+    /// The symbol's name with its owner, or the path's last part.
+    pub name: String,
+    /// 0 when no line is meant.
+    pub line: u32,
+}
+
+/// Finds a symbol (`name`, `Type::method`), an indexed file (`path`), a line
+/// in one (`path:120` or `path:120-140`), or a directory that holds indexed
+/// files. A line is placed in the innermost symbol that contains it.
+pub fn place(store: &Store, what: &str) -> Result<Place> {
+    let c = &store.conn;
+    let what = what.trim().trim_matches('`');
+    let file_id = |path: &str| -> Option<i64> { c.query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0)).ok() };
+    let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    if let Some((path, range)) = what.rsplit_once(':')
+        && let Some(line) = range.split('-').next().and_then(|n| n.parse::<u32>().ok())
+        && let Some(file) = file_id(path)
+    {
+        let inside: Option<(i64, String, String)> = c
+            .query_row(
+                "SELECT s.id, COALESCE(p.name, ''), s.name FROM symbols s LEFT JOIN symbols p ON p.id = s.parent_id
+                 WHERE s.file_id = ?1 AND s.start_line <= ?2 AND s.end_line >= ?2 AND s.kind != ?3
+                 ORDER BY s.end_line - s.start_line LIMIT 1",
+                params![file, line, SymKind::Impl as u8],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let (sym, name) = match inside {
+            Some((id, owner, name)) => (Some(id), if owner.is_empty() { name } else { format!("{owner}::{name}") }),
+            None => (None, last(path)),
+        };
+        return Ok(Place { path: path.to_string(), file: Some(file), sym, name, line });
+    }
+    let path = what.trim_matches('/');
+    if let Some(file) = file_id(path) {
+        return Ok(Place { path: path.to_string(), file: Some(file), sym: None, name: last(path), line: 0 });
+    }
+    if let Some(hit) = named(store, what, false)?.into_iter().next() {
+        let file = file_id(&hit.path);
+        let member = what.rsplit_once("::").or_else(|| what.rsplit_once('.')).map(|x| x.1).unwrap_or(what);
+        let name = if hit.owner.is_empty() { member.to_string() } else { format!("{}::{member}", hit.owner) };
+        return Ok(Place { path: hit.path, file, sym: Some(hit.id), name, line: hit.start });
+    }
+    let holds: bool = !path.is_empty()
+        && c.query_row("SELECT 1 FROM files WHERE path >= ?1 AND path < ?2 LIMIT 1", params![format!("{path}/"), format!("{path}0")], |_| Ok(true))
+            .unwrap_or(false);
+    if holds {
+        return Ok(Place { path: path.to_string(), file: None, sym: None, name: last(path), line: 0 });
+    }
+    Err(anyhow!("nothing indexed is called {what}"))
 }
 
 pub use crate::atlas::NodeKind;

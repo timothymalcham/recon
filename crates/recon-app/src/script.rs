@@ -12,6 +12,19 @@
 //! its nth flow), `step:<n>`, `play` (play or pause), `deepen`, `code` (open
 //! or close the drawer) and `closeflow`. `click:<x>,<y>`, `wheel:<x>,<y>,<dy>`
 //! and `key:<name>` go through the same handlers as the mouse and keyboard.
+//!
+//! For the chat: `chat` (open or close it), `type:<text>` (into the question
+//! box; `key:enter` sends it), `ask:<text>`, `waitanswer` (until nothing is
+//! being waited for or written out), `stopanswer`, `fresh` (the "New
+//! conversation" link), `explain` (the selected
+//! item), `narrate` (the path on the map), `inspect` (what was sent for the
+//! last message), `onmap` (play the last answer's places) and `cite:<n>`
+//! (follow the last answer's nth citation). Set `RECON_FAKE_AI` to answer
+//! from a fixed text instead of starting Codex.
+//!
+//! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
+//! the window's key handlers and, for text, its input handler. `key` and
+//! `type` call the view directly and skip both.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -35,6 +48,8 @@ struct Sweep {
 pub enum After {
     Shot(PathBuf),
     Dump,
+    /// Keys to press as the keyboard would, by GPUI's names for them.
+    Keys(Vec<String>),
 }
 
 pub struct Script {
@@ -176,6 +191,55 @@ impl Script {
                     view.close_flow();
                     self.wait_until = pause(400);
                 }
+                "chat" => {
+                    let open = !view.chat.is_open();
+                    view.chat.set_open(open, now);
+                    self.wait_until = pause(500);
+                }
+                "type" => {
+                    view.chat.set_open(true, now);
+                    view.chat.typing = true;
+                    view.chat.input.replace(None, arg);
+                    self.wait_until = pause(200);
+                }
+                "ask" => {
+                    if !view.ask(arg) {
+                        eprintln!("script: {arg:?} was not asked");
+                    }
+                    self.wait_until = pause(200);
+                }
+                "waitanswer" => {
+                    if !view.chat.settled() {
+                        return None;
+                    }
+                    self.wait_until = pause(300);
+                }
+                "stopanswer" => view.stop_answer(),
+                "fresh" => view.chat_hit(crate::chat::Hit::Fresh),
+                "explain" => {
+                    view.explain();
+                    self.wait_until = pause(200);
+                }
+                "narrate" => {
+                    view.narrate();
+                    self.wait_until = pause(200);
+                }
+                "inspect" | "onmap" | "cite" => {
+                    let last = view.chat.msgs.iter().rposition(|m| m.who == crate::chat::Who::Recon);
+                    match (verb, last) {
+                        ("inspect", Some(msg)) => view.inspect(msg),
+                        ("onmap", Some(msg)) => view.map_answer(msg),
+                        ("cite", Some(msg)) => {
+                            let cited = view.chat.cites_of(msg);
+                            match cited.get(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)).and_then(|c| c.rsplit_once(':')) {
+                                Some((path, line)) => view.go_cite(path, line.parse().unwrap_or(0)),
+                                None => eprintln!("script: the last answer has no citation {arg}"),
+                            }
+                        }
+                        _ => eprintln!("script: nothing has been answered"),
+                    }
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
                 "click" | "wheel" => {
                     let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
                     match (verb, n.as_slice()) {
@@ -190,6 +254,21 @@ impl Script {
                         eprintln!("script: the key {arg:?} did nothing");
                     }
                     self.wait_until = pause(300);
+                }
+                "press" | "typed" => {
+                    let keys: Vec<String> = match verb {
+                        "press" => vec![arg.to_string()],
+                        _ => arg
+                            .chars()
+                            .map(|c| match c {
+                                ' ' => "space".to_string(),
+                                c if c.is_ascii_uppercase() => format!("shift-{}", c.to_ascii_lowercase()),
+                                c => c.to_string(),
+                            })
+                            .collect(),
+                    };
+                    self.pending = Some(After::Keys(keys));
+                    self.wait_until = pause(120);
                 }
                 "mark" => {
                     view.stats.frames.clear();

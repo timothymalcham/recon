@@ -2,24 +2,29 @@
 //! has no transform for a subtree, so every position, size and font size goes
 //! through the camera by hand.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
+    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels, Render,
-    ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, point, prelude::*, px, quad, relative,
-    rgb, size,
+    ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, Window, div, point, prelude::*, px, quad,
+    relative, rgb, size,
 };
+use recon_ai::{Ask, Event as AiEvent, Kind as AskKind, Session};
 use recon_core::atlas::{self, Atlas};
 use recon_core::index::Stage;
 use recon_core::model::Prov;
-use recon_core::query::{self, Start};
+use recon_core::query::{self, Place, Start};
 use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 
+use crate::chat::{CHAT_W, Chat, Hit};
 use crate::drawer::{Drawer, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
 use crate::flow::{Play, curve_start, route_start};
@@ -148,6 +153,21 @@ pub struct MapView {
     /// Where the mouse button went down, when it was not on the map.
     press: Option<Press>,
 
+    pub chat: Chat,
+    /// The model. Started the first time something is asked.
+    ai: Option<Session>,
+    /// Places an answer pointed at, shown as a path in place of one of the guide's.
+    pointed: Option<query::Flow>,
+    /// What names the path on the map: its stops, joined. Empty for a pointed one.
+    flow_id: String,
+    /// A line of narration for each step of a path, by the path's name.
+    narrations: HashMap<String, Vec<SharedString>>,
+    /// Narrations asked for and not yet written: the request and the path.
+    tours: Vec<(u64, String, usize)>,
+    /// The buttons drawn over the map in the last frame.
+    chips: RefCell<Vec<(Rect, Chip)>>,
+    chip_hover: Option<Chip>,
+
     pub stats: Stats,
     pub script: Option<Script>,
 }
@@ -156,6 +176,51 @@ pub struct MapView {
 enum Press {
     Rail,
     Drawer,
+    Chat,
+    Chip(Chip),
+}
+
+/// A button drawn over the map.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chip {
+    /// Open the chat.
+    Ask,
+    /// Say what the selected item is for.
+    Explain,
+    /// Narrate the path being read.
+    Narrate,
+}
+
+/// The path on the map: one an answer pointed at, or the guide's.
+fn flow_of<'a>(pointed: &'a Option<query::Flow>, guide: &'a Guide) -> Option<&'a query::Flow> {
+    pointed.as_ref().or_else(|| guide.current_flow())
+}
+
+/// Breaks text into lines of at most `width` characters, at spaces, keeping
+/// its own line breaks and each line's indent.
+fn wrap_chars(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+        let mut cur = String::new();
+        let mut len = 0;
+        for word in line.trim_start().split(' ') {
+            let n = word.chars().count();
+            if len > 0 && indent.len() + len + 1 + n > width {
+                out.push(format!("{indent}{cur}"));
+                cur.clear();
+                len = 0;
+            }
+            if len > 0 {
+                cur.push(' ');
+                len += 1;
+            }
+            cur.push_str(word);
+            len += n;
+        }
+        out.push(format!("{indent}{cur}"));
+    }
+    out
 }
 
 impl MapView {
@@ -190,6 +255,19 @@ impl MapView {
                     }
                     Some(After::Dump) => {
                         let _ = this.update(cx, |view, _| crate::script::dump(view));
+                    }
+                    Some(After::Keys(keys)) => {
+                        // Outside any update of the view: the window calls back into it.
+                        let _ = cx.update(|window, cx| {
+                            for key in keys {
+                                match gpui::Keystroke::parse_with_os(&key, gpui::OperatingSystem::Mac) {
+                                    Ok(stroke) => {
+                                        window.dispatch_keystroke(stroke, cx);
+                                    }
+                                    Err(_) => eprintln!("script: no key called {key:?}"),
+                                }
+                            }
+                        });
                     }
                     None => {}
                 }
@@ -244,6 +322,14 @@ impl MapView {
             flow_touch: "".into(),
             drawer: Drawer::default(),
             press: None,
+            chat: Chat::default(),
+            ai: None,
+            pointed: None,
+            flow_id: String::new(),
+            narrations: HashMap::new(),
+            tours: Vec::new(),
+            chips: RefCell::new(Vec::new()),
+            chip_hover: None,
             stats: Stats::default(),
             script,
         }
@@ -262,6 +348,12 @@ impl MapView {
         self.guide = Guide::default();
         self.play = None;
         self.drawer = Drawer::default();
+        self.ai = None;
+        self.chat = Chat::default();
+        self.chat.cap = std::env::var("RECON_TOKEN_CAP").ok().and_then(|v| v.parse().ok());
+        self.pointed = None;
+        self.narrations.clear();
+        self.tours.clear();
         match Engine::start(root, db) {
             Ok(engine) => {
                 self.repo_name = engine.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
@@ -289,7 +381,7 @@ impl MapView {
             }
             cx.notify();
         }
-        if self.stage() != Stage::Idle {
+        if self.stage() != Stage::Idle || self.drain_ai() {
             cx.notify();
         }
         if self.save_at.is_some_and(|at| Instant::now() >= at) {
@@ -342,6 +434,7 @@ impl MapView {
         let (selected, hover) = (key_of(self.selected), key_of(self.hover));
         let reading = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| (e.name.clone(), e.path.clone()));
         let (flow, step, playing) = (self.guide.flow, self.guide.step, self.play.as_ref().is_some_and(|p| !p.leaving));
+        let pointed = self.pointed.take().filter(|_| playing);
         let saved = self.snapshot();
         self.totals = (atlas.root().files, atlas.root().loc);
         let scene = Scene::new(atlas, &saved);
@@ -358,6 +451,16 @@ impl MapView {
         self.lit_mix = Tween::fixed(0.0);
         self.info = None;
         self.load_guide(reading, flow.filter(|_| playing), step);
+        if let Some(flow) = pointed {
+            // A path an answer pointed at is put back where it was.
+            let mut play = Play::new(self.now);
+            play.mix = Tween::fixed(1.0);
+            play.auto = false;
+            self.play = Some(play);
+            self.guesses = vec![false; flow.hops.len()];
+            self.pointed = Some(flow);
+            self.guide.set_step(step);
+        }
         self.relight();
         self.relayout();
         if self.drawer.is_open() {
@@ -554,14 +657,77 @@ impl MapView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.press_key(event.keystroke.key.as_str()) {
+        let stroke = &event.keystroke;
+        let command = stroke.modifiers.platform || stroke.modifiers.control;
+        let handled = if self.chat.typing && command {
+            match stroke.key.as_str() {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.chat.input.replace(None, &text.replace('\r', ""));
+                    }
+                    true
+                }
+                "backspace" => {
+                    self.chat.input.take();
+                    true
+                }
+                _ => false,
+            }
+        } else if self.chat.typing {
+            // Anything not handled here is text, and reaches the box through the input handler.
+            self.type_key(stroke.key.as_str(), stroke.modifiers.shift)
+        } else {
+            !command && self.press_key(stroke.key.as_str())
+        };
+        if handled {
+            cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// A key pressed while the box to type in has the keyboard. False if it is text.
+    fn type_key(&mut self, key: &str, shift: bool) -> bool {
+        match key {
+            "enter" if shift => self.chat.input.replace(None, "\n"),
+            "enter" => {
+                let question = self.chat.input.text.clone();
+                if self.ask(&question) {
+                    self.chat.input.take();
+                }
+            }
+            "escape" if self.chat.busy() => self.stop_answer(),
+            "escape" => self.chat.typing = false,
+            "backspace" => self.chat.input.backspace(),
+            "left" => self.chat.input.step(false),
+            "right" => self.chat.input.step(true),
+            "up" | "down" | "tab" => {}
+            _ => return false,
+        }
+        true
     }
 
     /// A key, by its name. False if it means nothing here.
     pub fn press_key(&mut self, key: &str) -> bool {
         self.now = Instant::now();
+        if self.chat.typing {
+            return self.type_key(key, false);
+        }
+        match key {
+            "/" => {
+                self.chat.set_open(true, self.now);
+                self.chat.typing = true;
+                return true;
+            }
+            "e" if self.selected.is_some() => {
+                self.explain();
+                return true;
+            }
+            "n" if self.can_narrate() => {
+                self.narrate();
+                return true;
+            }
+            _ => {}
+        }
         let playing = self.play.as_ref().is_some_and(|p| !p.leaving);
         if playing && self.flow_key(key) {
             return true;
@@ -615,6 +781,9 @@ impl MapView {
         }
         let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
         self.press = self.panel_at(pos);
+        if self.press != Some(Press::Chat) {
+            self.chat.typing = false;
+        }
         if self.press.is_some() {
             return;
         }
@@ -642,7 +811,19 @@ impl MapView {
             let over = self.panel_at(pos);
             let rail = self.rail_rect();
             self.guide.point(&rail, pos.0, pos.1);
-            let hover = if over.is_some() { None } else { self.hit(pos.0, pos.1).map(|h| h.0) };
+            self.chip_hover = match over {
+                Some(Press::Chip(chip)) => Some(chip),
+                _ => None,
+            };
+            let hover = if self.chat.point(pos.0, pos.1) || self.chat.hovered_cite().is_some() {
+                // A place an answer cites lights up on the map while the pointer is on it.
+                let cite = self.chat.hovered_cite().map(|(path, line)| (path.to_string(), line));
+                cite.and_then(|(path, line)| self.cited_item(&path, line))
+            } else if over.is_some() {
+                None
+            } else {
+                self.hit(pos.0, pos.1).map(|h| h.0)
+            };
             self.set_hover(hover);
         }
     }
@@ -669,6 +850,12 @@ impl MapView {
                         self.drawer.close(self.now);
                     }
                 }
+                Press::Chat => {
+                    if let Some(hit) = self.chat.click(pos.0, pos.1) {
+                        self.chat_hit(hit);
+                    }
+                }
+                Press::Chip(chip) => self.press_chip(chip),
             }
             return;
         }
@@ -717,7 +904,11 @@ impl MapView {
                 let rect = Rect { w: self.drawer_rect().1, ..self.drawer_rect().0 };
                 return self.drawer.scroll_by(&rect, dy, Instant::now());
             }
-            None => {}
+            Some(Press::Chat) => {
+                let rect = Rect { w: self.chat_rect().1, ..self.chat_rect().0 };
+                return self.chat.scroll_by(&rect, dy);
+            }
+            Some(Press::Chip(_)) | None => {}
         }
         let zooming = event.modifiers.platform || event.modifiers.control;
         if event.delta.precise() && !zooming {
@@ -834,27 +1025,48 @@ impl MapView {
         Rect { x: self.whole.0, y: self.whole.1, w, h: self.whole.3 }
     }
 
-    /// Where the drawer is now, and how wide it is when it is fully out.
-    fn drawer_rect(&self) -> (Rect, f32) {
-        let (w, _) = self.drawer.width(self.whole.2, self.now);
-        let full = crate::drawer::DRAWER_W.min(self.whole.2 * 0.46);
+    /// Where the chat column is now, and how wide it is when it is fully out.
+    fn chat_rect(&self) -> (Rect, f32) {
+        let (w, _) = self.chat.width(self.whole.2, self.now);
+        let full = CHAT_W.min(self.whole.2 * 0.34);
         (Rect { x: self.whole.0 + self.whole.2 - w, y: self.whole.1, w, h: self.whole.3 }, full)
     }
 
-    fn view_with(&self, drawer: f32) -> (f32, f32, f32, f32) {
+    /// Where the drawer is now, and how wide it is when it is fully out. It
+    /// sits to the left of the chat column and has what that leaves.
+    fn drawer_rect(&self) -> (Rect, f32) {
+        let room = self.whole.2 - self.chat_rect().0.w;
+        let (w, _) = self.drawer.width(room, self.now);
+        let full = crate::drawer::DRAWER_W.min(room * 0.46);
+        (Rect { x: self.whole.0 + room - w, y: self.whole.1, w, h: self.whole.3 }, full)
+    }
+
+    /// How much of the window's right the chat and the drawer will have once
+    /// they have finished moving.
+    fn right_settled(&self) -> f32 {
+        let chat = self.chat.width(self.whole.2, self.now).1;
+        chat + self.drawer.width(self.whole.2 - chat, self.now).1
+    }
+
+    fn view_with(&self, right: f32) -> (f32, f32, f32, f32) {
         let rail = self.rail_rect().w;
-        (self.whole.0 + rail, self.whole.1, (self.whole.2 - rail - drawer).max(1.0), self.whole.3)
+        (self.whole.0 + rail, self.whole.1, (self.whole.2 - rail - right).max(1.0), self.whole.3)
     }
 
     fn set_view(&mut self) {
-        self.view = self.view_with(self.drawer_rect().0.w);
+        self.view = self.view_with(self.drawer_rect().0.w + self.chat_rect().0.w);
     }
 
     /// The panel a point is over, if it is not over the map.
     fn panel_at(&self, pos: (f32, f32)) -> Option<Press> {
         let (drawer, _) = self.drawer_rect();
-        if drawer.w > 1.0 && pos.0 >= drawer.x {
+        let (chat, _) = self.chat_rect();
+        if chat.w > 1.0 && pos.0 >= chat.x {
+            Some(Press::Chat)
+        } else if drawer.w > 1.0 && pos.0 >= drawer.x {
             Some(Press::Drawer)
+        } else if let Some((_, chip)) = self.chips.borrow().iter().find(|(r, _)| r.contains(pos.0, pos.1)) {
+            Some(Press::Chip(*chip))
         } else if self.rail_rect().contains(pos.0, pos.1) && self.scene.is_some() {
             Some(Press::Rail)
         } else {
@@ -875,6 +1087,7 @@ impl MapView {
         let entries = self.reader().and_then(|r| query::entries(r).ok()).unwrap_or_default();
         let repo = self.repo_name.to_string();
         self.guide.set_entries(entries, &repo);
+        self.chat.suggestions = self.suggestions();
         self.play = None;
         self.targets.clear();
         let Some((name, path)) = reading else { return };
@@ -964,6 +1177,7 @@ impl MapView {
     }
 
     fn begin_flow(&mut self, flow: usize, play: bool) {
+        self.pointed = None;
         self.guide.set_flow(Some(flow));
         let mut next = Play::new(self.now);
         if self.play.as_ref().is_some_and(|p| !p.leaving) || !play {
@@ -974,6 +1188,7 @@ impl MapView {
         let entry = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| e.name.clone()).unwrap_or_default();
         self.flow_title = entry.into();
         let Some(flow) = self.guide.current_flow() else { return };
+        self.flow_id = flow.hops.iter().map(|h| format!("{}:{}", h.path, h.line)).collect::<Vec<_>>().join(">");
         self.flow_touch = touches(flow).into();
         self.guesses = flow.hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
     }
@@ -983,6 +1198,7 @@ impl MapView {
         if let Some(play) = &mut self.play {
             play.leave(self.now);
         }
+        self.pointed = None;
         self.guide.set_flow(None);
         self.guide.set_deeper(false);
     }
@@ -994,7 +1210,7 @@ impl MapView {
         if play.leaving {
             return;
         }
-        let Some(flow) = self.guide.current_flow() else { return };
+        let Some(flow) = flow_of(&self.pointed, &self.guide) else { return };
         let found: Vec<Option<usize>> = flow
             .hops
             .iter()
@@ -1033,7 +1249,7 @@ impl MapView {
 
     /// The stops that are closed boxes with the path's steps somewhere inside.
     fn deeper_stops(&self) -> Vec<usize> {
-        let (Some(play), Some(scene), Some(flow)) = (&self.play, &self.scene, self.guide.current_flow()) else { return Vec::new() };
+        let (Some(play), Some(scene), Some(flow)) = (&self.play, &self.scene, flow_of(&self.pointed, &self.guide)) else { return Vec::new() };
         let mut out: Vec<usize> = Vec::new();
         for stop in &play.stops {
             let inside = (stop.first..=stop.last).any(|s| {
@@ -1095,7 +1311,7 @@ impl MapView {
     /// will be once the drawer has finished moving. It zooms out if it has
     /// to, and in only when asked to and the part is small on screen.
     fn show_rect(&mut self, r: &Rect, closer: bool) {
-        let view = self.view_with(self.drawer.width(self.whole.2, self.now).1);
+        let view = self.view_with(self.right_settled());
         let (vcx, vcy) = (view.0 + view.2 / 2.0, view.1 + view.3 / 2.0);
         let cam = self.flight.map(|f| f.to).unwrap_or(self.camera);
         let (x, y) = cam.to_screen(r.x, r.y, vcx, vcy);
@@ -1178,12 +1394,17 @@ impl MapView {
         let shown = if playing { self.step_code() } else { self.selected.and_then(|item| self.item_code(item)) };
         if let Some(shown) = shown {
             self.drawer.show(shown, Instant::now());
-            if let Some(stop) = self.play.as_ref().and_then(|p| p.at.get(p.step).and_then(|&n| p.stops.get(n))).map(|s| s.item)
-                && let Some(scene) = &mut self.scene
-                && let Some(r) = scene.place(When::Settled).iter().find(|p| p.item == stop).map(|p| p.rect)
-            {
-                self.show_rect(&r, false);
-            }
+            self.keep_stop_in_view();
+        }
+    }
+
+    /// Brings the stop the path is at back into view, after the room for the map has changed.
+    fn keep_stop_in_view(&mut self) {
+        if let Some(stop) = self.play.as_ref().filter(|p| !p.leaving).and_then(|p| p.at.get(p.step).and_then(|&n| p.stops.get(n))).map(|s| s.item)
+            && let Some(scene) = &mut self.scene
+            && let Some(r) = scene.place(When::Settled).iter().find(|p| p.item == stop).map(|p| p.rect)
+        {
+            self.show_rect(&r, false);
         }
     }
 
@@ -1195,7 +1416,7 @@ impl MapView {
     /// The function a step of the flow is in, with the line that calls the
     /// next step marked, or on the last step the lines that leave the process.
     fn step_code(&mut self) -> Option<Shown> {
-        let flow = self.guide.current_flow()?;
+        let flow = flow_of(&self.pointed, &self.guide)?;
         let step = self.guide.step.min(flow.hops.len().checked_sub(1)?);
         let hop = &flow.hops[step];
         let scene = self.scene.as_ref()?;
@@ -1203,6 +1424,11 @@ impl MapView {
         let (sym, title, place) = (hop.sym, hop.name.clone(), format!("{}:{}", hop.path, hop.line));
         let mut calls = Vec::new();
         let mut exits = Vec::new();
+        if self.pointed.is_some() {
+            // Places an answer pointed at are not known to call one another.
+            let note = format!("Stop {} of {}  \u{b7}  pointed out in the answer", step + 1, flow.hops.len());
+            return Some(self.shown(file, sym, title, place, note, calls, exits));
+        }
         let note = match flow.hops.get(step + 1) {
             Some(next) => {
                 calls.extend((next.via_line > 0).then_some(next.via_line));
@@ -1272,6 +1498,7 @@ impl MapView {
                     cut: src.cut,
                     calls,
                     exits,
+                    aside: false,
                 }
             }
             None => Shown {
@@ -1283,6 +1510,7 @@ impl MapView {
                 cut: 0,
                 calls: Vec::new(),
                 exits: Vec::new(),
+                aside: false,
             },
         }
     }
@@ -1368,6 +1596,7 @@ impl MapView {
         // Where the flow leaves the process.
         let arrived = play.arrived.value(now) * mix;
         if arrived > 0.01
+            && !self.flow_touch.is_empty()
             && let Some(last) = play.stops.last()
             && let Some(r) = self.place_of(last.item).filter(|p| p.alpha > 0.05).map(|p| self.screen_rect(&p.rect))
         {
@@ -1409,6 +1638,10 @@ impl MapView {
             out.push(format!("flow: step {} of {}, playing={} | stops: {}", play.step + 1, play.steps(), play.auto, names.join(" > ")));
         }
         out.extend(self.drawer.describe());
+        out.extend(self.chat.describe());
+        if let Some(lines) = self.narrations.get(&self.flow_id) {
+            out.push(format!("narration: {} lines | {}", lines.len(), lines.first().map(|l| l.to_string()).unwrap_or_default()));
+        }
         out
     }
 
@@ -1417,6 +1650,8 @@ impl MapView {
     /// Advances every animation to `now`. Returns whether another frame is needed.
     fn tick(&mut self, now: Instant) -> bool {
         self.now = now;
+        self.drain_ai();
+        self.chat.tick(now);
         self.set_view();
         if let Some(step) = self.play.as_mut().and_then(|p| p.due(now)) {
             self.go_step(step);
@@ -1487,6 +1722,7 @@ impl MapView {
             || self.lit_mix.active(now)
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.drawer.animating(now)
+            || self.chat.animating(now)
             || scripted
     }
 
@@ -1595,6 +1831,7 @@ impl MapView {
 
         self.whole = (bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into());
         self.set_view();
+        self.chips.borrow_mut().clear();
         window.paint_quad(gpui::fill(bounds, rgb(BG)));
         if self.scene.is_none() {
             self.paint_waiting(window, cx);
@@ -1876,6 +2113,8 @@ impl MapView {
         window.paint_layer(|window| self.guide.paint(&self.pen, &rail, &title, &counts, (&state, busy), window, cx));
         let (drawer, full) = self.drawer_rect();
         window.paint_layer(|window| self.drawer.paint(&self.pen, &drawer, full, now, window, cx));
+        let (chat, full) = self.chat_rect();
+        window.paint_layer(|window| self.chat.paint(&self.pen, &chat, full, window, cx));
         self.stats.edges_drawn = edges_drawn;
         self.stats.labels_drawn = labels_drawn;
 
@@ -1946,27 +2185,75 @@ impl MapView {
     /// pointer is on.
     fn paint_chrome(&self, window: &mut Window, cx: &mut App) {
         let playing = self.play.as_ref().filter(|p| !p.leaving);
-        if let (Some(play), Some(flow)) = (playing, self.guide.current_flow())
+        let chip = |chip: Chip, label: &str, x: f32, y: f32, window: &mut Window, cx: &mut App| -> f32 {
+            let label: SharedString = label.to_string().into();
+            let w = self.ui_width(&label, false, 11.5, window);
+            let over = self.chip_hover == Some(chip);
+            self.ui_text(&label, false, x, y, 11.5, col(ACCENT, if over { 1.0 } else { 0.82 }), window, cx);
+            if over {
+                plain(window, x, y + 16.0, w, 1.0, col(ACCENT, 0.8));
+            }
+            self.chips.borrow_mut().push((Rect { x: x - 4.0, y: y - 4.0, w: w + 8.0, h: 24.0 }, chip));
+            w
+        };
+        if let (Some(play), Some(flow)) = (playing, flow_of(&self.pointed, &self.guide))
             && let Some(hop) = flow.hops.get(play.step)
         {
             let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
-            let room = self.view.2 - 56.0;
-            let title = self.pen.fit(&format!("{}  \u{2192}  {}", self.flow_title, self.flow_touch), Face::Strong, 13.0, room, window);
-            let step = format!("Step {} of {}  \u{b7}  {}  \u{b7}  {}:{}", play.step + 1, flow.hops.len(), hop.name, hop.path, hop.line);
+            let room = (self.view.2 - 56.0).min(560.0);
+            let title = if self.flow_touch.is_empty() { self.flow_title.to_string() } else { format!("{}  \u{2192}  {}", self.flow_title, self.flow_touch) };
+            let title = self.pen.fit(&title, Face::Strong, 13.0, room, window);
+            let word = if self.pointed.is_some() { "Stop" } else { "Step" };
+            let place = if hop.line > 0 { format!("{}:{}", hop.path, hop.line) } else { hop.path.clone() };
+            let step = format!("{word} {} of {}  \u{b7}  {}  \u{b7}  {place}", play.step + 1, flow.hops.len(), hop.name);
             let step = self.pen.fit(&step, Face::Plain, 12.0, room, window);
-            let w = self.ui_width(&title, true, 13.0, window).max(self.ui_width(&step, false, 12.0, window));
-            panel(window, x - 10.0, y - 7.0, w + 22.0, 50.0);
+            // Under the step: what the model said about it, or the way to ask.
+            let said = self.narrations.get(&self.flow_id).filter(|_| self.pointed.is_none()).and_then(|lines| lines.get(play.step));
+            let told: Vec<SharedString> = match said {
+                Some(text) => self.pen.wrap(text, Face::Plain, 12.5, room.min(460.0), window).into_iter().take(5).collect(),
+                None => Vec::new(),
+            };
+            let asking = self.tours.iter().any(|t| t.1 == self.flow_id);
+            let extra = if !told.is_empty() { told.len() as f32 * 18.0 + 8.0 } else if self.pointed.is_none() { 22.0 } else { 0.0 };
+            let mut w = self.ui_width(&title, true, 13.0, window).max(self.ui_width(&step, false, 12.0, window));
+            for line in &told {
+                w = w.max(self.ui_width(line, false, 12.5, window));
+            }
+            panel(window, x - 10.0, y - 7.0, w + 22.0, 50.0 + extra);
             self.ui_text(&title, true, x, y, 13.0, col(TEXT, 0.95), window, cx);
             self.ui_text(&step, false, x, y + 21.0, 12.0, col(TEXT_DIM, 1.0), window, cx);
+            for (n, line) in told.iter().enumerate() {
+                self.ui_text(line, false, x, y + 46.0 + n as f32 * 18.0, 12.5, col(TEXT, 0.9), window, cx);
+            }
+            if told.is_empty() && self.pointed.is_none() {
+                if asking {
+                    self.ui_text(&"Writing the narration\u{2026}".into(), false, x, y + 43.0, 11.5, col(TEXT_FAINT, 1.0), window, cx);
+                } else {
+                    chip(Chip::Narrate, "Narrate this path", x, y + 43.0, window, cx);
+                }
+            }
+        }
+        if !self.chat.is_open() && self.view.2 > 420.0 {
+            let (x, y) = (self.view.0 + self.view.2 - 62.0, self.view.1 + 14.0);
+            panel(window, x - 12.0, y - 7.0, 56.0, 30.0);
+            chip(Chip::Ask, "Ask", x + 5.0, y, window, cx);
         }
 
         let hint: SharedString = if playing.is_some() {
             "\u{2190} \u{2192} step  \u{b7}  space plays or pauses  \u{b7}  enter shows the code  \u{b7}  esc puts the path away".into()
         } else {
-            "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  pinch to zoom  \u{b7}  c shows code  \u{b7}  0 shows everything".into()
+            "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  c shows code  \u{b7}  / asks a question  \u{b7}  0 shows everything".into()
         };
         let hint_w = self.ui_width(&hint, false, 11.0, window);
-        if hint_w + 40.0 < self.view.2 {
+        // The card for what the pointer is on has the bottom of the map when there is not room for both.
+        let card_w = self.info.as_ref().map(|info| {
+            let mut widest = self.ui_width(&info.title, true, 13.0, window);
+            for line in &info.lines {
+                widest = widest.max(self.ui_width(line, false, 12.0, window));
+            }
+            widest.min(self.view.2 - 80.0) + 50.0
+        });
+        if hint_w + 40.0 + card_w.unwrap_or(0.0) < self.view.2 {
             let (hx, hy) = (self.view.0 + self.view.2 - hint_w - 18.0, self.view.1 + self.view.3 - 30.0);
             panel(window, hx - 10.0, hy - 6.0, hint_w + 20.0, 27.0);
             self.ui_text(&hint, false, hx, hy, 11.0, col(TEXT_FAINT, 1.0), window, cx);
@@ -1978,12 +2265,17 @@ impl MapView {
             widest = widest.max(self.ui_width(line, false, 12.0, window));
         }
         let widest = widest.min(self.view.2 - 80.0);
-        let height = 20.0 + 18.0 * info.lines.len() as f32 + 16.0;
+        // What is selected can be explained; what is only pointed at cannot be clicked.
+        let explain = self.selected == Some(info.item) && self.hover.is_none_or(|h| h == info.item);
+        let height = 20.0 + 18.0 * info.lines.len() as f32 + 16.0 + if explain { 22.0 } else { 0.0 };
         let (ix, iy) = (self.view.0 + 18.0, self.view.1 + self.view.3 - height - 14.0);
         panel(window, ix - 10.0, iy - 8.0, widest + 24.0, height);
         self.ui_text(&info.title, true, ix, iy, 13.0, col(TEXT, 0.95), window, cx);
         for (n, line) in info.lines.iter().enumerate() {
             self.ui_text(line, false, ix, iy + 21.0 + 18.0 * n as f32, 12.0, col(TEXT_DIM, 1.0), window, cx);
+        }
+        if explain {
+            chip(Chip::Explain, "Explain this", ix, iy + 23.0 + 18.0 * info.lines.len() as f32, window, cx);
         }
     }
 }
@@ -2275,6 +2567,460 @@ fn save_shot(_window: &mut Window, path: &Path) {
     eprintln!("shot {}: this build cannot take pictures (build with --features shots)", path.display());
 }
 
+// ---- the model ---------------------------------------------------------------
+
+impl MapView {
+    /// The model's session, started the first time it is needed. Starting it
+    /// runs nothing: Codex is launched when the first request is sent.
+    fn session(&mut self) -> Result<&Session, String> {
+        if self.ai.is_none() {
+            let engine = self.engine.as_ref().ok_or("No folder is open.")?;
+            let options = recon_ai::Options {
+                model: std::env::var("RECON_MODEL").ok().filter(|m| !m.is_empty()),
+                fake: std::env::var_os("RECON_FAKE_AI").is_some(),
+                raw_log: std::env::var_os("RECON_AI_LOG").map(std::path::PathBuf::from),
+                ..Default::default()
+            };
+            self.ai = Some(Session::start(&engine.root, &engine.db, options).map_err(|e| format!("{e:#}"))?);
+        }
+        Ok(self.ai.as_ref().expect("just set"))
+    }
+
+    fn send(&mut self, ask: Ask) {
+        let id = ask.id;
+        match self.session() {
+            Ok(session) => session.ask(ask),
+            Err(why) => {
+                self.chat.on_event(AiEvent::Failed { ask: id, why });
+            }
+        }
+    }
+
+    /// True if the session's token limit is used up, having said so in the chat.
+    fn spent(&mut self) -> bool {
+        if !self.chat.over_cap() {
+            return false;
+        }
+        self.chat.set_open(true, self.now);
+        self.chat.say("This session has used the tokens it was allowed. Raise RECON_TOKEN_CAP and start again to ask more.");
+        true
+    }
+
+    /// Asks the model a question. False if it was not sent.
+    pub fn ask(&mut self, question: &str) -> bool {
+        let question = question.trim();
+        if question.is_empty() || self.chat.busy() || self.scene.is_none() {
+            return false;
+        }
+        self.now = Instant::now();
+        self.chat.set_open(true, self.now);
+        if self.spent() {
+            return false;
+        }
+        let looking_at = self.looking_at();
+        let id = self.chat.asked(question);
+        self.send(Ask { id, kind: AskKind::Chat { question: question.to_string(), looking_at }, effort: None, allowance: self.chat.left() });
+        true
+    }
+
+    pub fn stop_answer(&mut self) {
+        if let Some(ai) = &self.ai {
+            ai.stop();
+        }
+    }
+
+    /// A few lines on what the reader has in front of them, sent with a question.
+    fn looking_at(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let playing = self.play.as_ref().filter(|p| !p.leaving);
+        if let (Some(play), Some(flow)) = (playing, flow_of(&self.pointed, &self.guide))
+            && let Some(hop) = flow.hops.get(play.step)
+            && self.pointed.is_none()
+        {
+            out.push(format!(
+                "A path from {} that reaches {}, at step {} of {}: {} ({}:{})",
+                self.flow_title,
+                self.flow_touch,
+                play.step + 1,
+                flow.hops.len(),
+                hop.name,
+                hop.path,
+                hop.line
+            ));
+        }
+        if let (Some(item), Some(scene)) = (self.selected, &self.scene) {
+            let it = &scene.items[item];
+            match it.kind {
+                Kind::Sym(_) => out.push(format!("Selected on the map: {} {} ({}:{})", it.tag, it.title, it.key.split('#').next().unwrap_or(""), it.line)),
+                Kind::More => {}
+                _ => out.push(format!("Selected on the map: {}", it.key)),
+            }
+        }
+        if let Some((title, place)) = self.drawer.reading() {
+            out.push(format!("Code open: {title} ({place})"));
+        }
+        out
+    }
+
+    /// Questions to start from, offered while nothing has been asked.
+    fn suggestions(&self) -> Vec<SharedString> {
+        let repo = &self.repo_name;
+        let mut out: Vec<SharedString> = vec![format!("What are the main parts of {repo} and how do they fit together?").into()];
+        if let Some(e) = self.guide.entries.iter().find(|e| e.kind != recon_core::project::EntryKind::Library) {
+            out.push(format!("What happens when {} starts?", e.name).into());
+        }
+        out.push(format!("Where does {repo} touch files, the network or a database?").into());
+        out
+    }
+
+    /// Takes what the model has sent since the last call. True if there was anything.
+    fn drain_ai(&mut self) -> bool {
+        let events = self.ai.as_ref().map(|s| s.poll()).unwrap_or_default();
+        let any = !events.is_empty();
+        for event in events {
+            match &event {
+                AiEvent::Show { places, .. } => {
+                    let places = places.clone();
+                    self.chat.on_event(event);
+                    self.point_at(&places);
+                    continue;
+                }
+                AiEvent::Done { ask, text, stopped, .. } => {
+                    if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
+                        let (_, path, stops) = self.tours.remove(at);
+                        let lines = recon_ai::cards::parse_tour(text, stops);
+                        if !*stopped && lines.iter().any(|l| !l.is_empty()) {
+                            self.narrations.insert(path, lines.into_iter().map(Into::into).collect());
+                        }
+                    }
+                }
+                AiEvent::Failed { ask, .. } => {
+                    if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
+                        self.tours.remove(at);
+                        // The narration is shown on the map; why there is none is said in the chat.
+                        self.chat.set_open(true, self.now);
+                    }
+                }
+                _ => {}
+            }
+            self.chat.on_event(event);
+        }
+        any
+    }
+
+    /// Asks what the selected item is for.
+    pub fn explain(&mut self) {
+        let Some(item) = self.selected else { return };
+        let what = {
+            let Some(scene) = &self.scene else { return };
+            let it = &scene.items[item];
+            match it.kind {
+                Kind::Sym(_) => format!("{}:{}", it.key.split('#').next().unwrap_or(""), it.line),
+                Kind::More => return,
+                _ => it.key.clone(),
+            }
+        };
+        let Some(place) = self.reader().and_then(|r| query::place(r, &what).ok()) else { return };
+        self.now = Instant::now();
+        self.chat.set_open(true, self.now);
+        if self.spent() {
+            return;
+        }
+        let title = if place.line > 0 { format!("{}  \u{b7}  {}:{}", place.name, place.path, place.line) } else { place.path.clone() };
+        let id = self.chat.requested(&title);
+        self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: self.chat.left() });
+    }
+
+    /// One of the guide's paths is on the map and has not been narrated or asked about.
+    fn can_narrate(&self) -> bool {
+        self.pointed.is_none()
+            && self.play.as_ref().is_some_and(|p| !p.leaving)
+            && self.guide.current_flow().is_some()
+            && !self.narrations.contains_key(&self.flow_id)
+            && !self.tours.iter().any(|t| t.1 == self.flow_id)
+    }
+
+    /// Asks for a line about each step of the path on the map.
+    pub fn narrate(&mut self) {
+        if !self.can_narrate() {
+            return;
+        }
+        let Some(flow) = self.guide.current_flow().cloned() else { return };
+        self.now = Instant::now();
+        if self.spent() {
+            return;
+        }
+        let id = self.chat.requested(&format!("Tour  \u{b7}  {}  \u{2192}  {}", self.flow_title, self.flow_touch));
+        self.tours.push((id, self.flow_id.clone(), flow.hops.len()));
+        self.send(Ask { id, kind: AskKind::Tour { flow }, effort: None, allowance: self.chat.left() });
+    }
+
+    /// Does what a click in the chat column asked for.
+    pub fn chat_hit(&mut self, hit: Hit) {
+        self.now = Instant::now();
+        match hit {
+            Hit::Cite { path, line } => self.go_cite(&path, line),
+            Hit::Sent(msg) => self.inspect(msg),
+            Hit::Map(msg) => self.map_answer(msg),
+            Hit::Suggest(n) => {
+                if let Some(question) = self.chat.suggestions.get(n).cloned() {
+                    self.ask(&question);
+                }
+            }
+            Hit::Input => self.chat.typing = true,
+            Hit::Close => {
+                self.chat.set_open(false, self.now);
+                self.keep_stop_in_view();
+            }
+            Hit::Stop => self.stop_answer(),
+            Hit::Fresh => {
+                if let Some(ai) = &self.ai {
+                    ai.forget();
+                }
+                self.chat.clear();
+            }
+        }
+    }
+
+    fn press_chip(&mut self, chip: Chip) {
+        match chip {
+            Chip::Ask => {
+                self.chat.set_open(true, self.now);
+                self.chat.typing = true;
+            }
+            Chip::Explain => self.explain(),
+            Chip::Narrate => self.narrate(),
+        }
+    }
+
+    /// What stands on the map for a place an answer cites.
+    fn cited_item(&self, path: &str, _line: u32) -> Option<usize> {
+        let scene = self.scene.as_ref()?;
+        Some(scene.on_map(scene.file_item(path)?))
+    }
+
+    /// Selects a place on the map and brings it into view.
+    fn show_place(&mut self, path: &str, sym: Option<i64>) -> Option<usize> {
+        let scene = self.scene.as_mut()?;
+        let file = scene.file_item(path)?;
+        let target = sym.and_then(|s| scene.sym_item(file, s)).unwrap_or(file);
+        let changed = scene.bring_out(target);
+        let at = scene.on_map(target);
+        if changed {
+            self.relayout();
+        }
+        self.select(Some(at));
+        let rect = self.scene.as_mut()?.place(When::Settled).iter().find(|p| p.item == at).map(|p| p.rect)?;
+        self.show_rect(&rect, false);
+        Some(at)
+    }
+
+    /// Follows a citation: opens the code it names with the line marked and,
+    /// unless a path is being read, selects where it is on the map.
+    pub fn go_cite(&mut self, path: &str, line: u32) {
+        self.now = Instant::now();
+        let what = if line > 0 { format!("{path}:{line}") } else { path.to_string() };
+        let Some(place) = self.reader().and_then(|r| query::place(r, &what).ok()) else { return };
+        if let Some(file) = place.file {
+            let marks = if line > 0 { vec![line] } else { Vec::new() };
+            let shown = self.shown(file, place.sym, place.name.clone(), what, "Cited in the answer".to_string(), marks, Vec::new());
+            self.drawer.show(shown, self.now);
+        }
+        if self.play.as_ref().is_some_and(|p| !p.leaving) {
+            self.keep_stop_in_view();
+        } else {
+            self.show_place(&place.path, place.sym);
+        }
+    }
+
+    /// Plays on the map the places an answer pointed at or, failing that, cites.
+    pub fn map_answer(&mut self, msg: usize) {
+        let Some(mut places) = self.chat.msgs.get(msg).map(|m| m.places.clone()) else { return };
+        if places.is_empty() {
+            let cited = self.chat.cites_of(msg);
+            if let Some(reader) = self.reader() {
+                places = cited.iter().filter_map(|c| query::place(reader, c).ok()).collect();
+            }
+        }
+        self.point_at(&places);
+    }
+
+    /// Shows places on the map in the order given: one is selected, several
+    /// become a path with numbered stops that plays like one of the guide's.
+    pub fn point_at(&mut self, places: &[Place]) {
+        self.now = Instant::now();
+        let mut hops: Vec<query::Hop> = Vec::new();
+        for p in places {
+            let known = self.scene.as_ref().is_some_and(|s| s.file_item(&p.path).is_some());
+            if !known || hops.last().is_some_and(|h| h.path == p.path && h.sym == p.sym) {
+                continue;
+            }
+            hops.push(query::Hop { sym: p.sym, name: p.name.clone(), path: p.path.clone(), line: p.line, prov: 0, via_line: 0 });
+        }
+        match hops.as_slice() {
+            [] => return,
+            [one] => {
+                let (path, sym) = (one.path.clone(), one.sym);
+                self.close_flow();
+                self.show_place(&path, sym);
+                return;
+            }
+            _ => {}
+        }
+        self.close_flow();
+        self.guesses = vec![false; hops.len()];
+        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched: 0 });
+        self.play = Some(Play::new(self.now));
+        self.flow_title = "Pointed out in the answer".into();
+        self.flow_touch = "".into();
+        self.flow_id.clear();
+        self.selected = None;
+        self.relayout();
+        self.frame_flow();
+        self.relight();
+        // Several places inside one closed box would be a path of one stop,
+        // which shows nothing. The box is opened until they come apart.
+        for _ in 0..4 {
+            if self.play.as_ref().is_none_or(|p| p.stops.len() > 1) || self.deeper_stops().is_empty() {
+                break;
+            }
+            self.deepen();
+        }
+        if self.drawer.reading().is_some() {
+            self.show_code();
+        }
+    }
+
+    /// Opens the drawer on exactly what was put in front of the model for one message.
+    pub fn inspect(&mut self, msg: usize) {
+        let Some(m) = self.chat.msgs.get(msg) else { return };
+        let Some(sent) = &m.sent else { return };
+        let chat = self.chat.width(self.whole.2, self.now).1;
+        let full = crate::drawer::DRAWER_W.min((self.whole.2 - chat) * 0.46);
+        let width = (((full - 100.0) / 7.3) as usize).max(28);
+        let mut lines: Vec<String> = Vec::new();
+        let mut heads: Vec<u32> = Vec::new();
+        let mut section = |title: String, body: &str| {
+            if body.trim().is_empty() {
+                return;
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            heads.push(lines.len() as u32 + 1);
+            lines.push(format!("{title}  \u{b7}  about {} tokens", query::approx_tokens(body)));
+            lines.extend(wrap_chars(body.trim_end(), width));
+        };
+        if sent.new_thread {
+            section("INSTRUCTIONS".into(), &sent.base);
+            section("STANDING NOTES AND REPOSITORY MAP".into(), &sent.developer);
+            section("TOOL DEFINITIONS".into(), &sent.tools);
+        }
+        section("MESSAGE".into(), &sent.message);
+        for (n, call) in sent.calls.iter().enumerate() {
+            section(format!("LOOKUP {}: {} {}", n + 1, call.name, call.items.join(", ")), &call.result);
+        }
+        if !sent.requests.is_empty() {
+            let table: Vec<String> = sent
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(n, u)| format!("{}: {} in, {} of it cached; {} out", n + 1, u.input, u.cached, u.output))
+                .collect();
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            heads.push(lines.len() as u32 + 1);
+            lines.push("WHAT EACH REQUEST USED, AS CODEX REPORTED IT".to_string());
+            lines.extend(table);
+        }
+        let note = if m.from_cache {
+            "Nothing was sent this time: the result was kept from when this was last asked"
+        } else if sent.new_thread {
+            "This began a conversation, so the instructions went with it"
+        } else {
+            "Sent into a conversation under way: its instructions, map and tool definitions went once, at its start"
+        };
+        let place = format!(
+            "{} requests  \u{b7}  {} in, {} of it cached  \u{b7}  {} out",
+            m.usage.requests, m.usage.input, m.usage.cached, m.usage.output
+        );
+        let shown = Shown {
+            title: "What was sent".into(),
+            place: place.into(),
+            note: note.into(),
+            start: 1,
+            lines: lines.iter().map(|l| Shown::tidy(l)).collect(),
+            cut: 0,
+            calls: heads,
+            exits: Vec::new(),
+            aside: true,
+        };
+        self.drawer.show(shown, Instant::now());
+        self.keep_stop_in_view();
+    }
+}
+
+impl EntityInputHandler for MapView {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        let input = &self.chat.input;
+        let (start, end) = (input.from_utf16(range.start), input.from_utf16(range.end));
+        *adjusted = Some(input.to_utf16(start)..input.to_utf16(end));
+        Some(input.text[start..end].to_string())
+    }
+
+    fn selected_text_range(&mut self, _ignore_disabled: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        let at = self.chat.input.to_utf16(self.chat.input.cursor);
+        Some(UTF16Selection { range: at..at, reversed: false })
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        let input = &self.chat.input;
+        input.marked.as_ref().map(|m| input.to_utf16(m.start)..input.to_utf16(m.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.chat.input.marked = None;
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat.typing {
+            return;
+        }
+        let input = &mut self.chat.input;
+        let range = range.map(|r| input.from_utf16(r.start)..input.from_utf16(r.end));
+        let text: String = text.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+        input.replace(range, &text);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat.typing {
+            return;
+        }
+        let input = &mut self.chat.input;
+        let range = range.map(|r| input.from_utf16(r.start)..input.from_utf16(r.end));
+        input.replace(range, new_text);
+        input.marked = (!new_text.is_empty()).then(|| input.cursor - new_text.len()..input.cursor);
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, _range: Range<usize>, _element: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        Some(bounds_of(&self.chat.input_rect))
+    }
+
+    fn character_index_for_point(&mut self, _point: gpui::Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for MapView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.tick(Instant::now()) {
@@ -2338,6 +3084,14 @@ impl Element for MapCanvas {
         cx: &mut App,
     ) {
         self.view.update(cx, |view, cx| view.paint(bounds, window, cx));
+        // While the question box has the keyboard, typed text comes to it.
+        let (typing, focus, input) = {
+            let view = self.view.read(cx);
+            (view.chat.typing, view.focus.clone(), view.chat.input_rect)
+        };
+        if typing {
+            window.handle_input(&focus, ElementInputHandler::new(bounds_of(&input), self.view.clone()), cx);
+        }
 
         macro_rules! listen {
             ($event:ty, $handler:ident, $needs_hover:expr) => {{
@@ -2362,6 +3116,23 @@ impl Element for MapCanvas {
         listen!(MouseUpEvent, mouse_up, false);
         listen!(ScrollEvent, scroll, true);
         listen!(PinchEvent, pinch, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_is_wrapped_without_losing_its_shape() {
+        let text = "crates/core  dir  21 files  uses ignore, grep-printer\n\n    indented line that is long enough to wrap\nshort";
+        let lines = wrap_chars(text, 24);
+        assert!(lines.iter().all(|l| l.chars().count() <= 24), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.is_empty()).count(), 1);
+        assert!(lines.iter().filter(|l| l.contains("indented") || l.contains("wrap")).all(|l| l.starts_with("    ")));
+        assert_eq!(lines.last().map(String::as_str), Some("short"));
+        // A word longer than the line is kept whole rather than cut.
+        assert_eq!(wrap_chars("a_very_long_identifier_name x", 8), vec!["a_very_long_identifier_name", "x"]);
     }
 }
 

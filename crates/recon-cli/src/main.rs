@@ -1,3 +1,5 @@
+mod ask;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -102,6 +104,69 @@ enum Cmd {
         #[arg(long)]
         tree: bool,
     },
+    /// Ask the model a question about an indexed repository, through Codex,
+    /// and print what the answer cost. Further questions follow up in the
+    /// same conversation.
+    Ask {
+        path: PathBuf,
+        #[arg(required = true)]
+        questions: Vec<String>,
+        /// A line saying where the user is looking, as the app would send it. Repeatable.
+        #[arg(long)]
+        at: Vec<String>,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Have the model say what a symbol, file or directory is for. The
+    /// result is kept, so asking again costs nothing until the code changes.
+    Explain {
+        path: PathBuf,
+        /// A name, `Type::method`, or a path.
+        what: String,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Have the model narrate one of the paths from an entry point or function.
+    Narrate {
+        path: PathBuf,
+        start: String,
+        /// Which of its paths, counting from 1.
+        #[arg(long, default_value_t = 1)]
+        which: usize,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct ModelArgs {
+    /// Model id. Omitted uses the Codex default.
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort. Omitted uses the Codex default for questions and low for the rest.
+    #[arg(long)]
+    effort: Option<String>,
+    /// Write every protocol message to this file.
+    #[arg(long)]
+    raw_log: Option<PathBuf>,
+    /// Print what was sent to the model as well as what came back.
+    #[arg(long)]
+    sent: bool,
+    /// Print what would be sent and its size, and send nothing.
+    #[arg(long)]
+    dry: bool,
+    /// Start a fresh thread, from a recap, once a request's input passes this many tokens.
+    #[arg(long)]
+    thread_limit: Option<i64>,
+    /// Tokens each request may use before its lookups are cut off, as the app's session limit would.
+    #[arg(long)]
+    allowance: Option<i64>,
+}
+
+impl ModelArgs {
+    fn common(self) -> ask::Common {
+        ask::Common { model: self.model, effort: self.effort, raw_log: self.raw_log, sent: self.sent, dry: self.dry, thread_limit: self.thread_limit, allowance: self.allowance }
+    }
 }
 
 fn db_for(db: &Option<PathBuf>, repo: &Path) -> PathBuf {
@@ -233,6 +298,9 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::Ask { path, questions, at, model } => ask::ask(&path, &db_for(&cli.db, &path), &questions, &at, &model.common())?,
+        Cmd::Explain { path, what, model } => ask::explain(&path, &db_for(&cli.db, &path), &what, &model.common())?,
+        Cmd::Narrate { path, start, which, model } => ask::narrate(&path, &db_for(&cli.db, &path), &start, which, &model.common())?,
         Cmd::Entries { path } => {
             let store = Store::open(&db_for(&cli.db, &path))?;
             let found = query::entries(&store)?;

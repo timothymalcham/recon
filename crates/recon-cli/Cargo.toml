@@ -10,5 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 recon-core = { path = "../recon-core" }
+recon-ai = { path = "../recon-ai" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

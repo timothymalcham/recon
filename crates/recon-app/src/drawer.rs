@@ -33,6 +33,8 @@ pub struct Shown {
     pub calls: Vec<u32>,
     /// Line numbers where the function leaves the process.
     pub exits: Vec<u32>,
+    /// Not code from the repository: what was sent to the model.
+    pub aside: bool,
 }
 
 impl Shown {
@@ -74,6 +76,11 @@ impl Drawer {
         if !self.is_open() {
             self.open.retarget(1.0, SLIDE, now);
         }
+    }
+
+    /// The code being read, as its title and place.
+    pub fn reading(&self) -> Option<(&SharedString, &SharedString)> {
+        self.shown.as_ref().filter(|s| self.is_open() && !s.aside).map(|s| (&s.title, &s.place))
     }
 
     pub fn close(&mut self, now: Instant) {

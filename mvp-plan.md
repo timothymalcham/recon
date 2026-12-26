@@ -78,7 +78,7 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 4; an index with another version is rebuilt on open). Version 4 changed no table: the Python and TypeScript extractors record more (see "Guide"), so an index made by an older build has to be made again:
+As built (schema version 5; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again:
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
@@ -152,6 +152,19 @@ The chat drives the canvas. Answers cite entities as chips that highlight on hov
 
 **Line-by-line walkthrough** is on demand for one symbol: one call returns ordered steps (line range plus a note), the code drawer spotlights each range in turn, and the result is cached by content hash.
 
+What Phase 4 built of this. It was built against a stand-in that answers from a fixed text, and then run against Codex 0.180.0 (see "Build order"):
+
+- **Chat column.** 380 points on the right (a third of a narrow window), opened with `/` or the "Ask" button on the map. The code drawer now slides in to its left and takes 46% of what the chat leaves. Painted by hand like the rail and the drawer: the app still does not depend on GPUI Kit, so the table below describes a plan that was not followed.
+- **Asking.** A question box built on GPUI's text-input handler, so typing goes through the system's input method. Return sends, shift-return breaks the line, escape stops an answer or gives the keyboard back to the map. Before anything is asked the column offers three questions made from the repository's name and its first entry point.
+- **Answers.** Each lookup the model makes is listed above the answer as it happens ("trace main"). The text is written out as it arrives, at 90 characters a second or faster when it is behind. `Code`, bold text and bullets are drawn as such. The model is told to write no tables, code blocks or headings, since the column is narrow; when it writes them anyway a table row is read across with a mark between its cells and a code block keeps its line breaks and indentation. A stopped answer keeps what had arrived, and the lookups it had made are counted and stay available to the next question.
+- **Citations.** Every `path:line` in an answer is a link. Pointing at it lights the box that holds it on the map. Clicking it opens the code in the drawer with that line marked and selects the place on the map.
+- **On the map.** When the model calls `show`, or the reader clicks "On the map" under an answer, the places become a path with numbered stops that plays exactly like one of the guide's: it is drawn on whatever is visible, can be stepped with the arrow keys and opened one level deeper. The drawer says "pointed out in the answer" instead of "calls", since nothing says these places call one another. One place alone is selected and brought into view. When every place falls inside one closed box, which would make a path of a single stop, that box is opened until they come apart: on django the three steps from `QuerySet.filter` to the SQL compiler all sat in `db`.
+- **Meter.** Under each answer: new input, cached input, output and the number of lookups, as Codex reports them ("4,060 new · 3,700 cached · 360 out · 2 lookups"). The column's header carries the session's total. `RECON_TOKEN_CAP` sets a limit; there is no setting for it in the window yet. The limit is soft. Once a question in flight has used what was left, its further lookups are refused and the model answers from what it has, and after that nothing more is sent. The requests needed to finish still run, each carrying the thread: a cap of 12,000 ended at 24,964.
+- **Inspector.** "What was sent" opens the drawer on the exact text behind one answer: the instructions, the standing notes and repository map, the tool definitions, the message, every lookup with what it returned, and what each model request used. For a later question in a conversation it shows only what that question added and says the rest went once.
+- **Cards.** "Explain this" on the selected box, file or function (or `e`) asks for two or three sentences on what it is for. The prompt is built from the index: for a function its callers, callees and at most 30 lines; for a file its outline; for a directory what is in it and what it uses most.
+- **Tours.** "Narrate this path" in a path's caption (or `n`) asks once for a line about every step. The lines then show in the caption as the path is stepped through, and the whole reply stays in the chat. Cards and tours are kept in a file beside the index, named by a fingerprint of the model and every byte sent, so asking again sends nothing and says so.
+- **Not built.** "Start here" and Domains in the rail. Cards are not shown on the boxes themselves, only in the chat. A conversation is lost when the app closes. A citation to a line more than 600 lines into a file with no function around it opens the file's top. With the rail, the drawer and the chat all open in a 1,440-point window the map is left 270 points.
+
 ### What GPUI gives us and what it does not
 
 | Part | Plan | Risk |
@@ -212,6 +225,8 @@ Things to know:
 - **Sign-in.** Recon reuses the existing Codex login and never reads, stores or forwards the token. Codex can also be signed in with an API key, which gives a pay-per-token path with no extra work on our side. Not yet tested.
 - **Usage.** Codex reports input, cached input and output tokens after every model request. That feeds the meter.
 - **Start-up.** An isolated thread answered a one-word question 3.7 s after the process started. A long-lived app server should be faster per question; not yet measured.
+- **Which Codex.** A machine can hold several installs. This one has three: an npm install at 0.125.0 that is first on `PATH`, the standalone 0.180.0 under `~/.codex`, and a bun install. Recon runs `--version` on each one it finds and uses the newest that works. When `RECON_CODEX` names one, that is the only one run. Since Phase 4 the server is started on the first question and kept for the session.
+- **Flagged by macOS.** On 2026-12-26, during Phase 4, macOS reported "the codex application" as malware and moved it to the Trash. Which file it was is not confirmed: the npm install's binary is missing and the standalone one was still in place when last looked at. Nothing was restored or overridden. The standalone 0.180.0 is signed by OpenAI's Developer ID (team 2DC432GLL2) with a valid signature, and the user approved running that one install the same day; everything in Phase 4 that names Codex ran on it alone, through `RECON_CODEX`. The other installs were not run and the cause of the warning is still not known.
 - **Policy.** OpenAI's app-server docs say: "App-server authentication has never been permitted for commercial or hosted services." By the research pass's reading of the same page, local and open-source apps are tolerated and OpenAI points product builders to a "Sign in with ChatGPT" partner programme with a waitlist. So this route fits a free local tool. **If Recon is ever sold, it needs that programme or an API-key-only mode.** Read the page yourself before any release.
 
 Out of the MVP by decision: Claude, direct API keys for other providers, and serving Recon's tools over MCP to an outside agent.
@@ -222,8 +237,8 @@ The rule: the model sees handles and outlines, and asks for source only by exact
 
 **Fixed overhead per thread**
 
-- Recon's instructions and tool definitions together: measured at 530 tokens with five tools (`search`, `trace`, `neighbors`, `outline`, `read`). The sixth, `show`, is not built yet.
-- A repo map of 1,000 tokens or less: the System-level nodes with one line each.
+- Recon's instructions and tool definitions together: measured at 530 tokens with five tools (`search`, `trace`, `neighbors`, `outline`, `read`). With the sixth, `show`, and the paragraphs on how to use it and how to write for a narrow column, a thread's first request is 926 to 963 tokens on ripgrep as Codex counts it, question and repo map included (the estimate at four characters a token was 1,043), 1,189 on django and 1,664 on cal.com. A plain Codex thread on this machine starts at 16,800 to 19,000.
+- A repo map of 1,000 tokens or less: the System-level nodes with one line each. Built: one line per top-level box with its kind, size and the three things it uses most, going a level further into any box that holds 60% of the code. By the same estimate it is 216 tokens for ripgrep, 385 for django, 742 for vscode, 804 for cal.com and 977 for zed.
 - These three come first and never change during a thread, so Codex's prompt cache covers them.
 
 **Per tool result**
@@ -233,11 +248,11 @@ Every tool except `search` takes up to three items per call, so several lookups 
 | Tool | Returns | Cap per item | Measured |
 |---|---|---|---|
 | `search` | Signature and location per hit | 8 hits | 62 to 146 tokens for 4 to 5 hits |
-| `trace` | The call tree below a function, as deep as fits | 500 tokens | 236 to 577 tokens |
+| `trace` | The call tree below a function, as deep as fits. Each function shows its first eight callees; the rest are named in call order, methods of one type grouped (`Builder::{a, b}`) | 500 tokens, plus up to 2,400 characters of names | 236 to 577 tokens; 791 for cal.com's booking worker, which calls 78 functions |
 | `neighbors` | What a symbol calls and what calls it, with provenance marks and "+N more" | 10 per side | About 200 tokens |
 | `outline` | A file's symbols. Drops docs, then private members, as the budget tightens | 500 tokens | 495 tokens for a file of 4,322 |
 | `read` | Source for one symbol or line span, from indexed files only | 60 lines | 130 to 690 tokens |
-| `show` | Moves the canvas. Returns "ok" | 5 tokens | Not built yet |
+| `show` | Points at up to eight places on the map, in order. Returns "ok", or names what is not on the map. Does not count as a lookup; two calls a question | 5 tokens | Called once in every flow question asked, with 3 to 10 places. Usually in a request of its own, not with the last lookup as asked, which costs one more round trip |
 
 **Fewer, fuller round trips.** The spike's first tool set returned one small thing per call. The model spent its six calls on single lookups and gave an incomplete answer, where plain Codex batched several greps into one shell command and answered fully. Adding `trace` and three-item batching fixed that. The lesson for every later tool: shape it so one call can settle a whole sub-question.
 
@@ -250,7 +265,7 @@ Every tool except `search` takes up to three items per call, so several lookups 
 
 **Per conversation**
 
-- A thread continues for follow-ups until its input passes about 15,000 tokens. Then Recon starts a fresh thread from a recap it builds itself without a model call: the questions asked, the symbols cited, and the first sentence of each answer.
+- A thread continues for follow-ups only while its input is under 4,000 tokens, which in practice means after a light question. Otherwise the next question starts a fresh thread, the old one is released, and the new one is given a recap Recon builds itself without a model call: for each earlier question the first sentence of its answer and the places it cited, and the last answer whole (up to 1,600 characters), since that is what "and which of those…" leans on. The limit was 15,000 until it was measured; see "In one conversation".
 - Cards and tour narration run at low reasoning effort. Chat uses what the user picks.
 - Every generated card, tour and walkthrough is keyed by the fingerprint of its inputs, so unchanged code never costs twice.
 
@@ -258,7 +273,43 @@ Every tool except `search` takes up to three items per call, so several lookups 
 
 - Each answer shows its tokens (new, cached, output). A session total and an optional cap sit in the status bar. A "what was sent" inspector shows the exact context of any turn.
 
-Still to measure: the same comparison over ten or more questions across the three languages, follow-up questions in one thread, and the cost of cards and tours.
+What `recon ask --dry`, `explain --dry` and `narrate --dry` print without sending anything, on ripgrep: a first question would carry about 1,010 tokens before any lookup; a tour of a four-step path 373 tokens of facts and 71 of instructions; a card 140 tokens for a directory, 445 for a file and 644 for a function. These are estimates at four characters a token. As Codex counts them: a tour of that path 541 tokens in and 116 out, a card for a file 647 in and 55 out, a card for a function 804 in and 59 out, each in 4 to 6 seconds at low effort.
+
+**The cost test, on six questions.** Two flow questions each on ripgrep, django and cal.com, asked once of Recon and once of plain Codex as configured on this machine, same model (`gpt-6.3-astra`), default effort, on 2026-12-26:
+
+| Question | Recon: input (uncached), output | Plain Codex: input (uncached), output | Recon's share of input | of uncached |
+|---|---|---|---|---|
+| ripgrep: which files are skipped | 47,264 (10,061), 656 | 133,155 (14,603), 1,078 | 35% | 69% |
+| ripgrep: from chosen file to printed line | 40,846 (9,119), 742 | 119,586 (20,347), 1,565 | 34% | 45% |
+| django: request to view | 19,787 (5,148), 616 | 60,492 (10,882), 951 | 33% | 47% |
+| django: `filter` to SQL | 34,019 (7,669), 745 | 131,000 (13,337), 2,428 | 26% | 58% |
+| cal.com: booking, handler to database | 27,969 (5,890), 703 | 202,212 (25,713), 3,127 | 14% | 23% |
+| cal.com: available time slots | 31,716 (6,635), 739 | 318,521 (30,996), 2,541 | 10% | 21% |
+| **All six** | **201,601 (44,522), 4,201** | **964,966 (115,878), 11,690** | **21%** | **38%** |
+
+- **Tokens.** Recon used a fifth of plain Codex's input overall and never more than 35%. Counting only input the cache did not cover, it used 38% overall, but 58% and 69% on two of the six. Recon answered in 26 to 32 seconds, plain Codex in 37 to 100.
+- **Citations.** All 40 file-and-line citations in Recon's six answers point at a line within three of where the named function is. Every file and line plain Codex cited exists.
+- **Answers.** On the four Rust and Python questions Recon's answer walks the same path end to end as plain Codex's, in about 200 words against 300 to 670. On the two cal.com questions it stopped short, and said so: the booking answer ended at `RegularBookingService::createBooking` without reaching the database write, and the slots answer left out how each host's busy times are subtracted. Plain Codex covered both. So the second half of the cost test, an answer at least as good, held on four questions of six.
+- **Why the cal.com answers stopped, and the fix.** Three ordinary TypeScript habits were invisible to the index. The booking service calls its 2,100-line worker as `handler.bind(this)(...)`. The function that saves is exported as `export const createBooking = withReporting(_createBooking, ...)`, a constant, so calls to it led nowhere. The availability service wraps its methods the same way as class fields (`getUsersAvailability = withReporting(this._getUsersAvailability.bind(this), ...)`). All three are now followed: calls through `bind`, `call` and `apply`; a class field assigned from a call that binds one of the class's own methods; and a top-level constant assigned from a call whose first argument is a function the same file has already defined. On cal.com that is 121 more resolved references (18,815 to 18,936) and 32 more through `this`. And a trace used to show a function's first eight callees and "+68 more"; it now names the rest. Asked again, Recon's booking answer goes from the web handler through the worker to `tx.booking.create` at `createBooking.ts:144` for 30,489 tokens of input (15% of plain Codex's), and the slots answer includes the per-host step that subtracts busy times, for 30,798 (10%). Neither says anything is missing. So after the fixes all six answers cover the path asked about, with the caveat that the other four were not asked again.
+- **What the wrapper rule does not cover.** A wrapped function that is imported and not defined in the same file, as in most of cal.com's `export const POST = defaultResponderForAppDir(handler)`.
+- **The model spends its whole budget.** Recon made 5 or 6 lookups on every question, then usually one more request for `show`: 6 to 8 requests where plain Codex made 3 to 10.
+
+**In one conversation.** Each request carries everything before it, and a question takes seven or eight requests, so a thread's size is paid many times over.
+
+| Run | Question 1 | Question 2 | Question 3 | Question 4 |
+|---|---|---|---|---|
+| Limit 15,000: one thread throughout | 28,702 | 36,474 (began at 7,209) | 102,101 (began at 10,755) | |
+| Limit 6,000 | 40,009 | 18,237, fresh thread | 63,103 (began at 5,583, under the limit) | 32,384, fresh thread |
+| Limit 4,000, the default now | 32,652 | 18,001, fresh thread | 31,818, fresh thread | |
+
+Input tokens, same three questions on ripgrep; the fourth was "Which of those steps would I change to add a new output format?".
+
+- A question asked on a thread already at 5,600 tokens cost 63,000; at 10,800 it cost 102,000. A fresh one costs 18,000 to 40,000.
+- Carrying costs little that the cache does not cover: uncached input was 3,674 to 6,942 for questions asked in a thread and 5,273 to 9,956 for fresh ones. A fresh thread pays about 2,500 uncached tokens more. So which is cheaper depends on what cached input costs, which a subscription does not say. At a tenth of the price the two break even with a thread near 3,600 tokens; counted at full price a fresh thread always wins.
+- A fresh thread lost nothing that showed. The second question ("And where are .gitignore files actually parsed?") made the same lookups either way. The fourth, which only makes sense with the third answer in view, was answered from the recap: "Primarily step 6 (report matches), with some wiring in steps 3 and 7".
+- The limit is therefore 4,000. At that setting the three questions cost 82,471 together, against 167,277 at 15,000, and the third answer walks the same seven steps as before.
+
+Still to measure: more questions, and ones that are not about flow; the same question asked several times, since one run of each says nothing about spread (the same first question cost 28,702 in one run and 40,009 in another); whether four lookups would answer as well as six; and a conversation of follow-ups that each need more than the last answer.
 
 ## Resource budget
 
@@ -371,7 +422,49 @@ Faults found on the way and fixed: zed's `zed` was hidden behind "Show all 37" b
 
 Owed: everything Phase 2 still owes, since this phase was also judged from stills; the path query moved off the drawing thread before a repo larger than zed makes it noticeable; a path starting from any function on the map; a way to find one of zed's 37 programs other than scrolling; syntax colouring in the drawer; and a look at what a path through name-matched steps should say when most of its steps are guesses, which the paths looked at did not show (on ripgrep the most was two steps of six).
 
-**Phase 4. AI.** The spike's Codex client made long-lived and streaming, the six tools, context broker, cards, tours, meter and inspector. Done when the two MVP tests pass.
+**Phase 4. AI.** **Built and run against Codex. The cost test is met on tokens, and on the answers once three gaps in the TypeScript index were closed; the understanding test has not been run.** The spike's Codex client made long-lived and streaming, the six tools, context broker, cards, tours, meter and inspector. Done when the two MVP tests pass.
+
+What was built is under "Interface" (the chat column, citations, the meter, the inspector, cards and tours), "Model access" and "Keeping context small". The code is a new crate, `recon-ai`, that the app and the CLI both use: the Codex client, the six tools with their budgets and ledger, the repository map, the recap that starts a fresh thread once one passes 15,000 tokens of input, the card and tour prompts and their cache. The CLI gained `recon ask`, `explain` and `narrate`, each with `--dry`.
+
+macOS flagged a Codex binary as malware partway through (see "Model access"). The window was then built against a stand-in session (`RECON_FAKE_AI`), which answers one fixed text about ripgrep with made-up token counts but builds everything it shows as sent from the real index. Once the user had approved the standalone 0.180.0, everything was run against it.
+
+What was checked against Codex 0.180.0, on 2026-12-26:
+
+- *The client.* It worked on first contact. One server is kept for the session; text arrives in pieces (464 for one answer); each thread is confirmed isolated; cards and tours run on threads with no tools at low effort; a second request for the same card is answered from the file beside the index and sends nothing.
+- *Stopping.* An answer stopped 15 seconds in: Codex acknowledged the interrupt, the five lookups already made stayed listed with their 25,364 tokens counted, and the follow-up question used them and needed only two more.
+- *A long conversation.* A fresh thread was started from a recap when the limit was passed (see "Keeping context small").
+- *The window.* On ripgrep a question typed through the window's key handlers was answered with its lookups listed as they happened, its places played on the map, a citation opened in the drawer and the inspector showing what was sent. A tour and a card made by the command line were found in the cache by the app.
+- *The cost test.* Six questions on three repositories; see "Keeping context small".
+
+Faults the real model showed and the stand-in could not, all fixed: it names functions by module (`flags::parse`), which the map could not place; it writes tables, fenced code and headings, which the column drew raw; and calls through `bind` were missing from the index. One fault of the test's own making: the baseline program from the spike, built before the index format changed, reset two test indexes when it opened them. An index is rebuilt at no loss, but an old program and a new one must not share one.
+
+What was checked with the stand-in before that, the same day:
+
+- *The window.* On ripgrep, scripted: a question typed and sent; two lookups listed; the answer written out; its four places played on the map as stops `main`, `run`, `search`, `build`; a citation followed to `HiArgs::walk_builder` at `crates/core/flags/hiargs.rs:896` with the line marked; the inspector opened on 216 lines covering instructions, map, tool definitions, message, both lookups and three requests; a tour's four lines shown step by step in the path's caption; a card for `crates/core/search.rs`.
+- *Typing.* Keys were sent through the window's own key dispatch and text-input handler, not the view's functions: `/` opened the box without typing a slash, capitals, spaces, punctuation and backspace arrived, return sent, escape gave the keyboard back. This is GPUI's simulated keystroke, one layer short of the system's own. Paste and an input method composing text are written and untested.
+- *Other repos.* The same script on django and vscode: the stand-in's places do not exist there and were ignored without fault.
+- *Paint cost.* 0.9 to 1.9 ms a frame on average while an answer is written, 4.3 ms at worst. No frames are asked for while waiting for the model.
+- *Memory.* Resident size with a question asked, the inspector open and a card requested: 89 MB on ripgrep against 83 without the chat, 166 MB on vscode against 165.
+- *Tests.* 45 pass: 22 in the engine, 7 in `recon-ai`, 16 in the app. New ones cover finding a place by line, name, module path or directory, calls through `bind`, citations, the recap, the tour reply, the fingerprint and cache, the question box, table rows, and how the inspector wraps text.
+
+What a second pass checked against Codex 0.180.0, the same day, after the first left four things open:
+
+- *The cal.com answers and long conversations.* See "Keeping context small".
+- *"New conversation".* In the window: a question, the link, then "And what calls it?". The old thread was released, a new one started with no recap, and the model asked which function was meant.
+- *Codex stopping partway.* The server process was killed 12 seconds into an answer. The chat said so, the three lookups made and their 5,586 tokens stayed counted, and the next question started a new server and was answered.
+- *Signed out.* With Codex pointed at an empty home directory (the user's login was not touched), the first question got "Codex is not signed in. Run `codex login`…" and nothing was sent.
+- *Other refusals.* A model that does not exist returns Codex's own message. A `RECON_CODEX` that names nothing says so and runs nothing else.
+- *The token cap.* With 12,000 allowed on django, the first question had its last lookup refused and finished at 24,964; the second was refused in the window and nothing was sent. The cap stops new spending but not the question in flight.
+- *The window on four more repositories.* One question typed through the key handlers on django, cal.com, zed and vscode: each was answered, its places were drawn on the map (seven places as two stops on zed, eight as six on vscode), its first citation opened in the drawer at the right function, and the inspector opened. 32,641 to 46,528 tokens of input each.
+
+Not checked:
+
+- The understanding test, which needs a person who does not know the repository.
+- "New conversation" pressed while an answer is arriving (it now takes effect when the answer ends; the window does not offer the link then, so nothing exercised it).
+- The four ripgrep and django questions of the cost test after the changes to the index, the trace and the instructions.
+- Each cost figure is one run, and nobody has used the window by hand.
+
+Owed besides: everything Phases 2 and 3 still owe; wrapped functions that are imported; `show` sent with the last lookup, which would save a request on every question; a cap that holds, which means refusing a question that cannot fit in what is left instead of cutting it short; names written the way their language writes them (`QuerySet.filter`, not `QuerySet::filter`); a setting for the token limit; conversations kept across launches; cards on the map itself; and a decision on whether Recon should run every Codex install it finds just to compare versions, given what happened.
 
 **Phase 5. Depth and packaging.** Line-by-line walkthrough, signed macOS build.
 
@@ -390,15 +483,18 @@ In rough order of when to revisit:
 
 ## Risks
 
-- **Canvas feel.** GPUI is fast enough, but every judgement of the map, and now of a path playing on it, comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, nobody has yet opened boxes with a real trackpad, and whether half a second of travel and a second of rest per stop feels guided or slow is a guess. The mitigation named here before, using the app by hand before building Phase 3 on it, did not happen. Mitigation: use it by hand before Phase 4; the timings are three constants and exact-size text is the fallback.
+- **Canvas feel.** GPUI is fast enough, but every judgement of the map, and now of a path playing on it, comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, nobody has yet opened boxes with a real trackpad, and whether half a second of travel and a second of rest per stop feels guided or slow is a guess. The mitigation named here before, using the app by hand before building on it, has now been skipped twice, before Phase 3 and before Phase 4, and the chat is one more thing judged only from stills. Mitigation: use it by hand before Phase 5; the timings are a handful of constants and exact-size text is the fallback.
 - **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms, with a path playing too. Still not measured on a quiet machine or a ProMotion display.
 - **Paths that say little.** A path is only as long as the call graph is solid. Django's main entry has one path and it ends in a version check, because the real work is chosen by name at run time; vscode's `code` has one. The rail then looks thin on exactly the repos where a guide is most needed. Mitigation: the framework analyzers (routes and commands are entry points in their own right), and in Phase 4 letting the model propose where to start, marked as inferred.
 - **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
 - **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
+- **Codex flagged as malware.** macOS removed a Codex binary on this machine during Phase 4, and the cause is not known. The standalone install is properly signed and ran without complaint once the user approved it, so the likeliest reading is a false alarm on an old npm install, but that is a guess. Recon must never be the thing that talks a user past such a warning. Mitigation: run only the install the user names; find out which file it was before trusting the others; keep the stand-in so the window can be worked on without a model.
+- **Cheap but incomplete on weakly resolved code.** On cal.com Recon's first answers cost a tenth to a seventh of plain Codex's and missed the part the question was about, because the call graph thinned out exactly where the work is done. Three patterns were behind it and are fixed, and both answers are now complete. But they were found only because two questions happened to cross them. Every codebase has its own habits (decorators, dependency injection, wrappers that are imported) and the next will have gaps nobody has looked for. Plain Codex reads files and does not have this limit. Mitigation: ask the test questions on each new kind of repository and read where the answers hedge, since the model says when a trace ran dry; raise the budget when a trace comes back nearly empty.
+- **Follow-ups on a fresh thread.** Nearly every question now starts a thread that knows the conversation only through a recap. That held for the two follow-ups tried. One that needs something from three answers back, of which only a first sentence is kept, may not. Mitigation: the model can look things up again, which costs a lookup and not a wrong answer; watch for it in use.
 - **Codex terms.** The app-server route is not permitted for commercial or hosted products. Mitigation: decide early whether Recon will be sold. If so, apply to the partner programme or plan an API-key mode.
 - **Experimental Codex flag.** `isolatedDynamicTools` could change or be removed, and without it a thread costs about 30 times more before the question is even read. Mitigation: keep the Codex client behind one small interface, pin a tested version range, and refuse to start a chat on a server that does not confirm isolation.
-- **One-question evidence.** The 36% figure comes from a single flow question on a well-resolved Rust repo. Questions the index answers badly (zed's generic-heavy code, concept questions with no symbol to start from) may cost more or answer worse. Mitigation: a fixed set of test questions per language, run before and after every change to the tools.
+- **Thin evidence.** The cost figures are six flow questions, one run each, judged by the person who built the tool. Concept questions with no symbol to start from, zed's generic-heavy code, and the spread between runs are all unmeasured. Mitigation: a fixed set of test questions per language, run several times, before and after every change to the tools, with the answers read by someone else.
 - **GPUI churn.** Pre-1.0, breaking releases. Mitigation: pin GPUI and GPUI Kit together and upgrade on purpose.
 - **Layout stability.** Automatic layout tends to reshuffle on every change. Mitigation: lay out each group's children inside the group and persist positions.
 

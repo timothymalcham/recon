@@ -4390,6 +4390,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "recon-ai"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "recon-core",
+ "serde_json",
+]
+
+[[package]]
 name = "recon-app"
 version = "0.0.1"
 dependencies = [
@@ -4397,6 +4407,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "recon-ai",
  "recon-core",
  "serde_json",
 ]
@@ -4416,6 +4427,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "recon-ai",
  "recon-core",
 ]
 

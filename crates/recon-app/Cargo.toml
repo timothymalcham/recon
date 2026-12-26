@@ -16,6 +16,7 @@ shots = ["gpui_platform/test-support", "dep:image"]
 
 [dependencies]
 recon-core = { path = "../recon-core" }
+recon-ai = { path = "../recon-ai" }
 gpui = "=0.3.0"
 # font-kit: without it the macOS backend draws no text. runtime_shaders: compile the Metal
 # shaders at launch, so the build does not need Xcode's separately downloaded Metal Toolchain.

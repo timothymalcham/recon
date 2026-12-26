@@ -55,9 +55,17 @@ impl Visitor for JsV {
                 // Class property holding a function: `handle = () => { ... }`.
                 let name = cx.field_text(n, "name").to_string();
                 let name = if name.is_empty() { cx.field_text(n, "property").to_string() } else { name };
-                if let Some(v) = n.child_by_field_name("value").filter(|v| is_fn(v.kind())) {
+                let value = n.child_by_field_name("value");
+                if let Some(v) = value.filter(|v| is_fn(v.kind())) {
                     if is_plain_name(&name) {
                         let sig = cx.sig(n, v.child_by_field_name("body"));
+                        cx.add_sym(n, SymKind::Method, &name, sig, doc_before(cx, n), F_EXPORTED, true);
+                    }
+                } else if let Some(v) = value.filter(|v| v.kind() == "call_expression" && cx.text(*v).contains(".bind(this)")) {
+                    // A method wrapped on the way in: `run = traced(this._run.bind(this))`.
+                    // It is called as a method, and what it calls is what it wraps.
+                    if is_plain_name(&name) {
+                        let sig = cx.sig(n, Some(v));
                         cx.add_sym(n, SymKind::Method, &name, sig, doc_before(cx, n), F_EXPORTED, true);
                     }
                 }
@@ -111,6 +119,22 @@ impl Visitor for JsV {
                     }
                     "member_expression" => {
                         let obj = f.child_by_field_name("object");
+                        // `run.bind(this)(x)`, `run.call(this, x)` and
+                        // `run.apply(this, xs)` are calls to `run`.
+                        if let Some(o) = obj.filter(|o| o.kind() == "identifier")
+                            && matches!(cx.field_text(f, "property"), "bind" | "call" | "apply")
+                        {
+                            cx.add_ref(RefKind::Call, cx.text(o), "", n);
+                            return true;
+                        }
+                        // `this.run.bind(this)` is a use of the method `run`.
+                        if let Some(o) = obj.filter(|o| o.kind() == "member_expression")
+                            && cx.field_text(f, "property") == "bind"
+                        {
+                            let qual = o.child_by_field_name("object").map(|q| member_qual(cx, q)).unwrap_or("");
+                            cx.add_ref(RefKind::Method, cx.field_text(o, "property"), qual, n);
+                            return true;
+                        }
                         let scope = cx.enclosing_fn();
                         let made = obj
                             .filter(|o| o.kind() == "identifier")
@@ -277,6 +301,22 @@ fn declarator(cx: &mut Ctx, n: Node) {
         }
         None => {
             let stmt = statement_of(n);
+            // A function wrapped on its way out, `export const save =
+            // traced(_save, "save")`, is still a function, and it calls what
+            // it wraps. Only a function this file has already defined counts,
+            // so that `const app = create(config)` stays a variable.
+            let wrapped = value
+                .filter(|v| v.kind() == "call_expression")
+                .and_then(|v| v.child_by_field_name("arguments"))
+                .and_then(|args| args.named_child(0))
+                .filter(|first| first.kind() == "identifier")
+                .map(|first| cx.text(first))
+                .filter(|inner| cx.out.syms.iter().any(|s| s.kind == SymKind::Function && s.name == *inner));
+            if let Some(inner) = wrapped {
+                cx.add_sym(n, SymKind::Function, &name, collapse(cx.text(stmt), super::SIG_CAP), doc, flags, true);
+                cx.add_ref(RefKind::Call, inner, "", n);
+                return;
+            }
             let raw = cx.text(stmt).split('=').next().unwrap_or("");
             cx.add_sym(n, SymKind::Variable, &name, collapse(raw, 100), doc, flags, true);
         }
