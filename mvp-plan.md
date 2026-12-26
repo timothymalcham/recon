@@ -2,7 +2,7 @@
 
 Based on [deep-research-report.md](deep-research-report.md), the engine spike in [crates/recon-core](crates/recon-core/), the canvas spike in [crates/recon-canvas-spike](crates/recon-canvas-spike/) and the chat spike in [crates/recon-codex-spike](crates/recon-codex-spike/). This says what the first version is, how it is built, what it deliberately leaves out, and in what order to build it.
 
-Revised 2026-12-23 for four decisions: an all-Rust app on GPUI, languages in the order Rust, Python, TypeScript/JavaScript with framework support later, Codex as the only model route, and strict limits on what is sent to the model. The engine spike's measured numbers replace the earlier guesses, the canvas spike's results settle the GPUI question, and the chat spike's results (2026-12-24) settle the Codex one.
+Revised 2026-12-23 for four decisions (2026-12-24 for the Phase 1 results, 2026-12-25 for the resolver's memory): an all-Rust app on GPUI, languages in the order Rust, Python, TypeScript/JavaScript with framework support later, Codex as the only model route, and strict limits on what is sent to the model. The engine spike's measured numbers replace the earlier guesses, the canvas spike's results settle the GPUI question, and the chat spike's results (2026-12-24) settle the Codex one.
 
 ## What the MVP is
 
@@ -45,11 +45,11 @@ Two tests decide whether the MVP works:
               `codex app-server` (the user's own install and login)
 ```
 
-`recon-core` is a library with a thin CLI (`recon index`, `search`, `outline`, `sym`, `trace`, `dump`). The app and the CLI share it.
+`recon-core` is a library with a thin CLI (`recon index`, `watch`, `verify`, `entries`, `flows`, `map`, `search`, `outline`, `sym`, `trace`, `dump`). The app and the CLI share it.
 
 ### Index
 
-As built in the spike:
+As built:
 
 1. Walk the tree, respecting `.gitignore`, skipping vendored, generated, minified and oversized files.
 2. Skip files whose size and modified time are unchanged. Hash the rest. An unchanged hash means no work.
@@ -59,7 +59,10 @@ As built in the spike:
    - **Python.** Dotted and relative imports, bindings, `__init__` re-exports, `self`, `cls` and `super()` through base classes.
    - **TypeScript/JavaScript.** Relative specifiers, tsconfig `paths`, workspace packages, export and re-export chains, `this` and `super`.
 
-Still to build: the file watcher, and resolving only what a change touched (see "Resource budget").
+5. After an edit, resolve only what the change can reach. Each file carries two fingerprints: one of the names it declares, one of everything other files can see of it (signatures, visibility, imports, base classes). A body edit changes neither, so only that file is resolved again. A change to what a file declares also resolves the files that depend on it, the files with edges into it, and every file that mentions a name that was added, removed or redeclared. Each file keeps a small filter of the names it mentions, so that last set is found without reading any references. A changed glob import or base class, a changed manifest, or a change touching most of a language's files resolves that language in full.
+6. `recon watch` keeps the index in step with the working tree: file events are gathered until the tree has been quiet for 150 ms, then applied as one batch. Symbols stay in memory between batches and are released after 45 s without one. A changed manifest or ignore file, a moved directory or a very large batch falls back to the full walk.
+
+**An updated index equals a fresh one.** This is the property the whole phase rests on, so it is checked rather than assumed. `recon verify` rebuilds the index from scratch and compares every edge, file dependency, boundary mark, per-language count, entry point and package. Checked after each of seven kinds of edit (shifted lines, body edit, added function, renamed function, dropped import, new file, deleted file) on all five test repositories. Getting there meant removing every place the resolver chose between candidates by row id or hash-map order: ties now break by file path and position, the cache for re-export chains no longer keeps answers that depended on which question came first, and two crates that share a name (zed has a test fixture named `gpui`) are kept apart instead of merged.
 
 Every edge records how it was derived:
 
@@ -75,7 +78,16 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built: `files`, `symbols`, `imports`, `refs`, `edges`, `file_deps`, `symbols_fts`, `meta`. To add for the app: `groups` (package, module, domain), `entrypoints`, `flows` (computed lazily), `summaries` (keyed by input fingerprint, model and prompt version), and `layout` (saved positions, so the map stays put).
+As built (schema version 2; an index with another version is rebuilt on open):
+
+- `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
+- `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
+- `file_refs`, `file_head`: every reference, and the imports and base classes, as one compressed blob per file. `file_head` also holds the filter of mentioned names.
+- `edges`, `file_deps`, `boundaries`: what the resolver derives. Edges are keyed by the symbol they start in.
+- `packages`, `entrypoints`: rebuilt from the manifests whenever files or manifests are added or removed.
+- `symbols_fts`, `meta`.
+
+Groups and flows are not stored: the map (`query::map`) and flows (`query::flows`) are computed on demand in a few milliseconds. Still to add for the app: model-proposed domains, `summaries` (keyed by input fingerprint, model and prompt version), and `layout` (saved positions, so the map stays put).
 
 ### Projection: what the canvas shows
 
@@ -87,12 +99,16 @@ The canvas never shows the raw symbol graph. It shows three levels, built withou
 
 Domains ("Auth", "Billing") are an optional model-proposed layer over the System level, always marked as inferred.
 
+As built: `recon map <repo> [path]` returns one level at a time. Below the given path it shows the packages found there, or directories and files where there are none, each with its file, line and symbol counts and main language, test-only nodes last, and the dependencies between them summed from `file_deps`. A chain of single-child directories is one node. The System and Module levels both come from this one query; the File level is the existing outline and neighbours queries.
+
 ### Guide: entry points and flows
 
 Both lists are computed without a model:
 
-- **Entry points.** Rust: `fn main`, `[[bin]]` targets, library roots. Python: `if __name__ == "__main__"`, `__main__.py`, `[project.scripts]`. JS: `bin`, `main` and `scripts` in `package.json`.
-- **Flows.** From an entry point, or from any function the user picks, a bounded walk along call edges that stops at a boundary: a database client, an outbound HTTP call, a queue, the filesystem. Boundaries are recognised from imports of known libraries. Name-matched hops stay dashed, so a flow never claims more than the index knows.
+- **Entry points.** Rust: `src/main.rs`, `[[bin]]` targets, `src/bin`, library roots. Python: `if __name__ == "__main__"`, `__main__.py`, `[project.scripts]` and `console_scripts`. JS: `bin` and `main` in `package.json`, and files with a `#!` line. Not yet read: `scripts` in `package.json`.
+- **Flows.** From an entry point, or from any function the user picks, a cheapest-first walk along call edges that stops at a boundary: a database client, an outbound network call, a queue, the filesystem, or starting another program. Boundaries are recognised from the import a call goes through (about 150 known libraries across the three languages, plus built-ins such as `open` and `fetch`), never from a method name alone. A name-matched hop costs three resolved ones and stays dashed, so a flow never claims more than the index knows. Test code is never entered.
+
+How good the flows are follows the call graph. From ripgrep's `main` they reach the directory walk, the ignore-file reads and the file search in four to seven hops, in 2 ms. Where calls go through values whose type is never written, they stop short: Django's `django` command reaches nothing, because it dispatches on a command name at run time and calls methods on a local variable (`utility.execute()`). The most useful next step for Python and TypeScript flows is typing a local from its constructor (`u = User()`, `const s = new Store()`), which Rust already does for `let` bindings.
 
 **Routes are deferred** with the framework analyzers (axum and actix, FastAPI, Flask and Django, Next.js and Express). The guide rail gets its Routes section when those land.
 
@@ -224,33 +240,51 @@ Still to measure: the same comparison over ten or more questions across the thre
 
 ## Resource budget
 
-Measured on an Apple Silicon Mac, release build, 4 threads, cold cache:
+Measured at the end of Phase 1 on an Apple Silicon Mac, release build, 4 threads. The machine was busy with other work throughout (load average 10 to 20), so the times are on the slow side. The memory column was measured again on 2026-12-25 after the resolver's memory was cut; the earlier figures are under "Against the earlier targets":
 
-| Repo | Main language | Files | Lines | Cold index | Peak memory | Index on disk | Edit one file | Reopen, no changes |
+| Repo | Main language | Files | Lines | Cold index | Peak memory | Index on disk | Share of source | Reopen, no changes |
 |---|---|---|---|---|---|---|---|---|
-| ripgrep | Rust | 105 | 59 K | 0.1 s | 27 MB | 1.7 MB | not measured | 2 ms |
-| cal.com | TypeScript | 5,026 | 555 K | 1.0 s | 65 MB | 13 MB | not measured | 69 ms |
-| django | Python | 2,986 | 543 K | 1.2 s | 94 MB | 21 MB | 0.7 s | 69 ms |
-| zed | Rust | 1,846 | 1.68 M | 2.9 s | 230 MB | 55 MB | 1.7 s | 26 ms |
-| vscode | TypeScript | 15,660 | 5.55 M | 19 s | 464 MB | 211 MB | 13 s | 183 ms |
+| ripgrep | Rust | 105 | 59 K | 0.1 s | 31 MB | 0.8 MB | 40% | 3 ms |
+| cal.com | TypeScript | 5,026 | 555 K | 1.1 s | 50 MB | 6.6 MB | 38% | 76 ms |
+| django | Python | 2,986 | 543 K | 1.2 s | 64 to 74 MB | 9.1 MB | 48% | 71 ms |
+| zed | Rust | 1,846 | 1.68 M | 3.1 s | 156 to 182 MB | 19.4 MB | 33% | 25 ms |
+| vscode | TypeScript | 15,660 | 5.55 M | 12.4 s | 186 to 188 MB | 90.8 MB | 39% | 167 ms |
+
+Update after one edit, with `recon watch` running (the 150 ms wait for the tree to go quiet is not included):
+
+| Repo | Edit inside a function | Add a function to the most depended-upon file | Files that edit re-resolves |
+|---|---|---|---|
+| django | 0.02 to 0.08 s | 0.15 to 0.17 s | 554 of 2,986 |
+| zed | 0.14 to 0.37 s | 0.86 to 0.95 s | 459 of 1,846 |
+| vscode | 0.06 to 0.08 s | 1.6 to 1.8 s | 5,750 of 15,660 |
+
+The first update after the watcher has been idle also loads the symbols: 0.05 s more on zed, 0.35 s on vscode. A one-shot `recon index` after an edit pays that load and the directory walk every time: 0.02 s on ripgrep, 0.15 s on django, 0.2 to 0.3 s on zed, 1 to 2 s on vscode.
+
+The worst case is an edit that makes most of a language resolve again: renaming a function in zed's most depended-upon file, or adding a file that declares a name nearly every file mentions (`new`). That takes 1.0 to 1.1 s on zed, just over the bar, and about 3 s on vscode.
 
 Against the earlier targets:
 
 | Measure | Earlier target | Result | Now |
 |---|---|---|---|
 | Cold index, 5,000 files | Under 30 s | 1 s | Met with room to spare |
-| Symbol search | Under 100 ms | 0.3 to 8 ms | Met |
-| Index size | About 5% of source | 77% to 111% of source | **The 5% guess was wrong.** New target: half the source size or less |
-| Update after one edit | Under 1 s | 0.7 s to 13 s | **Missed on large repos** |
-| Memory while indexing | Under 250 MB | 27 to 464 MB | Missed only at vscode's size |
+| Symbol search | Under 100 ms | 0.7 to 9 ms | Met |
+| Index size | Half the source size or less (the first guess of 5% was wrong) | 33% to 48% of source, down from 77% to 111% | Met |
+| Update after one edit | Under 1 s | 0.02 to 0.4 s for a body edit; 0.15 to 1.8 s when a widely used file's declarations change | Met for ordinary edits. Over on vscode, and just over on zed, when one edit re-resolves thousands of files |
+| Memory while indexing | Under 250 MB | 31 to 188 MB, down from 33 to 568 MB | Met. vscode peaks at 186 to 188 MB |
+| Watcher memory | Not set | Idle, then while symbols are held: django 17 and 29 MB, zed 21 and 55 MB, vscode 60 and 86 to 106 MB (was 50, 93 and 331 MB held) | Fine at vscode's size |
 | App bundle | Under 30 MB | Canvas spike binary: 11 MB, 8 MB stripped. The engine CLI is separate and not yet added in | On track |
 | Idle memory | Under 250 MB | Canvas spike alone: 124 to 138 MB, with no panels, code view or open index | Plausible, not yet shown for the whole app |
 
-What fixes the misses:
+What changed the numbers, and what is still open:
 
-- **Index size.** References are the largest table. Packing them into one compressed blob per file, and doing the same for imports, would bring the five repos to 50% to 80% of source. Also reading signatures and docs from the source file instead of storing a copy brings them to 37% to 58%. These are estimates from compressing the real data, not a built feature. In absolute terms the index is already modest: 55 MB for 1.7 million lines.
-- **Update after an edit.** Parsing the changed file takes about 0.1 s. The rest is that every change re-resolves the whole repo. Resolving only the changed file and the files that depend on it removes that.
-- **Memory.** vscode's peak comes from the resolver holding every symbol in memory at once (122 MB before that step). Resolving one package at a time bounds it.
+- **Index size.** References, imports, signatures and doc comments are packed into one zstd-compressed blob per file. Three indexes went: names are found through the full-text index, and a file's symbols are a contiguous id range. The file is compacted after the first build. The largest tables are now the symbol rows and the edges with their reverse index.
+- **Update after an edit.** Only files a change can reach are resolved again (see "Index"). A whole-repo resolve also got more than ten times faster on vscode (28 s to 2.1 s) by fixing a quadratic lookup of methods by name. What remains is a fixed cost of about 0.1 s per update on zed for rebuilding the Rust module tables, and the cost of the full resolve itself in the worst case above.
+- **Memory.** Fixed on 2026-12-25. Resolving used to hold every symbol in hash maps keyed by id and by name, about 700 bytes a symbol, which on vscode's half a million symbols came to roughly 360 MB. Three changes brought the peak on vscode from 568 MB to under 190 MB:
+  - *A compact symbol table.* Each name is stored once, end to end in one buffer, and referred to by number. A file's symbols are one array of 16-byte records in declaration order, found from a symbol id by binary search over the files' id ranges. Looking a name up within a file or a parent goes through two short sorted lists per file. A whole-repo resolve of vscode went from 426 MB to 126 MB, and of zed from 136 MB to 84 MB.
+  - *Limits on the resolver's caches.* Each cache is emptied between files once it passes a fixed number of entries, so the caches no longer grow with the repository.
+  - *Compaction through a temporary file.* The rebuild after the first index was held in memory, which on vscode meant a second copy of the 90 MB database. It was the peak once the symbol table had shrunk.
+
+  The database's page cache (up to 32 MB) is also released when a run ends, so an idle watcher does not keep it. Resolve times did not change: about 0.9 s for all of zed and 1.8 to 2.0 s for all of vscode. The output did not change either: the indexes built before the change match fresh ones built after it line for line on all five repos. These are peak resident sizes as the process reports them; the figure Activity Monitor shows is lower (134 to 162 MB on vscode). What is left is mostly parsing: 110 to 145 MB on zed and vscode before resolving starts, with four threads each holding a syntax tree.
 
 ### How much of the call graph is solid
 
@@ -259,13 +293,13 @@ Share of in-repo references that are resolved by a rule rather than matched by n
 | Repo | Language | Solid | Name match | Ambiguous |
 |---|---|---|---|---|
 | ripgrep | Rust | 85% | 496 | 470 |
-| vscode's Rust code | Rust | 82% | 545 | 203 |
-| zed | Rust | 56% | 55,542 | 43,959 |
-| django | Python | 71% | 12,836 | 10,381 |
-| cal.com | TS/JS | 80% | 2,915 | 2,339 |
-| vscode | TS/JS | 64% | 120,140 | 152,489 |
+| vscode's Rust code | Rust | 82% | 542 | 206 |
+| zed | Rust | 58% | 51,005 | 46,231 |
+| django | Python | 72% | 12,557 | 9,520 |
+| cal.com | TS/JS | 81% | 2,787 | 2,394 |
+| vscode | TS/JS | 65% | 118,272 | 146,120 |
 
-Reading declared types and return types took Rust from 50% to 84% on ripgrep and from 43% to 56% on zed. The chat spike then exposed two gaps, both fixed, which brought ripgrep to 85%: `extern crate a as b` was not followed, which cut every flow at ripgrep's crate boundary, and name-only matches from shipping code into test files were being drawn. The other repos have not been re-measured since. Zed is a hard case: heavy generics, closures and handle types whose inner type is never written at the call site.
+Reading declared types and return types took Rust from 50% to 84% on ripgrep and from 43% to 56% on zed. The chat spike then exposed two gaps, both fixed, which brought ripgrep to 85%: `extern crate a as b` was not followed, which cut every flow at ripgrep's crate boundary, and name-only matches from shipping code into test files were being drawn. All six rows were re-measured at the end of Phase 1. The small shifts since the spike come from two rule changes: in Python and TypeScript a call on something imported from outside the repository is now external whatever same-named methods the repository has, and two Rust crates with one name are no longer merged (in zed that merge had been sending calls on the real `gpui` to a lint test fixture). Zed is a hard case: heavy generics, closures and handle types whose inner type is never written at the call site.
 
 Two limits on these numbers. They measure how an edge was derived, not whether it is right. I checked 16 sampled Rust edges against their call sites and all 16 matched, which is a small sample from one repo. Name-matched edges have not been checked at all.
 
@@ -277,7 +311,7 @@ Two limits on these numbers. They measure how an edge was derived, not whether i
 - *Canvas.* **Done.** GPUI holds 60 fps on a map of 180 text-bearing nodes, with labels shown as bars during zoom. Still owed: a look at it in motion by a person, real pinch input, and a 120 Hz display.
 - *Chat.* **Done.** An isolated Codex thread starts at 530 tokens against 16,820 for a default one, and answered the test question as well as plain Codex for 36% of the input tokens. Still owed: more questions, more repos, follow-ups.
 
-**Phase 1. Engine hardening.** Packed references, change-scoped resolving, the file watcher, groups, entry points, flows. Done when a single edit updates in under a second on zed and the index is under half the source size.
+**Phase 1. Engine hardening.** **Done**, with one target met only in part. Packed references, change-scoped resolving, the file watcher, packages and the map query, entry points, boundaries and flows. The bar was a single edit updating in under a second on zed and an index under half the source size. The index is 33% to 48% of source on the five repos. On zed an edit inside a function body updates in 0.14 to 0.37 s and adding a function to the most depended-upon file in 0.9 s, but an edit that makes the whole repo resolve again takes 1.0 to 1.1 s. Sixteen tests pass, including two that replay eleven edits and compare the updated index with a fresh one after each. Memory at vscode's size was missed at first (568 MB) and fixed the next day (under 190 MB, see "Resource budget"). Owed: typing locals from constructors in Python and TypeScript, `scripts` in `package.json`, and a check of name-matched edges by hand.
 
 **Phase 2. Map.** The spike's canvas rebuilt on real index data: projection, three zoom levels, saved layout, the motion language. Done when a stranger can open a repo and name its main parts with no model call.
 
@@ -304,7 +338,9 @@ In rough order of when to revisit:
 
 - **Canvas feel.** The spike showed GPUI is fast enough, but its text findings come from stills, not from watching. Labels turning to bars during every zoom may read as calm or as flicker. Mitigation: judge the spike by eye before Phase 2; exact-size text is the fallback. A webview for the canvas is no longer expected to be needed.
 - **Smoothness beyond the test machine.** Unexplained occasional dropped frames, and no 120 Hz measurement. Mitigation: test on a ProMotion display early in Phase 2 and keep worst-case paint under 8 ms.
-- **Rust call resolution on generic-heavy code.** 56% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
+- **Memory on very large repos.** Indexing vscode now peaks under 190 MB and the watcher holds about 100 MB of symbols on it, against a 250 MB target for the whole app, which also has to fit the canvas (110 to 140 MB in the spike). A repo several times vscode's size would go over. Mitigation: release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
+- **Too many boxes at the top level.** The map's first level is one node per package, which is 13 for ripgrep and 255 for zed. Mitigation: above a few dozen packages, show directories first and packages inside them.
+- **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
 - **Codex terms.** The app-server route is not permitted for commercial or hosted products. Mitigation: decide early whether Recon will be sold. If so, apply to the partner programme or plan an API-key mode.
 - **Experimental Codex flag.** `isolatedDynamicTools` could change or be removed, and without it a thread costs about 30 times more before the question is even read. Mitigation: keep the Codex client behind one small interface, pin a tested version range, and refuse to start a chat on a server that does not confirm isolation.
 - **One-question evidence.** The 36% figure comes from a single flow question on a well-resolved Rust repo. Questions the index answers badly (zed's generic-heavy code, concept questions with no symbol to start from) may cost more or answer worse. Mitigation: a fixed set of test questions per language, run before and after every change to the tools.

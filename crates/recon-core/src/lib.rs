@@ -3,6 +3,9 @@
 pub mod index;
 pub mod lang;
 pub mod model;
+pub mod pack;
+pub mod project;
 pub mod query;
 pub mod resolve;
 pub mod store;
+pub mod watch;

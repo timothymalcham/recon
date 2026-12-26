@@ -55,6 +55,8 @@ impl Lang {
 }
 
 impl Family {
+    pub const ALL: [Family; 3] = [Family::Rust, Family::Python, Family::Js];
+
     pub fn label(self) -> &'static str {
         match self {
             Family::Rust => "Rust",
@@ -131,6 +133,8 @@ impl SymKind {
 pub const F_EXPORTED: u8 = 1;
 pub const F_TEST: u8 = 2;
 pub const F_DEFAULT: u8 = 4;
+/// On a file: it runs as a program (`if __name__ == "__main__"`, a `#!` line).
+pub const F_ENTRY: u8 = 8;
 
 pub const I_REEXPORT: u8 = 1;
 
@@ -189,8 +193,6 @@ pub struct Sym {
     pub extra: String,
     pub start_line: u32,
     pub end_line: u32,
-    pub start_byte: u32,
-    pub end_byte: u32,
     pub flags: u8,
 }
 
@@ -225,4 +227,6 @@ pub struct FileExtract {
     pub imports: Vec<Import>,
     pub refs: Vec<Ref>,
     pub loc: u32,
+    /// File-level flags found while parsing (`F_ENTRY`).
+    pub flags: u8,
 }

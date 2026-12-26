@@ -7,6 +7,7 @@ use recon_core::index::{self, IndexOptions, IndexReport};
 use recon_core::model::Lang;
 use recon_core::query;
 use recon_core::store::Store;
+use recon_core::watch::{self, WatchOptions};
 
 #[derive(Parser)]
 #[command(name = "recon", about = "Index a codebase and query its structure")]
@@ -29,6 +30,39 @@ enum Cmd {
         /// Delete any existing index first.
         #[arg(long)]
         fresh: bool,
+        /// Resolve every file again, even when little changed.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Keep the index in step with the files as they change. Runs until stopped.
+    Watch {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
+    /// Check the index against a fresh one built from the same files. They
+    /// must agree; a difference means an update missed something.
+    Verify { path: PathBuf },
+    /// List where execution starts: programs, declared commands, library roots.
+    Entries { path: PathBuf },
+    /// Show the paths from an entry point or function to code that leaves the
+    /// process (database, network, filesystem, queue, process).
+    Flows {
+        path: PathBuf,
+        /// An entry point's name, a file path, a function, or `Type::method`.
+        start: String,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
+    /// Show one level of the map: packages, directories or files, and the
+    /// dependencies between them.
+    Map {
+        path: PathBuf,
+        /// Directory to look inside. Omit for the repository root.
+        #[arg(default_value = "")]
+        at: String,
+        #[arg(long, default_value_t = 12)]
+        edges: usize,
     },
     /// Search symbols by name, by a word inside a name, or by doc comment.
     Search {
@@ -80,23 +114,27 @@ fn mb(bytes: u64) -> f64 {
 
 fn print_report(r: &IndexReport) {
     println!(
-        "files     {} seen, {} parsed, {} removed, {} skipped",
-        r.files_seen, r.files_parsed, r.files_removed, r.files_skipped
+        "files     {} seen, {} parsed, {} removed, {} skipped, {} resolved{}",
+        r.files_seen,
+        r.files_parsed,
+        r.files_removed,
+        r.files_skipped,
+        r.files_resolved,
+        if r.full_resolve { " (all)" } else { "" }
     );
     println!("source    {:.1} MB, {} lines", mb(r.source_bytes), r.loc);
+    println!("index     {} symbols, {} edges, {} file deps", r.symbols, r.edges, r.file_deps);
     println!(
-        "index     {} symbols, {} imports, {} refs, {} edges, {} file deps",
-        r.symbols, r.imports, r.refs, r.edges, r.file_deps
+        "time      {} ms total (scan {}, parse+write {}, load {}, resolve {}) on {} threads",
+        r.total_ms, r.scan_ms, r.parse_ms, r.load_ms, r.resolve_ms, r.threads
     );
-    println!(
-        "time      {} ms total (scan {}, parse+write {}, resolve {}) on {} threads",
-        r.total_ms, r.scan_ms, r.parse_ms, r.resolve_ms, r.threads
-    );
-    println!(
-        "disk      {:.1} MB index = {:.0}% of source size",
-        mb(r.db_bytes),
-        100.0 * r.db_bytes as f64 / r.source_bytes.max(1) as f64
-    );
+    if r.source_bytes > 0 {
+        println!(
+            "disk      {:.1} MB index = {:.0}% of source size",
+            mb(r.db_bytes),
+            100.0 * r.db_bytes as f64 / r.source_bytes as f64
+        );
+    }
     println!("memory    {:.0} MB peak ({:.0} MB before resolve)", mb(r.peak_rss_bytes), mb(r.parse_rss_bytes));
     if let Some(stats) = &r.resolve {
         for (fam, b) in &stats.by_family {
@@ -122,14 +160,14 @@ fn print_report(r: &IndexReport) {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Index { path, threads, fresh } => {
+        Cmd::Index { path, threads, fresh, full } => {
             let db = db_for(&cli.db, &path);
             if fresh {
                 for ext in ["", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
                 }
             }
-            let report = index::index(&path, &db, &IndexOptions { threads })?;
+            let report = index::index(&path, &db, &IndexOptions { threads, full_resolve: full })?;
             print_report(&report);
             let store = Store::open(&db)?;
             let sizes = store.table_sizes();
@@ -138,6 +176,109 @@ fn main() -> Result<()> {
                     sizes.iter().take(8).map(|(n, b)| format!("{n} {:.1}", mb(*b as u64))).collect();
                 println!("tables    {} (MB)", parts.join(", "));
             }
+        }
+        Cmd::Watch { path, threads } => {
+            let db = db_for(&cli.db, &path);
+            let mut indexer = index::Indexer::open(&path, &db, IndexOptions { threads, full_resolve: false })?;
+            let first = indexer.sync()?;
+            println!(
+                "indexed {} files in {} ms; watching {} (Ctrl-C to stop)",
+                first.files_seen,
+                first.total_ms,
+                indexer.root().display()
+            );
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            watch::watch(&mut indexer, &WatchOptions::default(), &stop, |r| {
+                println!(
+                    "updated   {} parsed, {} removed, {} resolved{} in {} ms (parse {}, load {}, resolve {})",
+                    r.files_parsed,
+                    r.files_removed,
+                    r.files_resolved,
+                    if r.full_resolve { " (all)" } else { "" },
+                    r.total_ms,
+                    r.parse_ms,
+                    r.load_ms,
+                    r.resolve_ms
+                );
+            })?;
+        }
+        Cmd::Verify { path } => {
+            let db = db_for(&cli.db, &path);
+            let have = query::snapshot(&Store::open(&db)?)?;
+            let fresh_db = std::env::temp_dir().join(format!("recon-verify-{}.db", std::process::id()));
+            let t = Instant::now();
+            index::index(&path, &fresh_db, &IndexOptions::default())?;
+            let want = query::snapshot(&Store::open(&fresh_db)?)?;
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", fresh_db.display()));
+            }
+            let have_set: std::collections::HashSet<&String> = have.iter().collect();
+            let want_set: std::collections::HashSet<&String> = want.iter().collect();
+            let stale: Vec<&&String> = have_set.difference(&want_set).collect();
+            let missing: Vec<&&String> = want_set.difference(&have_set).collect();
+            for l in stale.iter().take(15) {
+                println!("only in the index:  {l}");
+            }
+            for l in missing.iter().take(15) {
+                println!("only in a fresh one: {l}");
+            }
+            println!(
+                "-- {} lines compared in {} ms: {} only in the index, {} only in a fresh one",
+                want.len(),
+                t.elapsed().as_millis(),
+                stale.len(),
+                missing.len()
+            );
+            if !stale.is_empty() || !missing.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Entries { path } => {
+            let store = Store::open(&db_for(&cli.db, &path))?;
+            let found = query::entries(&store)?;
+            for e in &found {
+                println!("{:<8} {}  {}:{}  ({})", e.kind.label(), e.name, e.path, e.line, e.detail);
+            }
+            println!("-- {} entry points", found.len());
+        }
+        Cmd::Flows { path, start, limit } => {
+            let store = Store::open(&db_for(&cli.db, &path))?;
+            let t = Instant::now();
+            let out = query::flows_text(&store, &start, limit)?;
+            print!("{out}");
+            println!("-- {:.1} ms, ≈{} tokens", t.elapsed().as_secs_f64() * 1000.0, query::approx_tokens(&out));
+        }
+        Cmd::Map { path, at, edges } => {
+            let store = Store::open(&db_for(&cli.db, &path))?;
+            let t = Instant::now();
+            let view = query::map(&store, &at)?;
+            let elapsed = t.elapsed();
+            for n in &view.nodes {
+                let kind = match n.kind {
+                    query::NodeKind::Package(k) => k.label(),
+                    query::NodeKind::Dir => "dir",
+                    query::NodeKind::File => "file",
+                };
+                println!(
+                    "{:<40} {:<14} {:>5} files {:>8} lines  {}{}",
+                    n.name,
+                    kind,
+                    n.files,
+                    n.loc,
+                    n.lang.label(),
+                    if n.tests { "  (tests)" } else { "" }
+                );
+            }
+            for e in view.edges.iter().take(edges) {
+                println!("  {} → {}  ×{}", view.nodes[e.from].name, view.nodes[e.to].name, e.weight);
+            }
+            println!(
+                "-- {} nodes, {} dependencies ({} shown) in {:.1} ms",
+                view.nodes.len(),
+                view.edges.len(),
+                view.edges.len().min(edges),
+                elapsed.as_secs_f64() * 1000.0
+            );
         }
         Cmd::Search { path, query, limit } => {
             let store = Store::open(&db_for(&cli.db, &path))?;
@@ -179,6 +320,7 @@ fn main() -> Result<()> {
                 println!("{}", recon_core::lang::dump(lang, &src));
             } else {
                 let ex = recon_core::lang::extract(lang, &src);
+                println!("file flags={}", ex.flags);
                 for (i, s) in ex.syms.iter().enumerate() {
                     println!(
                         "sym {i} parent={:?} {:?} {} L{}-{} flags={} | {} | {} | {}",

@@ -46,9 +46,10 @@ pub struct RustWorld<'a> {
     type_methods: HashMap<i64, HashMap<String, i64>>,
     /// Names of every type defined in the repository's Rust code.
     type_names: HashSet<String>,
-    member_cache: RefCell<HashMap<(String, String), Option<Res>>>,
+    members: Memo<(String, String), Res>,
     visible_cache: RefCell<HashMap<String, Rc<HashSet<i64>>>>,
     fields_cache: RefCell<HashMap<i64, Rc<HashMap<String, String>>>>,
+    owners: OwnerCache,
 }
 
 /// Methods that return the value they were called on, or the value inside it.
@@ -171,17 +172,13 @@ impl<'a> RustWorld<'a> {
             impl_trait: HashMap::new(),
             type_methods: HashMap::new(),
             type_names: HashSet::new(),
-            member_cache: RefCell::new(HashMap::new()),
+            members: Memo::new(),
             visible_cache: RefCell::new(HashMap::new()),
             fields_cache: RefCell::new(HashMap::new()),
+            owners: RefCell::new(HashMap::new()),
         };
-        let rust_files: Vec<(i64, &str)> = w
-            .files
-            .iter()
-            .filter(|(_, f)| f.lang == Lang::Rust)
-            .map(|(id, f)| (*id, f.path.as_str()))
-            .collect();
-        if rust_files.is_empty() {
+        let rust_files = w.files_by_path(|f| f.lang == Lang::Rust);
+        if rust_files.is_empty() || !w.loaded.contains(&Family::Rust) {
             return rw;
         }
 
@@ -219,14 +216,33 @@ impl<'a> RustWorld<'a> {
             found
         };
 
+        let owner: Vec<Option<usize>> =
+            rust_files.iter().map(|(_, path)| crate_for(dir_of(path), &mut crates)).collect();
+        // Two crates can carry one name, typically a test fixture standing in
+        // for a real crate. The one nearest the repository root keeps the name;
+        // the others are filed apart, so their modules cannot mix with its.
+        let depth = |dir: &str| if dir.is_empty() { 0 } else { 1 + dir.matches('/').count() };
+        let mut order: Vec<usize> = (0..crates.len()).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (crates[*a].dir.as_str(), crates[*b].dir.as_str());
+            (depth(a), a).cmp(&(depth(b), b))
+        });
+        let mut taken: HashSet<String> = HashSet::new();
+        for i in order {
+            if !taken.insert(crates[i].ident.clone()) {
+                crates[i].ident = format!("{}~{}", crates[i].ident, crates[i].dir);
+            }
+        }
+
         let fallback =
             Crate { dir: String::new(), ident: "crate_root".into(), lib: "src/lib.rs".into(), bins: Vec::new() };
-        for &(id, path) in &rust_files {
-            let cr = crate_for(dir_of(path), &mut crates).map(|i| &crates[i]).unwrap_or(&fallback);
+        for (&(id, path), cr) in rust_files.iter().zip(&owner) {
+            let cr = cr.map(|i| &crates[i]).unwrap_or(&fallback);
             let rel = path.strip_prefix(&cr.dir).map(|r| r.trim_start_matches('/')).unwrap_or(path);
             let has_lib = w.by_path.contains_key(&join_path(&cr.dir, &cr.lib));
             let module = module_for(rel, cr, has_lib);
-            rw.mods.entry(module.clone()).or_default().file = Some(id);
+            // Two files can claim one module (`a.rs` and `a/mod.rs`): first by path keeps it.
+            rw.mods.entry(module.clone()).or_default().file.get_or_insert(id);
             let mut anc = module.as_str();
             while let Some(p) = parent_of(anc) {
                 rw.mods.entry(p.to_string()).or_default();
@@ -238,21 +254,25 @@ impl<'a> RustWorld<'a> {
             rw.crate_roots.insert(cr.ident.clone(), cr.ident.clone());
         }
 
-        // Module-level items, including those inside inline modules.
-        let mut ids: Vec<i64> =
-            w.syms.iter().filter(|(_, s)| rw.file_mod.contains_key(&s.file)).map(|(id, _)| *id).collect();
-        ids.sort_unstable();
+        // Module-level items, including those inside inline modules. Files in
+        // path order and symbols in declaration order, so that where two
+        // definitions compete the same one wins however the index was built.
+        let ids: Vec<i64> = rust_files
+            .iter()
+            .filter_map(|(file, _)| w.ranges.get(file))
+            .flat_map(|&(base, count)| base..base + count)
+            .collect();
         for &id in &ids {
-            let s = &w.syms[&id];
+            let s = &w.sym(id);
             if s.kind == SymKind::Impl {
                 continue;
             }
             if s.kind.is_type() {
-                rw.type_names.insert(s.name.clone());
+                rw.type_names.insert(s.name.to_string());
             }
             let module = match s.parent {
                 None => rw.file_mod[&s.file].clone(),
-                Some(p) if w.syms[&p].kind == SymKind::Module => match rw.sym_mod.get(&p) {
+                Some(p) if w.sym(p).kind == SymKind::Module => match rw.sym_mod.get(&p) {
                     Some(m) => m.clone(),
                     None => continue,
                 },
@@ -260,23 +280,23 @@ impl<'a> RustWorld<'a> {
             };
             if s.kind == SymKind::Module {
                 let own = format!("{module}::{}", s.name);
-                rw.mods.entry(own.clone()).or_default().file = Some(s.file);
+                rw.mods.entry(own.clone()).or_default().file.get_or_insert(s.file);
                 rw.sym_mod.insert(id, own);
             }
-            rw.mods.entry(module).or_default().items.entry(s.name.clone()).or_default().push(id);
+            rw.mods.entry(module).or_default().items.entry(s.name.to_string()).or_default().push(id);
         }
 
         // `use` declarations, attributed to the file's module.
-        for (&file, imports) in &w.imports {
+        for &(file, _) in &rust_files {
             let Some(module) = rw.file_mod.get(&file) else { continue };
             let info = rw.mods.entry(module.clone()).or_default();
-            for imp in imports {
+            for imp in w.imports_of(file) {
                 if imp.name == "*" {
-                    info.globs.push(imp.module.clone());
+                    info.globs.push(imp.module.to_string());
                 } else if !imp.alias.is_empty() {
                     let path =
-                        if imp.module.is_empty() { imp.name.clone() } else { format!("{}::{}", imp.module, imp.name) };
-                    info.uses.entry(imp.alias.clone()).or_insert(path);
+                        if imp.module.is_empty() { imp.name.to_string() } else { format!("{}::{}", imp.module, imp.name) };
+                    info.uses.entry(imp.alias.to_string()).or_insert(path);
                 }
             }
         }
@@ -284,7 +304,7 @@ impl<'a> RustWorld<'a> {
         // Impl blocks: which type they extend, and the methods they add to it.
         let mut targets: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
         for &id in &ids {
-            let s = &w.syms[&id];
+            let s = &w.sym(id);
             if s.kind != SymKind::Impl {
                 continue;
             }
@@ -292,31 +312,27 @@ impl<'a> RustWorld<'a> {
             let (ty, tr) = s.extra.split_once('|').unwrap_or((&s.extra, ""));
             let find = |path: &str| -> Option<i64> {
                 let segs: Vec<&str> = path.split("::").filter(|x| !x.is_empty()).collect();
-                scopes.iter().find_map(|m| match rw.resolve_path(m, &segs, 0) {
-                    Some(Res::Sym(t)) if w.syms[&t].kind.is_type() => Some(t),
+                scopes.iter().find_map(|m| match rw.resolve_path(m, &segs) {
+                    Some(Res::Sym(t)) if w.sym(t).kind.is_type() => Some(t),
                     _ => None,
                 })
             };
             targets.push((id, find(ty), if tr.is_empty() { None } else { find(tr) }));
         }
         for &id in &ids {
-            if w.syms[&id].kind == SymKind::Trait {
-                if let Some(kids) = w.children.get(&id) {
-                    let m = rw.type_methods.entry(id).or_default();
-                    for (name, v) in kids {
-                        m.entry(name.clone()).or_insert(v[0]);
-                    }
+            if w.sym(id).kind == SymKind::Trait {
+                let m = rw.type_methods.entry(id).or_default();
+                for (name, kid) in w.children_of(id) {
+                    m.entry(name.to_string()).or_insert(kid);
                 }
             }
         }
         for &(id, ty, tr) in &targets {
             if let Some(t) = ty {
                 rw.impl_target.insert(id, t);
-                if let Some(kids) = w.children.get(&id) {
-                    let m = rw.type_methods.entry(t).or_default();
-                    for (name, v) in kids {
-                        m.entry(name.clone()).or_insert(v[0]);
-                    }
+                let m = rw.type_methods.entry(t).or_default();
+                for (name, kid) in w.children_of(id) {
+                    m.entry(name.to_string()).or_insert(kid);
                 }
             }
             if let Some(tr) = tr {
@@ -334,7 +350,7 @@ impl<'a> RustWorld<'a> {
                 }
             }
         }
-        rw.member_cache.borrow_mut().clear();
+        rw.members.clear();
         rw
     }
 
@@ -364,28 +380,28 @@ impl<'a> RustWorld<'a> {
         self.mods.contains_key(&alt).then_some(alt)
     }
 
-    fn resolve_path(&self, from: &str, segs: &[&str], depth: u8) -> Option<Res> {
-        if depth > 6 || segs.is_empty() {
+    fn resolve_path(&self, from: &str, segs: &[&str]) -> Option<Res> {
+        if segs.is_empty() {
             return None;
         }
         let mut cur = match segs[0] {
             "crate" => Res::Mod(root_of(from).to_string()),
             "self" => Res::Mod(from.to_string()),
             "super" => Res::Mod(parent_of(from)?.to_string()),
-            first => self
-                .member(from, first, depth)
-                .or_else(|| self.crate_roots.get(first).map(|r| Res::Mod(r.clone())))?,
+            first => {
+                self.member(from, first).or_else(|| self.crate_roots.get(first).map(|r| Res::Mod(r.clone())))?
+            }
         };
         for seg in &segs[1..] {
             cur = match cur {
                 Res::Mod(m) => match *seg {
                     "super" => Res::Mod(parent_of(&m)?.to_string()),
                     "self" => Res::Mod(m),
-                    s => self.member(&m, s, depth)?,
+                    s => self.member(&m, s)?,
                 },
                 Res::Sym(id) => match self.type_methods.get(&id).and_then(|t| t.get(*seg)) {
                     Some(&m) => Res::Sym(m),
-                    None if self.w.syms[&id].kind.is_type() => Res::TypeOnly(id),
+                    None if self.w.sym(id).kind.is_type() => Res::TypeOnly(id),
                     None => return None,
                 },
                 Res::TypeOnly(id) => Res::TypeOnly(id),
@@ -394,20 +410,19 @@ impl<'a> RustWorld<'a> {
         Some(cur)
     }
 
-    fn member(&self, module: &str, name: &str, depth: u8) -> Option<Res> {
+    fn member(&self, module: &str, name: &str) -> Option<Res> {
         let m = self.canon(module)?;
-        let key = (m, name.to_string());
-        if let Some(hit) = self.member_cache.borrow().get(&key) {
-            return hit.clone();
-        }
-        // Mark as in progress so glob and re-export cycles terminate.
-        self.member_cache.borrow_mut().insert(key.clone(), None);
-        let res = self.member_uncached(&key.0, name, depth);
-        self.member_cache.borrow_mut().insert(key, res.clone());
-        res
+        self.members.get((m.clone(), name.to_string()), || self.member_uncached(&m, name))
     }
 
-    fn member_uncached(&self, m: &str, name: &str, depth: u8) -> Option<Res> {
+    /// Called between files, so the caches stay within their limits.
+    pub fn trim(&self) {
+        super::trim(&self.visible_cache, super::VISIBLE_CAP);
+        super::trim(&self.fields_cache, super::PATH_CAP);
+        self.members.trim(super::MEMO_CAP);
+    }
+
+    fn member_uncached(&self, m: &str, name: &str) -> Option<Res> {
         let info = &self.mods[m];
         if let Some(ids) = info.items.get(name) {
             let id = ids[0];
@@ -422,14 +437,14 @@ impl<'a> RustWorld<'a> {
         if let Some(path) = info.uses.get(name) {
             let segs: Vec<&str> = path.split("::").collect();
             // A binding that names itself (`use foo::foo`) is not a re-export loop.
-            if let Some(r) = self.resolve_path(m, &segs, depth + 1) {
+            if let Some(r) = self.resolve_path(m, &segs) {
                 return Some(r);
             }
         }
         for g in &info.globs {
             let mut segs: Vec<&str> = g.split("::").filter(|s| !s.is_empty()).collect();
             segs.push(name);
-            if let Some(r @ (Res::Sym(_) | Res::Mod(_))) = self.resolve_path(m, &segs, depth + 1) {
+            if let Some(r @ (Res::Sym(_) | Res::Mod(_))) = self.resolve_path(m, &segs) {
                 return Some(r);
             }
         }
@@ -442,10 +457,17 @@ impl<'a> RustWorld<'a> {
         if imp.name != "*" && !imp.name.is_empty() {
             segs.push(&imp.name);
         }
-        match self.resolve_path(module, &segs, 0)? {
-            Res::Sym(id) | Res::TypeOnly(id) => Some(self.w.syms[&id].file),
+        match self.resolve_path(module, &segs)? {
+            Res::Sym(id) | Res::TypeOnly(id) => Some(self.w.sym(id).file),
             Res::Mod(m) => self.mods.get(&m)?.file,
         }
+    }
+
+    /// True when an import that did not resolve names a crate outside the repository.
+    pub fn is_outside(&self, imp: &ImportRow) -> bool {
+        let path = if imp.module.is_empty() { &imp.name } else { &imp.module };
+        let first = path.split("::").find(|s| !s.is_empty()).unwrap_or("");
+        !matches!(first, "crate" | "self" | "super" | "") && !self.crate_roots.contains_key(first)
     }
 
     /// A method reachable through `self` or `Self` from inside an impl or trait.
@@ -468,7 +490,7 @@ impl<'a> RustWorld<'a> {
         if let Some(info) = self.mods.get(module) {
             for path in info.uses.values() {
                 let segs: Vec<&str> = path.split("::").collect();
-                if let Some(Res::Sym(id) | Res::TypeOnly(id)) = self.resolve_path(module, &segs, 0) {
+                if let Some(Res::Sym(id) | Res::TypeOnly(id)) = self.resolve_path(module, &segs) {
                     set.insert(id);
                 }
             }
@@ -483,8 +505,8 @@ impl<'a> RustWorld<'a> {
 
     fn resolve_type(&self, scopes: &[String], path: &str) -> Option<i64> {
         let segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
-        scopes.iter().find_map(|m| match self.resolve_path(m, &segs, 0) {
-            Some(Res::Sym(t)) if self.w.syms[&t].kind.is_type() => Some(t),
+        scopes.iter().find_map(|m| match self.resolve_path(m, &segs) {
+            Some(Res::Sym(t)) if self.w.sym(t).kind.is_type() => Some(t),
             _ => None,
         })
     }
@@ -493,7 +515,7 @@ impl<'a> RustWorld<'a> {
         if let Some(hit) = self.fields_cache.borrow().get(&ty) {
             return hit.clone();
         }
-        let map: HashMap<String, String> = self.w.syms[&ty]
+        let map: HashMap<String, String> = self.w.sym(ty)
             .extra
             .split(';')
             .filter_map(|f| f.split_once(':'))
@@ -513,13 +535,13 @@ impl<'a> RustWorld<'a> {
         let enc = self.w.enclosing(from, |k| matches!(k, SymKind::Impl | SymKind::Trait))?;
         match self.impl_target.get(&enc) {
             Some(&t) => Some(t),
-            None => (self.w.syms[&enc].kind == SymKind::Trait).then_some(enc),
+            None => (self.w.sym(enc).kind == SymKind::Trait).then_some(enc),
         }
     }
 
     /// The declared return type of a function or method, as a type symbol.
     fn return_type(&self, func: i64) -> Result<i64, Typed> {
-        let f = &self.w.syms[&func];
+        let f = &self.w.sym(func);
         let Some(path) = f.extra.strip_prefix("->") else { return Err(Typed::Unknown) };
         if path == "Self" {
             return self.self_type(Some(func)).ok_or(Typed::Unknown);
@@ -557,7 +579,7 @@ impl<'a> RustWorld<'a> {
         let fields = self.fields(ty);
         let Some(path) = fields.get(step) else { return Err(Typed::Unknown) };
         // A field's type is written in the struct's file, so resolve it there.
-        let decl = &self.w.syms[&ty];
+        let decl = &self.w.sym(ty);
         self.resolve_type(&self.scopes(decl.parent, decl.file), path).ok_or_else(|| self.unresolved(path))
     }
 
@@ -580,9 +602,9 @@ impl<'a> RustWorld<'a> {
                 }
             } else {
                 let hit = if segs.len() == 1 { self.w.nested(from, segs[0]).map(Res::Sym) } else { None }
-                    .or_else(|| scopes.iter().find_map(|m| self.resolve_path(m, &segs, 0)));
+                    .or_else(|| scopes.iter().find_map(|m| self.resolve_path(m, &segs)));
                 match hit {
-                    Some(Res::Sym(id)) if self.w.syms[&id].kind.is_type() => id,
+                    Some(Res::Sym(id)) if self.w.sym(id).kind.is_type() => id,
                     Some(Res::Sym(id)) => self.return_type(id)?,
                     Some(Res::TypeOnly(t)) => t,
                     _ => return Err(Typed::Unknown),
@@ -617,17 +639,15 @@ impl<'a> RustWorld<'a> {
                     // trait the repository implements for outside types can apply.
                     Typed::ExternalType => {
                         let extension = |m: i64| {
-                            let parent = self.w.syms[&m].parent.unwrap_or(m);
+                            let parent = self.w.sym(m).parent.unwrap_or(m);
                             !self.impl_target.contains_key(&parent)
                         };
-                        let visible = self.visible(r.file);
-                        return self.by_name(&r.name, &extension, &|owner| visible.contains(&owner));
+                        return self.by_name(&r.name, Some(&extension), &self.visible(r.file));
                     }
                     Typed::Unknown => {}
                 }
             }
-            let visible = self.visible(r.file);
-            return self.by_name(&r.name, &|_| true, &|owner| visible.contains(&owner));
+            return self.by_name(&r.name, None, &self.visible(r.file));
         }
 
         let mut segs: Vec<&str> = r.qual.split("::").filter(|s| !s.is_empty()).collect();
@@ -653,7 +673,7 @@ impl<'a> RustWorld<'a> {
             }
         }
         for m in self.scopes(r.from, r.file) {
-            match self.resolve_path(&m, &segs, 0) {
+            match self.resolve_path(&m, &segs) {
                 Some(Res::Sym(id)) => return Outcome::Edge(id, Prov::Resolved),
                 Some(Res::TypeOnly(t)) => return Outcome::Edge(t, Prov::TypeLevel),
                 Some(Res::Mod(_)) => return Outcome::Skip,
@@ -663,12 +683,12 @@ impl<'a> RustWorld<'a> {
         Outcome::External
     }
 
-    fn by_name(&self, name: &str, allow: &dyn Fn(i64) -> bool, visible: &dyn Fn(i64) -> bool) -> Outcome {
+    fn by_name(&self, name: &str, only: Option<&dyn Fn(i64) -> bool>, visible: &HashSet<i64>) -> Outcome {
         // A method's owner is the type its impl block extends, when known.
         let owner_of = |m: i64| -> i64 {
-            let parent = self.w.syms[&m].parent.unwrap_or(m);
+            let parent = self.w.sym(m).parent.unwrap_or(m);
             self.impl_target.get(&parent).copied().unwrap_or(parent)
         };
-        self.w.by_name(Family::Rust, name, allow, &owner_of, visible)
+        self.w.by_name(Family::Rust, name, only, &owner_of, visible, &self.owners)
     }
 }

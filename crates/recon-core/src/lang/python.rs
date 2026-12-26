@@ -111,6 +111,15 @@ impl Visitor for PyV {
                     }
                 }
             }
+            "if_statement" => {
+                // `if __name__ == "__main__":` at module level marks a runnable file.
+                if cx.cur().is_none() && n.parent().map(|p| p.kind()) == Some("module") {
+                    let cond = cx.field_text(n, "condition");
+                    if cond.contains("__name__") && cond.contains("__main__") {
+                        cx.out.flags |= F_ENTRY;
+                    }
+                }
+            }
             "comment" | "string" => return false,
             _ => {}
         }

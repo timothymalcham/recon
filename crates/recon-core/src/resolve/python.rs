@@ -17,28 +17,40 @@ pub struct PyWorld<'a> {
     w: &'a World,
     /// `a/b/c` for `a/b/c.py`, `a/b` for `a/b/__init__.py` → file id.
     by_mod: HashMap<String, i64>,
+    /// Every directory that holds Python files, directly or further down.
+    local_dirs: HashSet<String>,
     module_cache: RefCell<HashMap<(String, String), Option<i64>>>,
-    name_cache: RefCell<HashMap<(i64, String), Option<Bind>>>,
+    names: Memo<(i64, String), Bind>,
     visible_cache: RefCell<HashMap<i64, Rc<HashSet<i64>>>>,
+    owners: OwnerCache,
 }
 
 impl<'a> PyWorld<'a> {
     pub fn build(w: &'a World) -> PyWorld<'a> {
         let mut by_mod = HashMap::new();
-        for (&id, f) in &w.files {
-            if f.lang != Lang::Python {
-                continue;
-            }
-            let stem = f.path.strip_suffix(".py").unwrap_or(&f.path);
+        let loaded = w.loaded.contains(&Family::Python);
+        // In path order `a.py` comes before `a/__init__.py`, so where both
+        // exist the package wins, as it does in Python.
+        for (id, path) in w.files_by_path(|f| loaded && f.lang == Lang::Python) {
+            let stem = path.strip_suffix(".py").unwrap_or(path);
             let key = stem.strip_suffix("/__init__").unwrap_or(if stem == "__init__" { "" } else { stem });
             by_mod.insert(key.to_string(), id);
+        }
+        let mut local_dirs: HashSet<String> = HashSet::new();
+        for key in by_mod.keys() {
+            let mut dir = dir_of(key);
+            while !dir.is_empty() && local_dirs.insert(dir.to_string()) {
+                dir = dir_of(dir);
+            }
         }
         PyWorld {
             w,
             by_mod,
+            local_dirs,
             module_cache: RefCell::new(HashMap::new()),
-            name_cache: RefCell::new(HashMap::new()),
+            names: Memo::new(),
             visible_cache: RefCell::new(HashMap::new()),
+            owners: RefCell::new(HashMap::new()),
         }
     }
 
@@ -51,6 +63,13 @@ impl<'a> PyWorld<'a> {
         let res = self.resolve_module_uncached(dir, dotted);
         self.module_cache.borrow_mut().insert(key, res);
         res
+    }
+
+    /// Called between files, so the caches stay within their limits.
+    pub fn trim(&self) {
+        super::trim(&self.module_cache, super::PATH_CAP);
+        super::trim(&self.visible_cache, super::VISIBLE_CAP);
+        self.names.trim(super::MEMO_CAP);
     }
 
     fn resolve_module_uncached(&self, dir: &str, dotted: &str) -> Option<i64> {
@@ -82,39 +101,29 @@ impl<'a> PyWorld<'a> {
     }
 
     /// What `name` means at module level in `file`.
-    fn lookup(&self, file: i64, name: &str, depth: u8) -> Option<Bind> {
-        if depth > 6 {
-            return None;
-        }
-        let key = (file, name.to_string());
-        if let Some(hit) = self.name_cache.borrow().get(&key) {
-            return *hit;
-        }
-        self.name_cache.borrow_mut().insert(key.clone(), None);
-        let res = self.lookup_uncached(file, name, depth);
-        self.name_cache.borrow_mut().insert(key, res);
-        res
+    fn lookup(&self, file: i64, name: &str) -> Option<Bind> {
+        self.names.get((file, name.to_string()), || self.lookup_uncached(file, name))
     }
 
-    fn lookup_uncached(&self, file: i64, name: &str, depth: u8) -> Option<Bind> {
+    fn lookup_uncached(&self, file: i64, name: &str) -> Option<Bind> {
         if let Some(id) = self.w.top_sym(file, name) {
             return Some(Bind::Sym(id));
         }
-        let imports = self.w.imports.get(&file)?;
-        for imp in imports.iter().filter(|i| i.alias == name) {
+        let imports = self.w.imports_of(file);
+        for imp in imports.clone().filter(|i| i.alias == name) {
             if imp.name.is_empty() {
                 if let Some(f) = self.resolve_module(file, &imp.module) {
                     return Some(Bind::Module(f));
                 }
                 continue;
             }
-            if let Some(b) = self.from_import(file, &imp.module, &imp.name, depth) {
+            if let Some(b) = self.from_import(file, &imp.module, &imp.name) {
                 return Some(b);
             }
         }
-        for imp in imports.iter().filter(|i| i.name == "*") {
+        for imp in imports.filter(|i| i.name == "*") {
             if let Some(f) = self.resolve_module(file, &imp.module) {
-                if let Some(b) = self.lookup(f, name, depth + 1) {
+                if let Some(b) = self.lookup(f, name) {
                     return Some(b);
                 }
             }
@@ -123,7 +132,7 @@ impl<'a> PyWorld<'a> {
     }
 
     /// `from module import name`: a definition, a submodule, or a re-export.
-    fn from_import(&self, file: i64, module: &str, name: &str, depth: u8) -> Option<Bind> {
+    fn from_import(&self, file: i64, module: &str, name: &str) -> Option<Bind> {
         let sub = if module.ends_with('.') { format!("{module}{name}") } else { format!("{module}.{name}") };
         match self.resolve_module(file, module) {
             Some(f) => {
@@ -133,9 +142,35 @@ impl<'a> PyWorld<'a> {
                 if let Some(m) = self.resolve_module(file, &sub) {
                     return Some(Bind::Module(m));
                 }
-                self.lookup(f, name, depth + 1)
+                self.lookup(f, name)
             }
             None => self.resolve_module(file, &sub).map(Bind::Module),
+        }
+    }
+
+    /// True when an import that did not resolve names a package outside the
+    /// repository: an absolute import whose first name is neither a module nor
+    /// a directory of Python files at any place `file` could import from.
+    pub fn is_outside(&self, file: i64, imp: &ImportRow) -> bool {
+        if imp.module.starts_with('.') {
+            return false;
+        }
+        let first = imp.module.split('.').next().unwrap_or("");
+        if first.is_empty() {
+            return false;
+        }
+        let mut root = dir_of(&self.w.files[&file].path);
+        loop {
+            for sub in ["", "src", "lib"] {
+                let at = join_path(&join_path(root, sub), first);
+                if self.by_mod.contains_key(&at) || self.local_dirs.contains(&at) {
+                    return false;
+                }
+            }
+            if root.is_empty() {
+                return true;
+            }
+            root = dir_of(root);
         }
     }
 
@@ -143,22 +178,22 @@ impl<'a> PyWorld<'a> {
         if imp.name.is_empty() || imp.name == "*" {
             return self.resolve_module(file, &imp.module);
         }
-        match self.from_import(file, &imp.module, &imp.name, 0)? {
+        match self.from_import(file, &imp.module, &imp.name)? {
             Bind::Module(f) => Some(f),
-            Bind::Sym(id) => Some(self.w.syms[&id].file),
+            Bind::Sym(id) => Some(self.w.sym(id).file),
         }
     }
 
     /// Follows a dotted receiver such as `pkg.mod.Class` from `file`.
     fn walk(&self, file: i64, dotted: &str) -> Option<Bind> {
-        if let Some(b) = self.lookup(file, dotted, 0) {
+        if let Some(b) = self.lookup(file, dotted) {
             return Some(b);
         }
         let mut segs = dotted.split('.');
-        let mut cur = self.lookup(file, segs.next()?, 0)?;
+        let mut cur = self.lookup(file, segs.next()?)?;
         for seg in segs {
             cur = match cur {
-                Bind::Module(f) => self.lookup(f, seg, 0).or_else(|| {
+                Bind::Module(f) => self.lookup(f, seg).or_else(|| {
                     let stem = self.w.files[&f].path.strip_suffix(".py")?;
                     let base = stem.strip_suffix("/__init__")?;
                     self.by_mod.get(&join_path(base, seg)).map(|m| Bind::Module(*m))
@@ -170,13 +205,13 @@ impl<'a> PyWorld<'a> {
     }
 
     fn bases(&self, class: i64) -> Vec<i64> {
-        let file = self.w.syms[&class].file;
+        let file = self.w.sym(class).file;
         let Some(list) = self.w.extends.get(&class) else { return Vec::new() };
         list.iter()
             .filter_map(|(qual, name)| {
                 let path = if qual.is_empty() { name.clone() } else { format!("{qual}.{name}") };
                 match self.walk(file, &path)? {
-                    Bind::Sym(id) if id != class && self.w.syms[&id].kind == SymKind::Class => Some(id),
+                    Bind::Sym(id) if id != class && self.w.sym(id).kind == SymKind::Class => Some(id),
                     _ => None,
                 }
             })
@@ -195,11 +230,9 @@ impl<'a> PyWorld<'a> {
             return hit.clone();
         }
         let mut set = HashSet::new();
-        if let Some(top) = self.w.top.get(&file) {
-            set.extend(top.values().flatten().copied());
-        }
-        for imp in self.w.imports.get(&file).map(|v| v.as_slice()).unwrap_or(&[]) {
-            if let Some(Bind::Sym(id)) = self.lookup(file, &imp.alias, 0) {
+        set.extend(self.w.top_ids(file));
+        for imp in self.w.imports_of(file) {
+            if let Some(Bind::Sym(id)) = self.lookup(file, &imp.alias) {
                 set.insert(id);
             }
         }
@@ -210,8 +243,8 @@ impl<'a> PyWorld<'a> {
 
     fn by_name(&self, r: &RefRow) -> Outcome {
         let visible = self.visible(r.file);
-        let owner_of = |m: i64| self.w.syms[&m].parent.unwrap_or(m);
-        self.w.by_name(Family::Python, &r.name, &|_| true, &owner_of, &|o| visible.contains(&o))
+        let owner_of = |m: i64| self.w.sym(m).parent.unwrap_or(m);
+        self.w.by_name(Family::Python, &r.name, None, &owner_of, &visible, &self.owners)
     }
 
     pub fn resolve_ref(&self, r: &RefRow) -> Outcome {
@@ -222,7 +255,7 @@ impl<'a> PyWorld<'a> {
             if let Some(id) = self.w.nested(r.from, &r.name) {
                 return Outcome::Edge(id, Prov::Resolved);
             }
-            return match self.lookup(r.file, &r.name, 0) {
+            return match self.lookup(r.file, &r.name) {
                 Some(Bind::Sym(id)) => Outcome::Edge(id, Prov::Resolved),
                 Some(Bind::Module(_)) => Outcome::Skip,
                 None => Outcome::External,
@@ -244,11 +277,11 @@ impl<'a> PyWorld<'a> {
                 }
             }
             qual => match self.walk(r.file, qual) {
-                Some(Bind::Module(f)) => match self.lookup(f, &r.name, 0) {
+                Some(Bind::Module(f)) => match self.lookup(f, &r.name) {
                     Some(Bind::Sym(id)) => Outcome::Edge(id, Prov::Resolved),
                     _ => Outcome::External,
                 },
-                Some(Bind::Sym(id)) if self.w.syms[&id].kind == SymKind::Class => {
+                Some(Bind::Sym(id)) if self.w.sym(id).kind == SymKind::Class => {
                     match self.find_member(id, &r.name, 0) {
                         Some(m) => Outcome::Edge(m, Prov::Resolved),
                         None => Outcome::Edge(id, Prov::TypeLevel),

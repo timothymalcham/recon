@@ -74,8 +74,6 @@ impl<'a> Ctx<'a> {
             extra: String::new(),
             start_line: node.start_position().row as u32 + 1,
             end_line: node.end_position().row as u32 + 1,
-            start_byte: node.start_byte() as u32,
-            end_byte: node.end_byte() as u32,
             flags,
         });
         if scope {
@@ -233,6 +231,9 @@ pub fn extract(lang: Lang, src: &[u8]) -> FileExtract {
     let tree = with_parser(lang, |p| p.parse(src, None));
     let mut cx = Ctx { src, out: FileExtract::default(), stack: Vec::new() };
     cx.out.loc = src.iter().filter(|b| **b == b'\n').count() as u32 + 1;
+    if src.starts_with(b"#!") {
+        cx.out.flags |= F_ENTRY;
+    }
     if let Some(tree) = tree {
         let root = tree.root_node();
         match lang {

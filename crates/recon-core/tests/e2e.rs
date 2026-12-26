@@ -23,7 +23,7 @@ fn build(name: &str, files: &[(&str, &str)]) -> Repo {
         fs::write(full, body).unwrap();
     }
     let db = root.join("index.db");
-    index::index(&root, &db, &IndexOptions { threads: 2 }).unwrap();
+    index::index(&root, &db, &IndexOptions { threads: 2, ..Default::default() }).unwrap();
     Repo { store: Store::open(&db).unwrap(), root }
 }
 
@@ -161,16 +161,22 @@ fn typescript_follows_aliases_reexports_and_jsx() {
 fn reindex_only_reparses_changed_files() {
     let r = build("incr", &[("a.py", "def one():\n    pass\n"), ("b.py", "from a import one\n\ndef two():\n    one()\n")]);
     let db = r.root.join("index.db");
-    let again = index::index(&r.root, &db, &IndexOptions { threads: 1 }).unwrap();
-    assert_eq!(again.files_parsed, 0);
+    let again = index::index(&r.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+    assert_eq!((again.files_parsed, again.files_resolved), (0, 0));
+
+    // Saved again with the same content: read, found unchanged, nothing resolved.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(r.root.join("a.py"), "def one():\n    pass\n").unwrap();
+    let touched = index::index(&r.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+    assert_eq!((touched.files_parsed, touched.files_resolved), (0, 0));
 
     fs::write(r.root.join("a.py"), "def one():\n    pass\n\ndef three():\n    pass\n").unwrap();
-    let third = index::index(&r.root, &db, &IndexOptions { threads: 1 }).unwrap();
+    let third = index::index(&r.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
     assert_eq!(third.files_parsed, 1);
     assert_eq!(r.edge("two", "", "one"), Some(RESOLVED));
 
     fs::remove_file(r.root.join("a.py")).unwrap();
-    let fourth = index::index(&r.root, &db, &IndexOptions { threads: 1 }).unwrap();
+    let fourth = index::index(&r.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
     assert_eq!(fourth.files_removed, 1);
     assert_eq!(r.edge("two", "", "one"), None);
 }
@@ -222,4 +228,323 @@ fn trace_and_read_are_capped() {
     assert!(capped.contains("more lines"), "{capped}");
     // Only indexed files can be read.
     assert!(query::read(&r.store, &r.root, "../outside.txt:1-5", 60).is_err());
+}
+
+/// A repository in its own folder, with index files kept beside it rather
+/// than inside it.
+struct Scratch {
+    base: PathBuf,
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str, files: &[(&str, &str)]) -> Scratch {
+        let base = std::env::temp_dir().join(format!("recon-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let s = Scratch { base, root };
+        for (path, body) in files {
+            s.write(path, body);
+        }
+        s
+    }
+
+    fn write(&self, path: &str, body: &str) {
+        let full = self.root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+
+    fn db(&self, name: &str) -> PathBuf {
+        self.base.join(format!("{name}.db"))
+    }
+
+    /// What a from-scratch index of the files as they are now contains.
+    fn fresh(&self) -> Vec<String> {
+        let db = self.db("fresh");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", db.display()));
+        }
+        index::index(&self.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+        query::snapshot(&Store::open(&db).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn diff(have: &[String], want: &[String]) -> String {
+    let (h, w): (std::collections::HashSet<_>, std::collections::HashSet<_>) = (have.iter().collect(), want.iter().collect());
+    let mut out = String::new();
+    for l in h.difference(&w) {
+        out.push_str(&format!("\n  only after the update: {l}"));
+    }
+    for l in w.difference(&h) {
+        out.push_str(&format!("\n  only in a fresh index: {l}"));
+    }
+    out
+}
+
+const MIXED: &[(&str, &str)] = &[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    ("src/lib.rs", "pub mod store;\npub mod api;\npub use store::Store;\n"),
+    (
+        "src/store.rs",
+        "pub struct Store;\n\nimpl Store {\n    pub fn new() -> Store { Store }\n    pub fn save(&self) { self.flush(); }\n    fn flush(&self) {}\n}\n",
+    ),
+    ("src/api.rs", "use crate::Store;\n\npub fn handle() {\n    let s = Store::new();\n    s.save();\n    helper();\n}\n\nfn helper() {}\n"),
+    ("src/main.rs", "fn main() {\n    demo::api::handle();\n}\n"),
+    ("app/__init__.py", "from .models import *\n"),
+    (
+        "app/models.py",
+        "class Base:\n    def save(self):\n        pass\n\n\nclass User(Base):\n    def rename(self):\n        self.save()\n",
+    ),
+    ("app/views.py", "from app import User\nfrom .util import load\n\n\ndef show():\n    u = User()\n    u.rename()\n    load()\n"),
+    ("app/util.py", "def load():\n    pass\n"),
+    ("web/index.ts", "export * from './math';\n"),
+    ("web/math.ts", "export function add(a: number, b: number) { return a + b; }\n"),
+    ("web/app.ts", "import { add } from './index';\n\nexport function total() { return add(1, 2); }\n"),
+];
+
+/// The mixed repository plus enough unrelated files in each language that an
+/// edit touches a minority of them, so updates take the scoped path instead
+/// of resolving a whole language again.
+fn mixed(name: &str) -> Scratch {
+    let s = Scratch::new(name, MIXED);
+    for i in 0..10 {
+        s.write(&format!("src/pad/p{i}.rs"), &format!("pub fn pad_{i}() {{}}\n"));
+        s.write(&format!("app/pad/p{i}.py"), &format!("def pad_{i}():\n    pass\n"));
+        s.write(&format!("web/pad/p{i}.ts"), &format!("export function pad{i}() {{}}\n"));
+    }
+    s
+}
+
+/// One change to the repository: files to write (None removes the file).
+type Edit = (&'static str, &'static [(&'static str, Option<&'static str>)]);
+
+const EDITS: &[Edit] = &[
+    ("a body changes", &[("src/api.rs", Some("use crate::Store;\n\npub fn handle() {\n    let s = Store::new();\n    s.save();\n    helper();\n    helper();\n}\n\nfn helper() {}\n"))]),
+    (
+        "a method is added",
+        &[("src/store.rs", Some("pub struct Store;\n\nimpl Store {\n    pub fn new() -> Store { Store }\n    pub fn save(&self) { self.flush(); }\n    fn flush(&self) {}\n    pub fn load(&self) {}\n}\n"))],
+    ),
+    (
+        "a method is renamed",
+        &[("src/store.rs", Some("pub struct Store;\n\nimpl Store {\n    pub fn new() -> Store { Store }\n    pub fn persist(&self) { self.flush(); }\n    fn flush(&self) {}\n    pub fn load(&self) {}\n}\n"))],
+    ),
+    (
+        "a return type changes",
+        &[("src/store.rs", Some("pub struct Store;\npub struct Handle;\n\nimpl Store {\n    pub fn new() -> Handle { Handle }\n    pub fn persist(&self) { self.flush(); }\n    fn flush(&self) {}\n    pub fn load(&self) {}\n}\n\nimpl Handle {\n    pub fn save(&self) {}\n}\n"))],
+    ),
+    (
+        "a module is added",
+        &[
+            ("src/extra.rs", Some("pub fn helper() {}\n\npub fn more() { crate::api::handle(); }\n")),
+            ("src/lib.rs", Some("pub mod store;\npub mod api;\npub mod extra;\npub use store::Store;\n")),
+        ],
+    ),
+    ("a file is removed", &[("app/util.py", None)]),
+    ("a base class is dropped", &[("app/models.py", Some("class Base:\n    def save(self):\n        pass\n\n\nclass User:\n    def rename(self):\n        self.save()\n"))]),
+    (
+        "a class appears behind a glob import",
+        &[
+            ("app/models.py", Some("class Base:\n    def save(self):\n        pass\n\n\nclass User:\n    def rename(self):\n        self.save()\n\n\nclass Group(Base):\n    pass\n")),
+            ("app/views.py", Some("from app import User, Group\n\n\ndef show():\n    u = User()\n    u.rename()\n    Group()\n")),
+        ],
+    ),
+    (
+        "a re-export moves",
+        &[
+            ("web/other.ts", Some("export function add(a: number, b: number) { return b + a; }\n")),
+            ("web/index.ts", Some("export { add } from './other';\n")),
+        ],
+    ),
+    (
+        "a file becomes runnable",
+        &[("app/views.py", Some("from app import User, Group\n\n\ndef show():\n    u = User()\n    u.rename()\n    Group()\n\n\nif __name__ == \"__main__\":\n    show()\n"))],
+    ),
+    ("a file comes back", &[("app/util.py", Some("def load():\n    pass\n\n\ndef show():\n    load()\n"))]),
+];
+
+fn apply(s: &Scratch, edit: &Edit) -> Vec<PathBuf> {
+    let mut touched = Vec::new();
+    for (path, body) in edit.1 {
+        match body {
+            Some(b) => s.write(path, b),
+            None => fs::remove_file(s.root.join(path)).unwrap(),
+        }
+        touched.push(s.root.join(path));
+    }
+    touched
+}
+
+#[test]
+fn a_rescan_after_each_edit_matches_a_fresh_index() {
+    let s = mixed("rescan");
+    let db = s.db("kept");
+    let opts = IndexOptions { threads: 1, ..Default::default() };
+    index::index(&s.root, &db, &opts).unwrap();
+    let store = Store::open(&db).unwrap();
+    for edit in EDITS {
+        apply(&s, edit);
+        let report = index::index(&s.root, &db, &opts).unwrap();
+        assert!(report.files_parsed + report.files_removed > 0, "{}: nothing noticed", edit.0);
+        let (have, want) = (query::snapshot(&store).unwrap(), s.fresh());
+        assert!(have == want, "after {}:{}", edit.0, diff(&have, &want));
+    }
+}
+
+#[test]
+fn updating_named_paths_matches_a_fresh_index() {
+    let s = mixed("paths");
+    let db = s.db("kept");
+    let mut indexer = index::Indexer::open(&s.root, &db, IndexOptions { threads: 1, ..Default::default() }).unwrap();
+    // Keep symbols in memory between updates, as the watcher does.
+    indexer.keep_world = true;
+    indexer.sync().unwrap();
+    let store = Store::open(&db).unwrap();
+    for edit in EDITS {
+        let touched = apply(&s, edit);
+        let report = indexer.update(&touched).unwrap().expect("source files only, no full walk needed");
+        assert!(report.files_parsed + report.files_removed > 0, "{}: nothing noticed", edit.0);
+        let (have, want) = (query::snapshot(&store).unwrap(), s.fresh());
+        assert!(have == want, "after {}:{}", edit.0, diff(&have, &want));
+    }
+}
+
+#[test]
+fn a_body_edit_resolves_one_file() {
+    let s = mixed("scope");
+    let db = s.db("kept");
+    let opts = IndexOptions { threads: 1, ..Default::default() };
+    index::index(&s.root, &db, &opts).unwrap();
+    apply(&s, &EDITS[0]);
+    let report = index::index(&s.root, &db, &opts).unwrap();
+    assert_eq!((report.files_parsed, report.files_resolved, report.full_resolve), (1, 1, false));
+}
+
+#[test]
+fn a_new_definition_reaches_a_file_that_only_names_it() {
+    // `a.py` imports a name that does not exist yet, so nothing in the index
+    // ties it to `util.py`. Only the names it mentions can bring it back in.
+    let s = Scratch::new(
+        "mention",
+        &[("pkg/a.py", "from pkg.util import later\n\n\ndef go():\n    later()\n"), ("pkg/util.py", "def now():\n    pass\n")],
+    );
+    for i in 0..10 {
+        s.write(&format!("pkg/pad/p{i}.py"), &format!("def pad_{i}():\n    pass\n"));
+    }
+    let db = s.db("kept");
+    let opts = IndexOptions { threads: 1, ..Default::default() };
+    index::index(&s.root, &db, &opts).unwrap();
+    let store = Store::open(&db).unwrap();
+    let edge = |store: &Store| query::snapshot(store).unwrap().iter().any(|l| l.starts_with("edge pkg/a.py:4 ::go -> pkg/util.py"));
+    assert!(!edge(&store));
+
+    s.write("pkg/util.py", "def now():\n    pass\n\n\ndef later():\n    pass\n");
+    let report = index::index(&s.root, &db, &opts).unwrap();
+    assert_eq!((report.files_parsed, report.files_resolved, report.full_resolve), (1, 2, false));
+    assert!(edge(&store));
+    let (have, want) = (query::snapshot(&store).unwrap(), s.fresh());
+    assert!(have == want, "{}", diff(&have, &want));
+}
+
+#[test]
+fn entry_points_flows_and_the_map() {
+    let s = Scratch::new(
+        "flows",
+        &[
+            ("Cargo.toml", "[package]\nname = \"tool\"\n"),
+            ("src/main.rs", "mod load;\n\nfn main() {\n    run();\n}\n\nfn run() {\n    load::read_config();\n}\n"),
+            ("src/load.rs", "use std::fs;\n\npub fn read_config() -> String {\n    fs::read_to_string(\"config.toml\").unwrap_or_default()\n}\n"),
+            ("scripts/fetch.py", "import requests\n\n\ndef fetch():\n    return requests.get(\"https://example.com\")\n\n\nif __name__ == \"__main__\":\n    fetch()\n"),
+            ("web/package.json", "{\"name\": \"web\", \"main\": \"src/index.ts\"}\n"),
+            ("web/src/index.ts", "import { readFileSync } from 'fs';\n\nexport function load() { return readFileSync('x'); }\n"),
+        ],
+    );
+    let db = s.db("kept");
+    index::index(&s.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+    let store = Store::open(&db).unwrap();
+
+    let entries = query::entries(&store).unwrap();
+    let listed: Vec<(&str, &str, &str)> = entries.iter().map(|e| (e.kind.label(), e.name.as_str(), e.path.as_str())).collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("program", "scripts/fetch.py", "scripts/fetch.py"),
+            ("program", "tool", "src/main.rs"),
+            ("library", "web", "web/src/index.ts"),
+        ]
+    );
+
+    // From the program's `main` down to the call that reads a file.
+    let flows = query::flows(&store, query::find_start(&store, "tool").unwrap(), 5).unwrap();
+    assert_eq!(flows.len(), 1);
+    let names: Vec<&str> = flows[0].hops.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec!["main", "run", "read_config"]);
+    assert_eq!(flows[0].boundaries[0].0.label(), "filesystem");
+    assert_eq!(flows[0].boundaries[0].1, "std::fs");
+    assert_eq!(flows[0].name_matched, 0);
+
+    // A script starts at file level.
+    let text = query::flows_text(&store, "scripts/fetch.py", 5).unwrap();
+    assert!(text.contains("network (requests)") && text.contains("fetch  scripts/fetch.py:4"), "{text}");
+
+    let top = query::map(&store, "").unwrap();
+    let nodes: Vec<(&str, &str)> = top.nodes.iter().map(|n| (n.path.as_str(), n.name.as_str())).collect();
+    assert!(nodes.contains(&("web", "web")) && nodes.contains(&("src", "src")) && nodes.contains(&("scripts", "scripts")), "{nodes:?}");
+    let inside = query::map(&store, "src").unwrap();
+    let (main, load) = (
+        inside.nodes.iter().position(|n| n.path == "src/main.rs").unwrap(),
+        inside.nodes.iter().position(|n| n.path == "src/load.rs").unwrap(),
+    );
+    assert!(inside.edges.iter().any(|e| e.from == main && e.to == load), "main.rs should depend on load.rs");
+}
+
+#[test]
+fn the_watcher_follows_edits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let s = Scratch::new("watch", &[("a.py", "def one():\n    pass\n"), ("b.py", "def two():\n    pass\n")]);
+    let db = s.db("kept");
+    index::index(&s.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let handle = {
+        let (root, db, stop) = (s.root.clone(), db.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut indexer = index::Indexer::open(&root, &db, IndexOptions { threads: 1, ..Default::default() }).unwrap();
+            ready_tx.send(()).unwrap();
+            recon_core::watch::watch(&mut indexer, &Default::default(), &stop, |r| {
+                let _ = tx.send((r.files_parsed, r.files_removed));
+            })
+            .unwrap();
+        })
+    };
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Give the operating system a moment to start delivering events.
+    std::thread::sleep(Duration::from_millis(500));
+
+    s.write("b.py", "from a import one\n\n\ndef two():\n    one()\n");
+    let (parsed, _) = rx.recv_timeout(Duration::from_secs(20)).expect("the edit should be picked up");
+    assert_eq!(parsed, 1);
+    let store = Store::open(&db).unwrap();
+    let have = query::snapshot(&store).unwrap();
+    assert!(have.iter().any(|l| l.starts_with("edge b.py:4 ::two -> a.py:1 ::one")), "{have:#?}");
+
+    fs::remove_file(s.root.join("a.py")).unwrap();
+    let (_, removed) = rx.recv_timeout(Duration::from_secs(20)).expect("the removal should be picked up");
+    assert_eq!(removed, 1);
+    let (have, want) = (query::snapshot(&store).unwrap(), s.fresh());
+    assert!(have == want, "after the removal:{}", diff(&have, &want));
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
 }

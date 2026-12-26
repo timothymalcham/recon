@@ -36,8 +36,9 @@ pub struct JsWorld<'a> {
     packages: HashMap<String, Package>,
     tsconfig_cache: RefCell<HashMap<String, Option<Rc<TsConfig>>>>,
     spec_cache: RefCell<HashMap<(String, String), Option<i64>>>,
-    export_cache: RefCell<HashMap<(i64, String), Option<i64>>>,
+    exports: Memo<(i64, String), i64>,
     visible_cache: RefCell<HashMap<i64, Rc<HashSet<i64>>>>,
+    owners: OwnerCache,
 }
 
 /// Removes `//` and `/* */` comments and trailing commas so tsconfig files parse
@@ -97,13 +98,17 @@ impl<'a> JsWorld<'a> {
         // Workspace packages: every ancestor directory of a JS file that has a
         // package.json with a name.
         let mut dirs: HashSet<&str> = HashSet::new();
-        for f in w.files.values().filter(|f| f.lang.family() == Family::Js) {
+        let loaded = w.loaded.contains(&Family::Js);
+        for f in w.files.values().filter(|f| loaded && f.lang.family() == Family::Js) {
             let mut d = dir_of(&f.path);
             while dirs.insert(d) && !d.is_empty() {
                 d = dir_of(d);
             }
         }
-        let mut packages = HashMap::new();
+        // Where two packages carry one name, the one nearest the root keeps it.
+        let mut dirs: Vec<&str> = dirs.into_iter().collect();
+        dirs.sort_unstable_by_key(|d| (if d.is_empty() { 0 } else { 1 + d.matches('/').count() }, *d));
+        let mut packages: HashMap<String, Package> = HashMap::new();
         for dir in dirs {
             let Some(json) = read_json(&root.join(dir).join("package.json")) else { continue };
             let Some(name) = json.get("name").and_then(|n| n.as_str()) else { continue };
@@ -113,7 +118,7 @@ impl<'a> JsWorld<'a> {
                     entries.push(v.trim_start_matches("./").to_string());
                 }
             }
-            packages.insert(name.to_string(), Package { dir: dir.to_string(), entries });
+            packages.entry(name.to_string()).or_insert(Package { dir: dir.to_string(), entries });
         }
         JsWorld {
             w,
@@ -121,8 +126,9 @@ impl<'a> JsWorld<'a> {
             packages,
             tsconfig_cache: RefCell::new(HashMap::new()),
             spec_cache: RefCell::new(HashMap::new()),
-            export_cache: RefCell::new(HashMap::new()),
+            exports: Memo::new(),
             visible_cache: RefCell::new(HashMap::new()),
+            owners: RefCell::new(HashMap::new()),
         }
     }
 
@@ -216,6 +222,13 @@ impl<'a> JsWorld<'a> {
         res
     }
 
+    /// Called between files, so the caches stay within their limits.
+    pub fn trim(&self) {
+        super::trim(&self.spec_cache, super::PATH_CAP);
+        super::trim(&self.visible_cache, super::VISIBLE_CAP);
+        self.exports.trim(super::MEMO_CAP);
+    }
+
     fn resolve_spec_uncached(&self, dir: &str, spec: &str) -> Option<i64> {
         if spec.starts_with('.') {
             return self.try_file(&join_path(dir, spec));
@@ -292,41 +305,27 @@ impl<'a> JsWorld<'a> {
     }
 
     /// The symbol a file exports under `name`, following re-exports.
-    fn resolve_export(&self, file: i64, name: &str, depth: u8) -> Option<i64> {
-        if depth > 8 {
-            return None;
-        }
-        let key = (file, name.to_string());
-        if let Some(hit) = self.export_cache.borrow().get(&key) {
-            return *hit;
-        }
-        self.export_cache.borrow_mut().insert(key.clone(), None);
-        let res = self.resolve_export_uncached(file, name, depth);
-        self.export_cache.borrow_mut().insert(key, res);
-        res
+    fn resolve_export(&self, file: i64, name: &str) -> Option<i64> {
+        self.exports.get((file, name.to_string()), || self.resolve_export_uncached(file, name))
     }
 
-    fn resolve_export_uncached(&self, file: i64, name: &str, depth: u8) -> Option<i64> {
+    fn resolve_export_uncached(&self, file: i64, name: &str) -> Option<i64> {
         let w = self.w;
-        if let Some(top) = w.top.get(&file) {
-            if name == "default" {
-                let hit = top.values().flatten().find(|id| w.syms[id].flags & F_DEFAULT != 0);
-                if let Some(&id) = hit {
-                    return Some(id);
-                }
-            } else if let Some(&id) = top.get(name).and_then(|v| v.iter().find(|id| w.syms[id].flags & F_EXPORTED != 0)) {
+        if name == "default" {
+            if let Some(id) = w.top_ids(file).filter(|id| w.sym(*id).flags & F_DEFAULT != 0).min() {
                 return Some(id);
             }
+        } else if let Some(id) = w.top_named(file, name).find(|id| w.sym(*id).flags & F_EXPORTED != 0) {
+            return Some(id);
         }
-        let imports = w.imports.get(&file).map(|v| v.as_slice()).unwrap_or(&[]);
-        for imp in imports.iter().filter(|i| i.flags & I_REEXPORT != 0) {
+        for imp in w.imports_of(file).filter(|i| i.flags & I_REEXPORT != 0) {
             if imp.module.is_empty() {
                 // `export { local as name }` or `export default local`.
                 if imp.alias == name {
                     if let Some(id) = w.top_sym(file, &imp.name) {
                         return Some(id);
                     }
-                    if let Some(Bind::Sym(id)) = self.binding(file, &imp.name, depth + 1) {
+                    if let Some(Bind::Sym(id)) = self.binding(file, &imp.name) {
                         return Some(id);
                     }
                 }
@@ -335,14 +334,14 @@ impl<'a> JsWorld<'a> {
             if imp.name == "*" {
                 if imp.alias.is_empty() && name != "default" {
                     if let Some(f) = self.resolve_spec(file, &imp.module) {
-                        if let Some(id) = self.resolve_export(f, name, depth + 1) {
+                        if let Some(id) = self.resolve_export(f, name) {
                             return Some(id);
                         }
                     }
                 }
             } else if imp.alias == name {
                 if let Some(f) = self.resolve_spec(file, &imp.module) {
-                    if let Some(id) = self.resolve_export(f, &imp.name, depth + 1) {
+                    if let Some(id) = self.resolve_export(f, &imp.name) {
                         return Some(id);
                     }
                 }
@@ -353,17 +352,35 @@ impl<'a> JsWorld<'a> {
     }
 
     /// What a locally bound import name refers to.
-    fn binding(&self, file: i64, local: &str, depth: u8) -> Option<Bind> {
-        let imports = self.w.imports.get(&file)?;
-        for imp in imports.iter().filter(|i| i.alias == local && i.flags & I_REEXPORT == 0 && !i.module.is_empty()) {
+    fn binding(&self, file: i64, local: &str) -> Option<Bind> {
+        for imp in self.w.imports_of(file).filter(|i| i.alias == local && i.flags & I_REEXPORT == 0 && !i.module.is_empty()) {
             let Some(f) = self.resolve_spec(file, &imp.module) else { continue };
-            return match imp.name.as_str() {
+            return match imp.name {
                 "*" => Some(Bind::Namespace(f)),
-                "default" => Some(self.resolve_export(f, "default", depth).map(Bind::Sym).unwrap_or(Bind::Namespace(f))),
-                n => self.resolve_export(f, n, depth).map(Bind::Sym),
+                "default" => Some(self.resolve_export(f, "default").map(Bind::Sym).unwrap_or(Bind::Namespace(f))),
+                n => self.resolve_export(f, n).map(Bind::Sym),
             };
         }
         None
+    }
+
+    /// True when a specifier that did not resolve names a package outside the
+    /// repository rather than a relative path, an alias, or a workspace package.
+    pub fn is_outside(&self, imp: &ImportRow) -> bool {
+        let spec = imp.module;
+        if spec.is_empty() || spec.starts_with(['.', '/', '#', '~']) || spec.starts_with("@/") {
+            return false;
+        }
+        let mut name = spec;
+        loop {
+            if self.packages.contains_key(name) {
+                return false;
+            }
+            match name.rfind('/') {
+                Some(i) => name = &name[..i],
+                None => return true,
+            }
+        }
     }
 
     pub fn import_file(&self, file: i64, imp: &ImportRow) -> Option<i64> {
@@ -376,11 +393,11 @@ impl<'a> JsWorld<'a> {
             .nested(from, name)
             .or_else(|| self.w.top_sym(file, name))
             .map(Bind::Sym)
-            .or_else(|| self.binding(file, name, 0))
+            .or_else(|| self.binding(file, name))
     }
 
     fn bases(&self, class: i64) -> Vec<i64> {
-        let s = &self.w.syms[&class];
+        let s = &self.w.sym(class);
         let Some(list) = self.w.extends.get(&class) else { return Vec::new() };
         list.iter()
             .filter(|(qual, _)| qual.is_empty())
@@ -403,11 +420,9 @@ impl<'a> JsWorld<'a> {
             return hit.clone();
         }
         let mut set = HashSet::new();
-        if let Some(top) = self.w.top.get(&file) {
-            set.extend(top.values().flatten().copied());
-        }
-        for imp in self.w.imports.get(&file).map(|v| v.as_slice()).unwrap_or(&[]) {
-            if let Some(Bind::Sym(id)) = self.binding(file, &imp.alias, 0) {
+        set.extend(self.w.top_ids(file));
+        for imp in self.w.imports_of(file) {
+            if let Some(Bind::Sym(id)) = self.binding(file, &imp.alias) {
                 set.insert(id);
             }
         }
@@ -421,8 +436,8 @@ impl<'a> JsWorld<'a> {
             return Outcome::External;
         }
         let visible = self.visible(r.file);
-        let owner_of = |m: i64| self.w.syms[&m].parent.unwrap_or(m);
-        self.w.by_name(Family::Js, &r.name, &|_| true, &owner_of, &|o| visible.contains(&o))
+        let owner_of = |m: i64| self.w.sym(m).parent.unwrap_or(m);
+        self.w.by_name(Family::Js, &r.name, None, &owner_of, &visible, &self.owners)
     }
 
     pub fn resolve_ref(&self, r: &RefRow) -> Outcome {
@@ -452,12 +467,12 @@ impl<'a> JsWorld<'a> {
                 }
             }
             q if !q.contains('.') => match self.in_scope(r.from, r.file, q) {
-                Some(Bind::Namespace(f)) => match self.resolve_export(f, &r.name, 0) {
+                Some(Bind::Namespace(f)) => match self.resolve_export(f, &r.name) {
                     Some(id) => Outcome::Edge(id, Prov::Resolved),
                     None => Outcome::External,
                 },
                 Some(Bind::Sym(id)) => {
-                    let s = &w.syms[&id];
+                    let s = &w.sym(id);
                     if matches!(s.kind, SymKind::Class | SymKind::Module | SymKind::Enum) {
                         match self.find_member(id, &r.name, 0) {
                             Some(m) => Outcome::Edge(m, Prov::Resolved),

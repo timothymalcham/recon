@@ -5,39 +5,24 @@
 //! to matching by name, and that fallback is recorded as `Prov::Heuristic` so it
 //! is never presented as fact.
 
+pub mod boundary;
 mod js;
 mod python;
 mod rust;
+mod world;
 
-use std::collections::{BTreeMap, HashMap};
+pub use world::{FileInfo, ImportRow, SymInfo, World};
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::Result;
 use rusqlite::params;
 
 use crate::model::*;
 use crate::store::Store;
-
-pub struct FileInfo {
-    pub path: String,
-    pub lang: Lang,
-}
-
-pub struct SymInfo {
-    pub file: i64,
-    pub parent: Option<i64>,
-    pub kind: SymKind,
-    pub name: String,
-    pub flags: u8,
-    pub extra: String,
-}
-
-pub struct ImportRow {
-    pub module: String,
-    pub name: String,
-    pub alias: String,
-    pub flags: u8,
-}
 
 pub struct RefRow {
     pub file: i64,
@@ -89,153 +74,161 @@ impl Buckets {
     }
 }
 
+impl Buckets {
+    fn fields(&mut self) -> [&mut u64; 10] {
+        [
+            &mut self.refs, &mut self.resolved, &mut self.self_type, &mut self.type_level, &mut self.heuristic,
+            &mut self.ambiguous, &mut self.common, &mut self.external, &mut self.imports, &mut self.imports_internal,
+        ]
+    }
+
+    /// The counts as ten varints.
+    fn to_blob(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        for f in self.fields() {
+            let mut v = *f;
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        out
+    }
+
+    fn add_blob(&mut self, blob: &[u8]) {
+        let mut pos = 0;
+        for f in self.fields() {
+            let (mut v, mut shift) = (0u64, 0);
+            while let Some(&b) = blob.get(pos) {
+                pos += 1;
+                v |= ((b & 0x7f) as u64) << shift;
+                shift += 7;
+                if b & 0x80 == 0 || shift > 56 {
+                    break;
+                }
+            }
+            *f += v;
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ResolveStats {
     pub by_family: BTreeMap<Family, Buckets>,
 }
 
-pub struct World {
-    pub files: HashMap<i64, FileInfo>,
-    pub by_path: HashMap<String, i64>,
-    pub syms: HashMap<i64, SymInfo>,
-    /// Symbols with no enclosing symbol, per file.
-    pub top: HashMap<i64, HashMap<String, Vec<i64>>>,
-    pub children: HashMap<i64, HashMap<String, Vec<i64>>>,
-    /// Method symbols by language family and name.
-    pub methods: HashMap<(Family, String), Vec<i64>>,
-    pub imports: HashMap<i64, Vec<ImportRow>>,
-    /// Base-class references per class symbol: (qualifier, name).
-    pub extends: HashMap<i64, Vec<(String, String)>>,
+/// How every reference in the index was placed, summed from the per-file
+/// counts each resolve pass leaves behind.
+pub fn stats(store: &Store) -> Result<ResolveStats> {
+    let mut out = ResolveStats::default();
+    let mut stmt = store.conn.prepare("SELECT lang, stats FROM files WHERE stats IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let fam = Lang::from_u8(r.get(0)?).family();
+        out.by_family.entry(fam).or_default().add_blob(r.get_ref(1)?.as_blob()?);
+    }
+    Ok(out)
 }
 
-impl World {
-    fn load(store: &Store) -> Result<World> {
-        let c = &store.conn;
-        let mut w = World {
-            files: HashMap::new(),
-            by_path: HashMap::new(),
-            syms: HashMap::new(),
-            top: HashMap::new(),
-            children: HashMap::new(),
-            methods: HashMap::new(),
-            imports: HashMap::new(),
-            extends: HashMap::new(),
-        };
-        let mut stmt = c.prepare("SELECT id, path, lang FROM files")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let path: String = r.get(1)?;
-            w.by_path.insert(path.clone(), id);
-            w.files.insert(id, FileInfo { path, lang: Lang::from_u8(r.get(2)?) });
+/// Memo for lookups that can come back to themselves through re-exports and
+/// glob imports. A lookup that meets one still being worked out gets nothing
+/// from it, and an answer that leaned on such a cut is not kept. If it were,
+/// what the memo holds would depend on which question came first, and an
+/// update that resolves a few files would disagree with a build that
+/// resolves all of them.
+pub struct Memo<K, V> {
+    done: RefCell<HashMap<K, Option<V>>>,
+    /// Lookups in progress and how deep each one started.
+    open: RefCell<HashMap<K, usize>>,
+    /// Shallowest in-progress lookup the current one was cut short by.
+    lowest: Cell<usize>,
+    spent: Cell<u32>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> Memo<K, V> {
+    /// Far beyond any chain of re-exports seen in real code. Past these the
+    /// lookup gives up rather than risk the stack or the clock.
+    const MAX_DEPTH: usize = 48;
+    const MAX_STEPS: u32 = 20_000;
+
+    pub fn new() -> Self {
+        Memo {
+            done: RefCell::new(HashMap::new()),
+            open: RefCell::new(HashMap::new()),
+            lowest: Cell::new(usize::MAX),
+            spent: Cell::new(0),
         }
-        let mut stmt =
-            c.prepare("SELECT id, file_id, parent_id, kind, name, flags, extra FROM symbols ORDER BY id")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let s = SymInfo {
-                file: r.get(1)?,
-                parent: r.get(2)?,
-                kind: SymKind::from_u8(r.get(3)?),
-                name: r.get(4)?,
-                flags: r.get(5)?,
-                extra: r.get(6)?,
-            };
-            match s.parent {
-                Some(p) => w.children.entry(p).or_default().entry(s.name.clone()).or_default().push(id),
-                None => w.top.entry(s.file).or_default().entry(s.name.clone()).or_default().push(id),
-            }
-            if s.kind == SymKind::Method {
-                let fam = w.files[&s.file].lang.family();
-                w.methods.entry((fam, s.name.clone())).or_default().push(id);
-            }
-            w.syms.insert(id, s);
-        }
-        let mut stmt = c.prepare("SELECT file_id, module, name, alias, flags FROM imports")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            w.imports.entry(r.get(0)?).or_default().push(ImportRow {
-                module: r.get(1)?,
-                name: r.get(2)?,
-                alias: r.get(3)?,
-                flags: r.get(4)?,
-            });
-        }
-        let mut stmt =
-            c.prepare("SELECT from_sym, qual, name FROM refs WHERE kind IN (5, 6) AND from_sym IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            w.extends.entry(r.get(0)?).or_default().push((r.get(1)?, r.get(2)?));
-        }
-        Ok(w)
     }
 
-    pub fn top_sym(&self, file: i64, name: &str) -> Option<i64> {
-        self.top.get(&file)?.get(name)?.first().copied()
+    pub fn clear(&self) {
+        self.done.borrow_mut().clear();
     }
 
-    pub fn child(&self, parent: i64, name: &str) -> Option<i64> {
-        self.children.get(&parent)?.get(name)?.first().copied()
-    }
-
-    /// Enclosing symbols, innermost first, starting with `from` itself.
-    pub fn ancestors(&self, from: Option<i64>) -> impl Iterator<Item = (i64, &SymInfo)> {
-        let mut cur = from;
-        std::iter::from_fn(move || {
-            let id = cur?;
-            let s = self.syms.get(&id)?;
-            cur = s.parent;
-            Some((id, s))
-        })
-    }
-
-    pub fn enclosing(&self, from: Option<i64>, pred: impl Fn(SymKind) -> bool) -> Option<i64> {
-        self.ancestors(from).find(|(_, s)| pred(s.kind)).map(|(id, _)| id)
-    }
-
-    /// A name visible from a nested scope: an item declared inside an enclosing
-    /// function. Class bodies do not put their members in scope.
-    pub fn nested(&self, from: Option<i64>, name: &str) -> Option<i64> {
-        self.ancestors(from)
-            .filter(|(_, s)| {
-                !matches!(s.kind, SymKind::Class | SymKind::Interface | SymKind::Impl | SymKind::Trait | SymKind::Module)
-            })
-            .find_map(|(id, _)| self.child(id, name))
-    }
-
-    /// Last-resort lookup of a method by name alone.
-    pub fn by_name(
-        &self,
-        fam: Family,
-        name: &str,
-        allow: &dyn Fn(i64) -> bool,
-        owner_of: &dyn Fn(i64) -> i64,
-        visible: &dyn Fn(i64) -> bool,
-    ) -> Outcome {
-        let Some(cands) = self.methods.get(&(fam, name.to_string())) else { return Outcome::External };
-        let cands: Vec<i64> = cands.iter().copied().filter(|m| allow(*m)).collect();
-        if cands.is_empty() {
-            return Outcome::External;
+    /// Forgets everything once more than `cap` answers are held. Only between
+    /// lookups, never during one.
+    pub fn trim(&self, cap: usize) {
+        if self.open.borrow().is_empty() {
+            trim(&self.done, cap);
         }
-        if is_common(name) {
-            return Outcome::Common;
+    }
+
+    pub fn get(&self, key: K, compute: impl FnOnce() -> Option<V>) -> Option<V> {
+        if let Some(hit) = self.done.borrow().get(&key) {
+            return hit.clone();
         }
-        // Several impls of one type may each define the method; count owners once.
-        let mut owners: Vec<(i64, i64)> = Vec::new();
-        for &m in &cands {
-            let o = owner_of(m);
-            if !owners.iter().any(|(x, _)| *x == o) {
-                owners.push((o, m));
-            }
+        if let Some(&at) = self.open.borrow().get(&key) {
+            self.lowest.set(self.lowest.get().min(at));
+            return None;
         }
-        if owners.len() == 1 {
-            return Outcome::Edge(owners[0].1, Prov::Heuristic);
+        let depth = self.open.borrow().len();
+        self.spent.set(if depth == 0 { 1 } else { self.spent.get() + 1 });
+        if depth >= Self::MAX_DEPTH || self.spent.get() > Self::MAX_STEPS {
+            self.lowest.set(0);
+            return None;
         }
-        let narrowed: Vec<i64> = owners.iter().filter(|(o, _)| visible(*o)).map(|(_, m)| *m).collect();
-        if narrowed.len() == 1 { Outcome::Edge(narrowed[0], Prov::Heuristic) } else { Outcome::Ambiguous }
+        self.open.borrow_mut().insert(key.clone(), depth);
+        let before = self.lowest.replace(usize::MAX);
+        let res = compute();
+        self.open.borrow_mut().remove(&key);
+        let cut_by = self.lowest.get();
+        if cut_by >= depth {
+            // Leaned on nothing still in progress: the answer is final.
+            self.done.borrow_mut().insert(key, res.clone());
+            self.lowest.set(before);
+        } else {
+            self.lowest.set(before.min(cut_by));
+        }
+        res
     }
 }
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> Default for Memo<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Limits on the resolvers' caches, in entries. Without them the caches grow
+/// with the repository, and on a large one they outweigh the symbols. A full
+/// cache is emptied rather than thinned: what one file looks up is mostly of
+/// use to that file and its neighbours, and refilling is cheap.
+pub const MEMO_CAP: usize = 65_536;
+pub const PATH_CAP: usize = 16_384;
+pub const VISIBLE_CAP: usize = 64;
+
+/// Empties a cache that has outgrown its limit. The table keeps its size, so
+/// the limit bounds its memory.
+pub fn trim<K, V>(cache: &RefCell<HashMap<K, V>>, cap: usize) {
+    let mut cache = cache.borrow_mut();
+    if cache.len() > cap {
+        cache.clear();
+    }
+}
+
+/// Distinct owners of the methods sharing one name: (owning type, method).
+pub type Owners = Rc<Vec<(i64, i64)>>;
+pub type OwnerCache = RefCell<HashMap<(String, bool), Owners>>;
 
 /// Method names found on standard-library and built-in types in every
 /// supported language. A repository method with one of these names is far more
@@ -258,7 +251,8 @@ fn is_common(name: &str) -> bool {
         "upper", "startswith", "endswith", "render", "create", "save", "load", "handle", "execute",
         "test", "match", "exec", "end", "begin", "connect",
     ];
-    COMMON.contains(&name)
+    static SET: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| COMMON.iter().copied().collect()).contains(name)
 }
 
 pub fn dir_of(path: &str) -> &str {
@@ -290,92 +284,127 @@ pub fn norm_path(path: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
-type Pending = HashMap<(Option<i64>, i64, u8), (Prov, u32, u32)>;
 
-pub fn resolve(store: &Store, root: &Path) -> Result<ResolveStats> {
-    let w = World::load(store)?;
-    let rust = rust::RustWorld::build(&w, root);
-    let py = python::PyWorld::build(&w);
-    let js = js::JsWorld::build(&w, root);
+/// Resolves the references of `only` (or of every file in the loaded
+/// families) and replaces those files' edges, dependencies and boundary marks.
+/// Returns the number of files resolved.
+pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>) -> Result<usize> {
+    let rust = rust::RustWorld::build(w, root);
+    let py = python::PyWorld::build(w);
+    let js = js::JsWorld::build(w, root);
 
-    let mut stats = ResolveStats::default();
-    let mut deps: HashMap<(i64, i64), i64> = HashMap::new();
+    let mut targets: Vec<i64> = match only {
+        Some(list) => list.iter().copied().filter(|f| w.ranges.contains_key(f)).collect(),
+        None => w.ranges.keys().copied().collect(),
+    };
+    targets.sort_unstable();
+    targets.dedup();
 
-    // File-level dependencies from imports.
-    for (&file, imports) in &w.imports {
-        let fam = w.files[&file].lang.family();
-        let b = stats.by_family.entry(fam).or_default();
-        for imp in imports {
+    let c = &store.conn;
+    let tx = c.unchecked_transaction()?;
+    if only.is_none() && w.loaded.len() == Family::ALL.len() {
+        c.execute_batch("DELETE FROM edges; DELETE FROM file_deps; DELETE FROM boundaries;")?;
+    } else {
+        let mut del_deps = c.prepare_cached("DELETE FROM file_deps WHERE src_file = ?1")?;
+        for f in &targets {
+            let (base, count) = w.ranges[f];
+            store.clear_edges(*f, base, count)?;
+            del_deps.execute([f])?;
+        }
+    }
+    let mut ins_edge = c.prepare_cached(
+        "INSERT INTO edges(src_sym, dst_sym, kind, prov, line, count) VALUES(?1,?2,?3,?4,?5,?6)",
+    )?;
+    let mut ins_dep = c.prepare_cached("INSERT INTO file_deps(src_file, dst_file, weight) VALUES(?1,?2,?3)")?;
+    let mut ins_bound = c.prepare_cached("INSERT INTO boundaries(src_sym, kind, lib, line) VALUES(?1,?2,?3,?4)")?;
+    let mut set_stats = c.prepare_cached("UPDATE files SET stats = ?2 WHERE id = ?1")?;
+
+    for &file in &targets {
+        rust.trim();
+        py.trim();
+        js.trim();
+        let info = &w.files[&file];
+        let fam = info.lang.family();
+        let in_test = crate::index::is_test_path(&info.path);
+        let base = w.ranges[&file].0;
+        let mut b = Buckets::default();
+        let mut deps: HashMap<i64, i64> = HashMap::new();
+        // Import bindings that lead outside the repository: local name → path.
+        let mut outside: HashMap<&str, String> = HashMap::new();
+
+        for imp in w.imports_of(file) {
+            let imp = &imp;
             b.imports += 1;
             let target = match fam {
                 Family::Rust => rust.import_file(file, imp),
                 Family::Python => py.import_file(file, imp),
                 Family::Js => js.import_file(file, imp),
             };
-            if let Some(t) = target {
-                b.imports_internal += 1;
-                if t != file {
-                    *deps.entry((file, t)).or_default() += 1;
+            match target {
+                Some(t) => {
+                    b.imports_internal += 1;
+                    if t != file {
+                        *deps.entry(t).or_default() += 1;
+                    }
+                }
+                None => {
+                    let external = match fam {
+                        Family::Rust => rust.is_outside(imp),
+                        Family::Python => py.is_outside(file, imp),
+                        Family::Js => js.is_outside(imp),
+                    };
+                    if external && !imp.alias.is_empty() {
+                        outside.entry(&imp.alias).or_insert_with(|| boundary::import_path(fam, imp));
+                    }
                 }
             }
         }
-    }
 
-    let c = &store.conn;
-    let tx = c.unchecked_transaction()?;
-    c.execute_batch("DELETE FROM edges; DELETE FROM file_deps;")?;
-    {
-        let mut ins = c.prepare(
-            "INSERT INTO edges(src_file, src_sym, dst_sym, kind, prov, line, count) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        )?;
-        let mut stmt =
-            c.prepare("SELECT file_id, from_sym, kind, name, qual, line, count FROM refs ORDER BY file_id")?;
-        let mut rows = stmt.query([])?;
-        // Edges are de-duplicated per source file, then written at each file boundary.
-        let mut cur_file = -1i64;
-        let mut pending: Pending = HashMap::new();
-        let mut flush = |file: i64, pending: &mut Pending, deps: &mut HashMap<(i64, i64), i64>| -> Result<()> {
-            for ((src, dst, kind), (prov, line, count)) in pending.drain() {
-                ins.execute(params![file, src, dst, kind, prov as u8, line, count])?;
-                let dst_file = w.syms[&dst].file;
-                if dst_file != file {
-                    *deps.entry((file, dst_file)).or_default() += count as i64;
-                }
-            }
-            Ok(())
-        };
-        while let Some(r) = rows.next()? {
+        // (source symbol, or the negated file id at file level; destination; kind)
+        // → (provenance, first line, count)
+        let mut edges: HashMap<(i64, i64, u8), (Prov, u32, u32)> = HashMap::new();
+        let mut bounds: HashMap<(i64, u8), (&'static str, u32)> = HashMap::new();
+        for r in store.refs(file)? {
             let rf = RefRow {
-                file: r.get(0)?,
-                from: r.get(1)?,
-                kind: RefKind::from_u8(r.get(2)?),
-                name: r.get(3)?,
-                qual: r.get(4)?,
-                line: r.get(5)?,
-                count: r.get(6)?,
+                file,
+                from: r.from.map(|i| base + i as i64),
+                kind: r.kind,
+                name: r.name,
+                qual: r.qual,
+                line: r.line,
+                count: r.count,
             };
-            if rf.file != cur_file {
-                flush(cur_file, &mut pending, &mut deps)?;
-                cur_file = rf.file;
-            }
-            let fam = w.files[&rf.file].lang.family();
-            let outcome = match fam {
+            let mut outcome = match fam {
                 Family::Rust => rust.resolve_ref(&rf),
                 Family::Python => py.resolve_ref(&rf),
                 Family::Js => js.resolve_ref(&rf),
             };
             // Shipping code does not call into tests. A name-only match that says
             // it does is a coincidence of names, so it is not drawn.
-            let outcome = match outcome {
-                Outcome::Edge(dst, Prov::Heuristic)
-                    if crate::index::is_test_path(&w.files[&w.syms[&dst].file].path)
-                        && !crate::index::is_test_path(&w.files[&rf.file].path) =>
-                {
-                    Outcome::Ambiguous
+            if let Outcome::Edge(dst, Prov::Heuristic) = outcome {
+                if !in_test && crate::index::is_test_path(&w.files[&w.sym(dst).file].path) {
+                    outcome = Outcome::Ambiguous;
                 }
-                other => other,
-            };
-            let b = stats.by_family.entry(fam).or_default();
+            }
+            let solid = matches!(outcome, Outcome::Edge(_, Prov::Resolved | Prov::SelfType | Prov::TypeLevel));
+            if !solid && !matches!(outcome, Outcome::Skip) {
+                let (head, rest) = boundary::split_ref(&rf);
+                let bound = outside.get(head);
+                // A call on something imported from outside the repository is
+                // external, whatever same-named methods the repository has.
+                if bound.is_some() && fam != Family::Rust {
+                    outcome = Outcome::External;
+                }
+                let path = match bound {
+                    Some(p) => boundary::bound_path(fam, p, &rest),
+                    None => boundary::free_path(fam, head, &rest),
+                };
+                if bound.is_some() || matches!(outcome, Outcome::External) {
+                    if let Some((kind, lib)) = boundary::classify(fam, &path) {
+                        bounds.entry((rf.from.unwrap_or(-file), kind as u8)).or_insert((lib, rf.line));
+                    }
+                }
+            }
             b.refs += 1;
             match outcome {
                 Outcome::Edge(dst, prov) => {
@@ -385,7 +414,7 @@ pub fn resolve(store: &Store, root: &Path) -> Result<ResolveStats> {
                         Prov::TypeLevel => b.type_level += 1,
                         Prov::Heuristic => b.heuristic += 1,
                     }
-                    let e = pending.entry((rf.from, dst, rf.kind as u8)).or_insert((prov, rf.line, 0));
+                    let e = edges.entry((rf.from.unwrap_or(-file), dst, rf.kind as u8)).or_insert((prov, rf.line, 0));
                     e.2 += rf.count;
                     if (prov as u8) < (e.0 as u8) {
                         e.0 = prov;
@@ -397,14 +426,25 @@ pub fn resolve(store: &Store, root: &Path) -> Result<ResolveStats> {
                 Outcome::Skip => b.refs -= 1,
             }
         }
-        flush(cur_file, &mut pending, &mut deps)?;
-    }
-    {
-        let mut ins = c.prepare("INSERT INTO file_deps(src_file, dst_file, weight) VALUES(?1,?2,?3)")?;
-        for ((s, d), wgt) in &deps {
-            ins.execute(params![s, d, wgt])?;
+
+        let mut rows: Vec<_> = edges.into_iter().collect();
+        rows.sort_unstable_by_key(|(k, _)| *k);
+        for ((src, dst, kind), (prov, line, count)) in rows {
+            ins_edge.execute(params![src, dst, kind, prov as u8, line, count])?;
+            let dst_file = w.sym(dst).file;
+            if dst_file != file {
+                *deps.entry(dst_file).or_default() += count as i64;
+            }
         }
+        for (dst, weight) in deps {
+            ins_dep.execute(params![file, dst, weight])?;
+        }
+        for ((src, kind), (lib, line)) in bounds {
+            ins_bound.execute(params![src, kind, lib, line])?;
+        }
+        set_stats.execute(params![file, b.to_blob()])?;
     }
+    drop((ins_edge, ins_dep, ins_bound, set_stats));
     tx.commit()?;
-    Ok(stats)
+    Ok(targets.len())
 }
