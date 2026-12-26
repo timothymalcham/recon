@@ -1,8 +1,8 @@
 # Recon MVP plan
 
-Based on [deep-research-report.md](deep-research-report.md), the engine spike in [crates/recon-core](crates/recon-core/), the canvas spike in [crates/recon-canvas-spike](crates/recon-canvas-spike/) and the chat spike in [crates/recon-codex-spike](crates/recon-codex-spike/). This says what the first version is, how it is built, what it deliberately leaves out, and in what order to build it.
+Based on [deep-research-report.md](deep-research-report.md), the engine spike in [crates/recon-core](crates/recon-core/), the canvas spike in [crates/recon-canvas-spike](crates/recon-canvas-spike/), the chat spike in [crates/recon-codex-spike](crates/recon-codex-spike/) and, from Phase 2, the app itself in [crates/recon-app](crates/recon-app/). This says what the first version is, how it is built, what it deliberately leaves out, and in what order to build it.
 
-Revised 2026-12-23 for four decisions (2026-12-24 for the Phase 1 results, 2026-12-25 for the resolver's memory): an all-Rust app on GPUI, languages in the order Rust, Python, TypeScript/JavaScript with framework support later, Codex as the only model route, and strict limits on what is sent to the model. The engine spike's measured numbers replace the earlier guesses, the canvas spike's results settle the GPUI question, and the chat spike's results (2026-12-24) settle the Codex one.
+Revised 2026-12-23 for four decisions (2026-12-24 for the Phase 1 results, 2026-12-25 for the resolver's memory, 2026-12-26 for the Phase 2 results): an all-Rust app on GPUI, languages in the order Rust, Python, TypeScript/JavaScript with framework support later, Codex as the only model route, and strict limits on what is sent to the model. The engine spike's measured numbers replace the earlier guesses, the canvas spike's results settle the GPUI question, and the chat spike's results (2026-12-24) settle the Codex one.
 
 ## What the MVP is
 
@@ -78,16 +78,16 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 2; an index with another version is rebuilt on open):
+As built (schema version 3; an index with another version is rebuilt on open):
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
 - `file_refs`, `file_head`: every reference, and the imports and base classes, as one compressed blob per file. `file_head` also holds the filter of mentioned names.
-- `edges`, `file_deps`, `boundaries`: what the resolver derives. Edges are keyed by the symbol they start in.
+- `edges`, `file_deps`, `boundaries`: what the resolver derives. Edges are keyed by the symbol they start in. Since version 3 a file dependency carries two counts: uses the resolver established (imports and resolved references) and uses that rest on a matching name alone. The map is laid out by the first kind only; the second appears only as dashed lines on the item under the pointer.
 - `packages`, `entrypoints`: rebuilt from the manifests whenever files or manifests are added or removed.
 - `symbols_fts`, `meta`.
 
-Groups and flows are not stored: the map (`query::map`) and flows (`query::flows`) are computed on demand in a few milliseconds. Still to add for the app: model-proposed domains, `summaries` (keyed by input fingerprint, model and prompt version), and `layout` (saved positions, so the map stays put).
+Groups and flows are not stored: the map (`query::map`) and flows (`query::flows`) are computed on demand in a few milliseconds. Still to add for the app: model-proposed domains and `summaries` (keyed by input fingerprint, model and prompt version). The saved layout did not become a table: the app keeps it in a small JSON file beside the index (`<index>.map.json`: camera, which boxes are open, and the order of each open box's children), so rebuilding an index does not lose it.
 
 ### Projection: what the canvas shows
 
@@ -100,6 +100,8 @@ The canvas never shows the raw symbol graph. It shows three levels, built withou
 Domains ("Auth", "Billing") are an optional model-proposed layer over the System level, always marked as inferred.
 
 As built: `recon map <repo> [path]` returns one level at a time. Below the given path it shows the packages found there, or directories and files where there are none, each with its file, line and symbol counts and main language, test-only nodes last, and the dependencies between them summed from `file_deps`. A chain of single-child directories is one node. The System and Module levels both come from this one query; the File level is the existing outline and neighbours queries.
+
+As built for the app (Phase 2): the three levels are not three separate views. `atlas::Atlas` loads the whole tree once (every package, directory and file) with the file-to-file dependencies, and the canvas shows it as boxes that open in place: the repository, then packages and directories, then files, then a file's functions and types. Dependencies are summed to whatever is on screen, so a closed crate carries its files' links and an open one hands them to its files. A file's symbols and the calls between them are read from the index only when the file is opened. Three rules keep the first screen useful with no model: a directory holding 40 packages or fewer shows them directly, a run of single-child directories is one box, and a box that holds at least 60% of the non-test code is opened at the start (up to three deep), so zed opens on its crates and vscode on `src/vs` instead of on one box each. A box shows at most 60 children, largest first, with the rest behind a "+ N more" card.
 
 ### Guide: entry points and flows
 
@@ -123,6 +125,14 @@ Principles for the calm feel:
 - **One motion language.** Camera moves and node transitions share one easing and a 300 to 500 ms range. Reduced-motion settings are respected.
 - **Never more than about 200 nodes on screen.** This keeps the picture readable.
 - **Labels rest during a zoom.** While the zoom level is changing, labels become soft bars; they fade back as text 120 ms after the camera settles. Pans keep real text. The reason is in the next section.
+
+What Phase 2 built of this, and where it differs:
+
+- **Layout.** Each box arranges its own children in rows: what uses comes above what is used, test code comes last, and a use only pushes a box down a row if it is at least 5% of that box's strongest link, so one stray call does not reorder a crate. The order is saved the first time a box is opened and kept from then on, so new files are added at the end and nothing reshuffles.
+- **Lines at rest.** Each box draws its two strongest established dependencies, 140 at most, and a line that would pass behind another card is left out, because it reads as stopping there. Name-only links are never drawn at rest.
+- **Lit.** Hovering or selecting a card dims everything it has no link to and tints the border of the rest: blue for what it uses, warm for what uses it. Its lines are drawn over the cards, routed through the gaps when a straight line would cross a card, and dashed grey for name-only links. A card with more than ten such routed lines draws none: on zed's `editor`, with 40 connections, the tinted borders say it and the lines only filled the gaps. A card at the bottom left names what the lit item uses, what uses it and what it only shares names with.
+- **Opening.** A click opens or closes a box in place and the rest moves aside over 400 ms. The camera moves only when the opened box would not fit, and never below a readable size. Double-click opens and flies to fit.
+- **Not built yet.** Reduced-motion settings are not read. There is no light theme. The guide rail, chat and code drawer are later phases.
 
 The chat drives the canvas. Answers cite entities as chips that highlight on hover, and the model has one presentation tool (`show`) so that "how does checkout work?" moves the camera along the real path while it explains.
 
@@ -272,8 +282,9 @@ Against the earlier targets:
 | Update after one edit | Under 1 s | 0.02 to 0.4 s for a body edit; 0.15 to 1.8 s when a widely used file's declarations change | Met for ordinary edits. Over on vscode, and just over on zed, when one edit re-resolves thousands of files |
 | Memory while indexing | Under 250 MB | 31 to 188 MB, down from 33 to 568 MB | Met. vscode peaks at 186 to 188 MB |
 | Watcher memory | Not set | Idle, then while symbols are held: django 17 and 29 MB, zed 21 and 55 MB, vscode 60 and 86 to 106 MB (was 50, 93 and 331 MB held) | Fine at vscode's size |
-| App bundle | Under 30 MB | Canvas spike binary: 11 MB, 8 MB stripped. The engine CLI is separate and not yet added in | On track |
-| Idle memory | Under 250 MB | Canvas spike alone: 124 to 138 MB, with no panels, code view or open index | Plausible, not yet shown for the whole app |
+| App bundle | Under 30 MB | `recon-app` with the engine and all three grammars: 21.5 MB, 17.3 MB stripped. No chat, code view or icon yet | On track |
+| Idle memory | Under 250 MB | `recon-app` with a map open and the index up to date, a minute after launch: 86 to 142 MB as Activity Monitor counts it (36 to 76 MB resident) across the five repos | Met for the map alone. Chat and code view are still to come |
+| Memory while the app indexes from nothing | Under 250 MB | Peak resident: ripgrep 99 MB, cal.com 122 MB, django 133 MB, zed 248 MB, vscode 273 to 282 MB. The window and GPU add about 70 to 80 MB to the indexer's own peak (202 MB for vscode in the CLI the same hour) | Missed on vscode, at the line on zed. Parsing on two threads instead of four inside the app is the first thing to try |
 
 What changed the numbers, and what is still open:
 
@@ -313,7 +324,19 @@ Two limits on these numbers. They measure how an edge was derived, not whether i
 
 **Phase 1. Engine hardening.** **Done**, with one target met only in part. Packed references, change-scoped resolving, the file watcher, packages and the map query, entry points, boundaries and flows. The bar was a single edit updating in under a second on zed and an index under half the source size. The index is 33% to 48% of source on the five repos. On zed an edit inside a function body updates in 0.14 to 0.37 s and adding a function to the most depended-upon file in 0.9 s, but an edit that makes the whole repo resolve again takes 1.0 to 1.1 s. Sixteen tests pass, including two that replay eleven edits and compare the updated index with a fresh one after each. Memory at vscode's size was missed at first (568 MB) and fixed the next day (under 190 MB, see "Resource budget"). Owed: typing locals from constructors in Python and TypeScript, `scripts` in `package.json`, and a check of name-matched edges by hand.
 
-**Phase 2. Map.** The spike's canvas rebuilt on real index data: projection, three zoom levels, saved layout, the motion language. Done when a stranger can open a repo and name its main parts with no model call.
+**Phase 2. Map.** **Built; the bar itself is not yet tested on a person.** The spike's canvas rebuilt on real index data: projection, three zoom levels, saved layout, the motion language. Done when a stranger can open a repo and name its main parts with no model call.
+
+`cargo run --release -p recon-app -- <folder>` opens a repository (with no folder it asks for one), indexes it on a background thread with progress in the corner, shows the map as soon as there is an index, and keeps it in step with the files while it runs. What was checked, on ripgrep, django, cal.com, zed and vscode:
+
+- *First screen.* Read from stills, each names the repository's main parts: ripgrep's thirteen crates with `core` on top and `matcher` at the bottom, django's `contrib`, `db`, `core`, `template`, `http` and `utils`, cal.com's 40 packages, zed's 59 largest crates of 241, vscode's `workbench`, `platform`, `editor` and `base`. That is my reading, not a stranger's.
+- *Paint cost.* 0.1 to 0.7 ms a frame on average and 6.7 ms at worst, with 13 to 66 cards on screen, through zoom sweeps, pans and boxes opening. Under the 8 ms bar.
+- *Frame pacing.* Not settled. One early run on django held the display's rate (pan: 16.7 ms a frame on average). Later runs on all five, on a machine with a load average above 15, averaged 19 to 22 ms with 12% to 26% of frames one or two refreshes late, while painting took under a millisecond. Whether that is the busy machine or something in the app outside painting is not established.
+- *Staying current.* A file added to ripgrep while the app was open appeared in its crate's box without a restart. Closing and reopening the app brought back the same open boxes, rows and camera.
+- *Tests.* 23 pass: 14 end to end and 4 unit tests in the engine, 5 in the app (layout and saved state). Two of the end-to-end tests are new: one for the tree and how dependencies sum to what is on screen, one for the fault below.
+
+A fault in the engine turned up on the map and is fixed. Zed now takes `gpui` from another repository, and the only crate of that name left in the tree is a lint test fixture, so 15,536 uses of the real `gpui` were recorded as established uses of the fixture and every crate appeared to depend on `tooling`. A crate name at the head of a path now goes where the manifest of the crate using it says: a path dependency to that directory (under whatever name it is given), or outside the repository when the manifest or its workspace names a registry or a git source. Zed lost about 11,000 false edges and ripgrep's index did not change. Zed's solid share on today's checkout is 54%; the 58% in the table above was measured on an older checkout and was flattered by those edges, and the table has not been re-measured.
+
+Owed before this phase can be called done: a person who does not know the repository naming its parts from the first screen; a person watching it move; real mouse, trackpad and pinch input, since every interaction so far was driven by a script calling the same code the input handlers call, and the handlers themselves and the folder picker have not been exercised; a 120 Hz display; frame pacing on a quiet machine; memory while indexing vscode inside the app.
 
 **Phase 3. Guide.** Entry points, flows, flow playback, code drawer. Done when clicking an entry point plays its path to a boundary.
 
@@ -336,10 +359,10 @@ In rough order of when to revisit:
 
 ## Risks
 
-- **Canvas feel.** The spike showed GPUI is fast enough, but its text findings come from stills, not from watching. Labels turning to bars during every zoom may read as calm or as flicker. Mitigation: judge the spike by eye before Phase 2; exact-size text is the fallback. A webview for the canvas is no longer expected to be needed.
-- **Smoothness beyond the test machine.** Unexplained occasional dropped frames, and no 120 Hz measurement. Mitigation: test on a ProMotion display early in Phase 2 and keep worst-case paint under 8 ms.
-- **Memory on very large repos.** Indexing vscode now peaks under 190 MB and the watcher holds about 100 MB of symbols on it, against a 250 MB target for the whole app, which also has to fit the canvas (110 to 140 MB in the spike). A repo several times vscode's size would go over. Mitigation: release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
-- **Too many boxes at the top level.** The map's first level is one node per package, which is 13 for ripgrep and 255 for zed. Mitigation: above a few dozen packages, show directories first and packages inside them.
+- **Canvas feel.** GPUI is fast enough, but every judgement of the map so far comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, and nobody has yet opened boxes with a real trackpad. Mitigation: use the app by hand before building Phase 3 on it; exact-size text is the fallback. A webview for the canvas is no longer expected to be needed.
+- **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms. Mitigation: measure frame pacing on a quiet machine and a ProMotion display before Phase 3.
+- **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
+- **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
 - **Codex terms.** The app-server route is not permitted for commercial or hosted products. Mitigation: decide early whether Recon will be sold. If so, apply to the partner programme or plan an API-key mode.
 - **Experimental Codex flag.** `isolatedDynamicTools` could change or be removed, and without it a thread costs about 30 times more before the question is even read. Mitigation: keep the Codex client behind one small interface, pin a tested version range, and refuse to start a chat on a server that does not confirm isolation.

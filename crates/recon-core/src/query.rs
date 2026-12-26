@@ -527,12 +527,7 @@ pub fn flows_text(store: &Store, what: &str, limit: usize) -> Result<String> {
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NodeKind {
-    Package(crate::project::PackageKind),
-    Dir,
-    File,
-}
+pub use crate::atlas::NodeKind;
 
 /// One box on the map: a package, a directory or a file.
 pub struct MapNode {
@@ -554,6 +549,8 @@ pub struct MapEdge {
     pub to: usize,
     /// Imports and calls from one node into the other, summed.
     pub weight: u64,
+    /// Further uses matched by name alone, which may be coincidence.
+    pub guess: u64,
 }
 
 pub struct MapView {
@@ -563,144 +560,36 @@ pub struct MapView {
 }
 
 /// What the canvas shows one level below `at` (empty for the repository
-/// root): the packages there, or where there are none, directories and files,
-/// with the dependencies between them. A directory holding a single
-/// directory is shown as one node.
+/// root), with the dependencies between the nodes there. One level of the
+/// tree in `atlas`, which says what a level holds.
 pub fn map(store: &Store, at: &str) -> Result<MapView> {
-    use std::collections::HashMap;
-    let c = &store.conn;
+    let atlas = crate::atlas::Atlas::load(store)?;
     let at = at.trim_matches('/');
-    let prefix = if at.is_empty() { String::new() } else { format!("{at}/") };
-
-    let mut packages: Vec<(String, String, crate::project::PackageKind)> = c
-        .prepare_cached("SELECT dir, name, kind FROM packages")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, crate::project::PackageKind::from_u8(r.get(2)?))))?
-        .collect::<rusqlite::Result<_>>()?;
-    // Only packages strictly inside `at`, outermost first.
-    packages.retain(|(dir, _, _)| dir.starts_with(&prefix) && dir.as_str() != at);
-    packages.sort_by_key(|(dir, _, _)| dir.len());
-
-    struct F {
-        id: i64,
-        path: String,
-        loc: u64,
-        syms: u64,
-        test: bool,
-        lang: Family,
-    }
-    let mut stmt = c.prepare_cached("SELECT id, path, loc, sym_count, flags, lang FROM files")?;
-    let files: Vec<F> = stmt
-        .query_map([], |r| {
-            Ok(F {
-                id: r.get(0)?,
-                path: r.get(1)?,
-                loc: r.get::<_, i64>(2)? as u64,
-                syms: r.get::<_, i64>(3)? as u64,
-                test: r.get::<_, u8>(4)? & F_TEST != 0,
-                lang: Lang::from_u8(r.get(5)?).family(),
-            })
-        })?
-        .filter_map(|f| f.ok())
-        .filter(|f| f.path.starts_with(&prefix))
-        .collect();
-
-    // First cut: each file goes to the outermost package below `at` that
-    // holds it, else to its first directory, else stands alone.
-    let mut owner: Vec<(String, NodeKind)> = Vec::with_capacity(files.len());
-    for f in &files {
-        let in_pkg = packages
-            .iter()
-            .find(|(dir, _, _)| f.path.len() > dir.len() && f.path.starts_with(dir.as_str()) && f.path.as_bytes()[dir.len()] == b'/');
-        owner.push(match in_pkg {
-            Some((dir, _, kind)) => (dir.clone(), NodeKind::Package(*kind)),
-            None => match f.path[prefix.len()..].split_once('/') {
-                Some((seg, _)) => (format!("{prefix}{seg}"), NodeKind::Dir),
-                None => (f.path.clone(), NodeKind::File),
-            },
-        });
-    }
-    // A directory whose files all sit under one subdirectory is that subdirectory.
-    let mut dirs: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, (path, kind)) in owner.iter().enumerate() {
-        if *kind == NodeKind::Dir {
-            dirs.entry(path.clone()).or_default().push(i);
-        }
-    }
-    for (dir, members) in dirs {
-        let mut cur = dir;
-        loop {
-            let mut next: Option<&str> = None;
-            let single = members.iter().all(|&i| {
-                let rest = &files[i].path[cur.len() + 1..];
-                match rest.split_once('/') {
-                    Some((seg, _)) => *next.get_or_insert(seg) == seg,
-                    None => false,
-                }
-            });
-            match next {
-                Some(seg) if single => cur = format!("{cur}/{seg}"),
-                _ => break,
+    let Some(container) = atlas.locate(at) else {
+        return Ok(MapView { at: at.to_string(), nodes: Vec::new(), edges: Vec::new() });
+    };
+    let children = &atlas.nodes[container as usize].children;
+    let place = |node: u32| children.iter().position(|c| *c == node).expect("links join children");
+    let nodes = children
+        .iter()
+        .map(|&c| {
+            let n = &atlas.nodes[c as usize];
+            MapNode {
+                path: n.path.clone(),
+                name: n.name.clone(),
+                kind: n.kind,
+                files: n.files,
+                loc: n.loc,
+                symbols: n.symbols,
+                lang: n.lang,
+                tests: n.tests,
             }
-        }
-        for i in members {
-            owner[i].0 = cur.clone();
-        }
-    }
-
-    let mut index: HashMap<String, usize> = HashMap::new();
-    let mut nodes: Vec<MapNode> = Vec::new();
-    let mut loc_by_lang: Vec<[u64; 3]> = Vec::new();
-    let mut node_of: HashMap<i64, usize> = HashMap::new();
-    for (f, (path, kind)) in files.iter().zip(&owner) {
-        let i = *index.entry(path.clone()).or_insert_with(|| {
-            let name = match kind {
-                NodeKind::Package(_) => {
-                    packages.iter().find(|(d, _, _)| d == path).map(|(_, n, _)| n.clone()).unwrap_or_default()
-                }
-                _ => path[prefix.len()..].to_string(),
-            };
-            nodes.push(MapNode { path: path.clone(), name, kind: *kind, files: 0, loc: 0, symbols: 0, lang: f.lang, tests: true });
-            loc_by_lang.push([0; 3]);
-            nodes.len() - 1
-        });
-        let n = &mut nodes[i];
-        n.files += 1;
-        n.loc += f.loc;
-        n.symbols += f.syms;
-        n.tests &= f.test;
-        loc_by_lang[i][f.lang as usize] += f.loc;
-        node_of.insert(f.id, i);
-    }
-    for (n, by) in nodes.iter_mut().zip(&loc_by_lang) {
-        n.lang = Family::ALL[(0..3).max_by_key(|i| by[*i]).unwrap_or(0)];
-    }
-
-    let mut weights: HashMap<(usize, usize), u64> = HashMap::new();
-    let mut stmt = c.prepare_cached("SELECT src_file, dst_file, weight FROM file_deps")?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let (Some(&a), Some(&b)) = (node_of.get(&r.get(0)?), node_of.get(&r.get(1)?)) else { continue };
-        if a != b {
-            *weights.entry((a, b)).or_default() += r.get::<_, i64>(2)? as u64;
-        }
-    }
-    let mut edges: Vec<MapEdge> = weights.into_iter().map(|((from, to), weight)| MapEdge { from, to, weight }).collect();
+        })
+        .collect();
+    let mut edges: Vec<MapEdge> =
+        atlas.links_inside(container).iter().map(|l| MapEdge { from: place(l.from), to: place(l.to), weight: l.weight, guess: l.guess }).collect();
     edges.sort_by_key(|e| (std::cmp::Reverse(e.weight), e.from, e.to));
-
-    // Largest first, tests last: the order the eye should meet them in.
-    let mut order: Vec<usize> = (0..nodes.len()).collect();
-    order.sort_by_key(|&i| (nodes[i].tests, std::cmp::Reverse(nodes[i].loc), nodes[i].path.clone()));
-    let mut rank = vec![0; nodes.len()];
-    for (new, &old) in order.iter().enumerate() {
-        rank[old] = new;
-    }
-    for e in &mut edges {
-        e.from = rank[e.from];
-        e.to = rank[e.to];
-    }
-    let mut sorted: Vec<Option<MapNode>> = nodes.into_iter().map(Some).collect();
-    let nodes = order.iter().map(|&i| sorted[i].take().expect("each node placed once")).collect();
-    Ok(MapView { at: at.to_string(), nodes, edges })
+    Ok(MapView { at: atlas.nodes[container as usize].path.clone(), nodes, edges })
 }
 
 /// Everything the resolver derived, as sorted text lines that do not depend
@@ -739,12 +628,18 @@ pub fn snapshot(store: &Store) -> Result<Vec<String>> {
         ));
     }
     let mut stmt = c.prepare(
-        "SELECT COALESCE(a.path, '<gone>'), COALESCE(b.path, '<gone>'), d.weight
+        "SELECT COALESCE(a.path, '<gone>'), COALESCE(b.path, '<gone>'), d.weight, d.guess
          FROM file_deps d LEFT JOIN files a ON a.id = d.src_file LEFT JOIN files b ON b.id = d.dst_file",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        out.push(format!("dep {} -> {} x{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?));
+        out.push(format!(
+            "dep {} -> {} x{} ~{}",
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?
+        ));
     }
     let mut stmt = c.prepare(
         "SELECT COALESCE(sf.path, ff.path, '<gone>'), COALESCE(s.name, '(file)'), COALESCE(s.start_line, 0),

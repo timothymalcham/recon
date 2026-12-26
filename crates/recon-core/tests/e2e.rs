@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use recon_core::atlas::Atlas;
 use recon_core::index::{self, IndexOptions};
 use recon_core::query;
 use recon_core::store::Store;
@@ -502,6 +503,89 @@ fn entry_points_flows_and_the_map() {
         inside.nodes.iter().position(|n| n.path == "src/load.rs").unwrap(),
     );
     assert!(inside.edges.iter().any(|e| e.from == main && e.to == load), "main.rs should depend on load.rs");
+}
+
+/// A crate's manifest says where each dependency comes from. A crate in the
+/// repository that merely has the same name (a test fixture standing in for
+/// the real one) is not it.
+#[test]
+fn rust_takes_a_crate_from_where_the_manifest_says() {
+    let r = build(
+        "rust-deps",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"store\", \"fixtures/kit\"]\n\n[workspace.dependencies]\nkit = { git = \"https://example.com/kit\" }\n"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\nkit.workspace = true\ndisk = { path = \"../store\", package = \"store\" }\n",
+            ),
+            ("app/src/main.rs", "use kit::Canvas;\n\nfn main() {\n    kit::draw();\n    disk::open();\n}\n"),
+            ("store/Cargo.toml", "[package]\nname = \"store\"\n"),
+            ("store/src/lib.rs", "pub fn open() {}\n"),
+            ("fixtures/kit/Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("fixtures/kit/src/lib.rs", "pub struct Canvas;\n\npub fn draw() {}\n"),
+            ("fixtures/kit/tests/it.rs", "#[test]\nfn draws() {\n    kit::draw();\n}\n"),
+        ],
+    );
+    assert_eq!(r.edge("main", "", "draw"), None, "`kit` comes from outside the repository");
+    assert!(!r.file_dep("app/src/main.rs", "fixtures/kit/src/lib.rs"));
+    assert_eq!(r.edge("main", "", "open"), Some(1), "a dependency under another name is followed to its path");
+    assert_eq!(r.edge("draws", "", "draw"), Some(1), "the stand-in's own tests still reach it");
+}
+
+/// The whole-repository tree the map is drawn from: what stands for what
+/// when boxes are closed, and how file dependencies add up to them.
+#[test]
+fn the_atlas_sums_dependencies_to_what_is_on_screen() {
+    let s = Scratch::new(
+        "atlas",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/app\", \"crates/store\"]\n"),
+            ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n\n[dependencies]\nstore = { path = \"../store\" }\n"),
+            ("crates/app/src/main.rs", "mod cli;\n\nfn main() {\n    cli::run();\n}\n"),
+            ("crates/app/src/cli.rs", "pub fn run() {\n    store::open();\n    store::open();\n}\n"),
+            ("crates/store/Cargo.toml", "[package]\nname = \"store\"\n"),
+            ("crates/store/src/lib.rs", "pub struct Db;\n\nimpl Db {\n    pub fn get(&self) {}\n}\n\npub fn open() -> Db {\n    check();\n    Db\n}\n\nfn check() {}\n"),
+        ],
+    );
+    let db = s.db("kept");
+    index::index(&s.root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+    let store = Store::open(&db).unwrap();
+    let atlas = Atlas::load(&store).unwrap();
+
+    // Both crates sit at the top, each showing the files of its `src` directly.
+    let names = |n: u32| -> Vec<&str> { atlas.nodes[n as usize].children.iter().map(|&c| atlas.nodes[c as usize].path.as_str()).collect() };
+    let (app, lib) = (atlas.find("crates/app").unwrap(), atlas.find("crates/store").unwrap());
+    // Largest first.
+    assert_eq!(names(0), vec!["crates/store", "crates/app"]);
+    assert_eq!(names(app), vec!["crates/app/src/main.rs", "crates/app/src/cli.rs"]);
+    assert_eq!(atlas.root().files, 3);
+    assert_eq!(atlas.locate("crates/app/src"), Some(app), "a directory the map folds away leads to what shows it");
+
+    // Everything closed: the files' dependencies are one link between the crates.
+    let shown = atlas.shown(|_| false);
+    let links = atlas.lift(&shown);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!((links[0].from, links[0].to), (app, lib));
+    assert!(links[0].weight >= 2 && links[0].guess == 0, "{links:?}");
+
+    // With `app` open its files stand for themselves, and the link starts at the file that makes the call.
+    let shown = atlas.shown(|n| n == app);
+    let cli = atlas.find("crates/app/src/cli.rs").unwrap();
+    let main = atlas.find("crates/app/src/main.rs").unwrap();
+    let links = atlas.lift(&shown);
+    assert!(links.iter().any(|l| l.from == cli && l.to == lib), "{links:?}");
+    assert!(links.iter().any(|l| l.from == main && l.to == cli), "{links:?}");
+    assert_eq!(atlas.links_inside(app).iter().map(|l| (l.from, l.to)).collect::<Vec<_>>(), vec![(main, cli)]);
+
+    // A file's own symbols, with members under their type.
+    let file = atlas.nodes[atlas.find("crates/store/src/lib.rs").unwrap() as usize].file.unwrap();
+    let view = recon_core::atlas::file_view(&store, file).unwrap();
+    let name = |i: usize| view.syms[i].name.as_str();
+    let get = view.syms.iter().position(|sym| sym.name == "get").unwrap();
+    assert!(view.syms.iter().any(|sym| sym.name == "open" && sym.parent.is_none()));
+    assert!(view.syms[get].parent.is_some_and(|p| name(p) == "Db"), "`get` belongs to Db");
+    let calls: Vec<(&str, &str)> = view.links.iter().map(|l| (name(l.from), name(l.to))).collect();
+    assert_eq!(calls, vec![("open", "check")]);
 }
 
 #[test]

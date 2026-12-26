@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/recon-core", "crates/recon-cli", "crates/recon-canvas-spike", "crates/recon-codex-spike"]
+members = ["crates/recon-core", "crates/recon-cli", "crates/recon-app", "crates/recon-canvas-spike", "crates/recon-codex-spike"]
 
 [workspace.package]
 version = "0.0.1"

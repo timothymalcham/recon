@@ -32,6 +32,59 @@ struct Crate {
     lib: String,
     /// Entry files declared with `[[bin]] path = ..`, relative to the crate.
     bins: Vec<String>,
+    /// What the manifest says each dependency is, by the name code uses for it.
+    deps: Vec<(String, Dep)>,
+}
+
+/// Where a manifest says a dependency comes from.
+#[derive(Clone)]
+enum Dep {
+    /// A directory in the repository.
+    Path(String),
+    /// Whatever the workspace's manifest says about this key.
+    Workspace(String),
+    /// A registry, a git repository, or a path that leaves the repository.
+    Outside,
+}
+
+/// The dependency tables of the manifest in `dir`: `[dependencies]` and its
+/// dev, build and per-target forms, or `[workspace.dependencies]`.
+fn declared_deps(text: &str, dir: &str, workspace: bool) -> Vec<(String, Dep)> {
+    let Ok(doc) = text.parse::<toml::Table>() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut read = |table: &toml::Table| {
+        for (key, value) in table {
+            let spec = value.as_table();
+            let dep = if let Some(path) = spec.and_then(|t| t.get("path")).and_then(|p| p.as_str()) {
+                norm_path(&join_path(dir, path.trim_end_matches('/'))).map_or(Dep::Outside, Dep::Path)
+            } else if spec.and_then(|t| t.get("workspace")).and_then(|w| w.as_bool()) == Some(true) {
+                Dep::Workspace(key.clone())
+            } else {
+                Dep::Outside
+            };
+            out.push((key.replace('-', "_"), dep));
+        }
+    };
+    let tables = |holder: &toml::Table, read: &mut dyn FnMut(&toml::Table)| {
+        for name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = holder.get(name).and_then(|t| t.as_table()) {
+                read(t);
+            }
+        }
+    };
+    if workspace {
+        if let Some(t) = doc.get("workspace").and_then(|w| w.get("dependencies")).and_then(|t| t.as_table()) {
+            read(t);
+        }
+    } else {
+        tables(&doc, &mut read);
+        for target in doc.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.values()) {
+            if let Some(t) = target.as_table() {
+                tables(t, &mut read);
+            }
+        }
+    }
+    out
 }
 
 pub struct RustWorld<'a> {
@@ -41,6 +94,10 @@ pub struct RustWorld<'a> {
     /// Module path of each inline `mod name { .. }` symbol.
     sym_mod: HashMap<i64, String>,
     crate_roots: HashMap<String, String>,
+    /// Per crate, the names its manifest declares as dependencies, and the
+    /// crate in the repository each one is, if any. A name is not enough to
+    /// go on: a repository can hold a stand-in for a crate it gets elsewhere.
+    declared: HashMap<String, HashMap<String, Option<String>>>,
     impl_target: HashMap<i64, i64>,
     impl_trait: HashMap<i64, i64>,
     type_methods: HashMap<i64, HashMap<String, i64>>,
@@ -168,6 +225,7 @@ impl<'a> RustWorld<'a> {
             file_mod: HashMap::new(),
             sym_mod: HashMap::new(),
             crate_roots: HashMap::new(),
+            declared: HashMap::new(),
             impl_target: HashMap::new(),
             impl_trait: HashMap::new(),
             type_methods: HashMap::new(),
@@ -201,6 +259,7 @@ impl<'a> RustWorld<'a> {
                             ident: lib_name.unwrap_or(name).replace('-', "_"),
                             lib: lib_path.unwrap_or_else(|| "src/lib.rs".to_string()),
                             bins,
+                            deps: declared_deps(&text, &cur, false),
                         });
                         break Some(crates.len() - 1);
                     }
@@ -234,8 +293,58 @@ impl<'a> RustWorld<'a> {
             }
         }
 
-        let fallback =
-            Crate { dir: String::new(), ident: "crate_root".into(), lib: "src/lib.rs".into(), bins: Vec::new() };
+        // What each crate's manifest says its dependencies are. Workspace
+        // manifests are read once each, nearest one above the crate first.
+        let by_dir: HashMap<&str, &str> = crates.iter().map(|c| (c.dir.as_str(), c.ident.as_str())).collect();
+        let mut workspaces: HashMap<String, Option<Rc<HashMap<String, Dep>>>> = HashMap::new();
+        let mut workspace_above = |dir: &str| -> Option<Rc<HashMap<String, Dep>>> {
+            let mut cur = dir.to_string();
+            loop {
+                let found = workspaces.entry(cur.clone()).or_insert_with(|| {
+                    let text = std::fs::read_to_string(root.join(&cur).join("Cargo.toml")).ok()?;
+                    text.contains("[workspace").then(|| Rc::new(declared_deps(&text, &cur, true).into_iter().collect()))
+                });
+                if let Some(found) = found {
+                    return Some(found.clone());
+                }
+                if cur.is_empty() {
+                    return None;
+                }
+                cur = dir_of(&cur).to_string();
+            }
+        };
+        for cr in &crates {
+            let mut names: HashMap<String, Option<String>> = HashMap::new();
+            for (name, dep) in &cr.deps {
+                let dep = match dep {
+                    Dep::Workspace(key) => match workspace_above(&cr.dir).and_then(|w| w.get(key).cloned()) {
+                        Some(dep) => dep,
+                        // Not found in a workspace manifest: leave the name to the general rule.
+                        None => continue,
+                    },
+                    other => other.clone(),
+                };
+                let target = match dep {
+                    Dep::Path(dir) => by_dir.get(dir.as_str()).map(|ident| ident.to_string()),
+                    _ => None,
+                };
+                // Declared twice (say, per target), one in the repository wins.
+                let slot = names.entry(name.clone()).or_insert(None);
+                *slot = slot.take().or(target);
+            }
+            // Its own tests, examples and binaries know it by its name.
+            let own = cr.ident.split('~').next().unwrap_or(&cr.ident).to_string();
+            names.insert(own, Some(cr.ident.clone()));
+            rw.declared.insert(cr.ident.clone(), names);
+        }
+
+        let fallback = Crate {
+            dir: String::new(),
+            ident: "crate_root".into(),
+            lib: "src/lib.rs".into(),
+            bins: Vec::new(),
+            deps: Vec::new(),
+        };
         for (&(id, path), cr) in rust_files.iter().zip(&owner) {
             let cr = cr.map(|i| &crates[i]).unwrap_or(&fallback);
             let rel = path.strip_prefix(&cr.dir).map(|r| r.trim_start_matches('/')).unwrap_or(path);
@@ -389,7 +498,7 @@ impl<'a> RustWorld<'a> {
             "self" => Res::Mod(from.to_string()),
             "super" => Res::Mod(parent_of(from)?.to_string()),
             first => {
-                self.member(from, first).or_else(|| self.crate_roots.get(first).map(|r| Res::Mod(r.clone())))?
+                self.member(from, first).or_else(|| self.crate_named(from, first).map(|r| Res::Mod(r.clone())))?
             }
         };
         for seg in &segs[1..] {
@@ -464,10 +573,22 @@ impl<'a> RustWorld<'a> {
     }
 
     /// True when an import that did not resolve names a crate outside the repository.
-    pub fn is_outside(&self, imp: &ImportRow) -> bool {
+    pub fn is_outside(&self, file: i64, imp: &ImportRow) -> bool {
         let path = if imp.module.is_empty() { &imp.name } else { &imp.module };
         let first = path.split("::").find(|s| !s.is_empty()).unwrap_or("");
-        !matches!(first, "crate" | "self" | "super" | "") && !self.crate_roots.contains_key(first)
+        let from = self.file_mod.get(&file).map(|m| m.as_str()).unwrap_or("");
+        !matches!(first, "crate" | "self" | "super" | "") && self.crate_named(from, first).is_none()
+    }
+
+    /// The crate that `name` at the head of a path stands for, seen from the
+    /// module `from`. The manifest of the crate `from` is in decides where it
+    /// speaks of the name; otherwise a crate of that name in the repository.
+    fn crate_named(&self, from: &str, name: &str) -> Option<&String> {
+        let me = root_of(from).split('#').next().unwrap_or("");
+        match self.declared.get(me).and_then(|names| names.get(name)) {
+            Some(target) => target.as_ref(),
+            None => self.crate_roots.get(name),
+        }
     }
 
     /// A method reachable through `self` or `Self` from inside an impl or trait.

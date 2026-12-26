@@ -1,0 +1,214 @@
+//! A scripted session, for checking the map without a person at the window:
+//! `RECON_SCRIPT="ready;shot:root;open:crates;wait:600;shot:crates;quit"`.
+//!
+//! Steps: `ready` (wait for the first index), `wait:<ms>`, `fit`,
+//! `open:<path>`, `close:<path>`, `focus:<path>`, `hover:<path>`,
+//! `select:<path>`, `zoom:<factor>`, `sweep:<ms>` (zoom out and back),
+//! `pan:<ms>`, `mark` and `stats:<name>` (frame times since the mark),
+//! `dump` (what is on the map, as text), `shot:<name>` (a PNG in
+//! `RECON_SHOTS`, in builds with the `shots` feature) and `quit`.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Window};
+use recon_core::index::Stage;
+
+use crate::canvas::{MOTION, MapView, ZOOM_RANGE};
+use crate::geom::{Camera, Flight};
+
+/// A steady zoom out and back in, standing in for a long pinch.
+struct Sweep {
+    start: Instant,
+    dur: Duration,
+    base: Camera,
+    ratio: f32,
+}
+
+/// Something a step needs done once a fresh frame has been drawn.
+pub enum After {
+    Shot(PathBuf),
+    Dump,
+}
+
+pub struct Script {
+    steps: VecDeque<String>,
+    wait_until: Instant,
+    shots: Option<PathBuf>,
+    pending: Option<After>,
+    sweep: Option<Sweep>,
+    done: bool,
+}
+
+impl Script {
+    pub fn from_env() -> Option<Script> {
+        let text = std::env::var("RECON_SCRIPT").ok()?;
+        Some(Script {
+            steps: text.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            wait_until: Instant::now(),
+            shots: std::env::var_os("RECON_SHOTS").map(PathBuf::from),
+            pending: None,
+            sweep: None,
+            done: false,
+        })
+    }
+
+    pub fn finished(&self) -> bool {
+        self.done
+    }
+
+    /// Called every frame. Moves the camera for a sweep; true while one runs.
+    pub fn drive(&mut self, view: &mut MapView, now: Instant) -> bool {
+        let Some(sweep) = &self.sweep else { return false };
+        let t = now.saturating_duration_since(sweep.start).as_secs_f32() / sweep.dur.as_secs_f32();
+        let tri = 1.0 - (2.0 * t.min(1.0) - 1.0).abs();
+        let zoom = (sweep.base.zoom * (sweep.ratio.ln() * tri).exp()).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+        view.camera = Camera { zoom, ..sweep.base };
+        if t >= 1.0 {
+            self.sweep = None;
+        }
+        true
+    }
+
+    /// Runs the steps that are due. Returns a picture to take now.
+    pub fn step(&mut self, view: &mut MapView, _window: &mut Window, cx: &mut Context<MapView>) -> Option<After> {
+        let now = Instant::now();
+        if now < self.wait_until {
+            return None;
+        }
+        if let Some(after) = self.pending.take() {
+            return Some(after);
+        }
+        while let Some(step) = self.steps.front().cloned() {
+            let (verb, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+            let item = |view: &MapView| view.scene.as_ref().and_then(|s| s.find(arg));
+            let pause = |ms: u64| now + Duration::from_millis(ms);
+            match verb {
+                "ready" => {
+                    if !(view.scene.is_some() && view.indexed_once && view.stage() == Stage::Idle) {
+                        return None;
+                    }
+                }
+                "wait" => self.wait_until = pause(arg.parse().unwrap_or(0)),
+                "fit" => {
+                    view.flight = None;
+                    view.camera = view.fit_camera();
+                    self.wait_until = pause(400);
+                }
+                "open" | "close" => match item(view) {
+                    Some(i) => {
+                        view.set_open(i, verb == "open");
+                        self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                    }
+                    None => eprintln!("script: nothing called {arg:?}"),
+                },
+                "focus" => match item(view) {
+                    Some(i) => {
+                        view.fly_to_item(i);
+                        self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                    }
+                    None => eprintln!("script: nothing called {arg:?}"),
+                },
+                "hover" => {
+                    view.set_hover(item(view));
+                    self.wait_until = pause(450);
+                }
+                "select" => {
+                    view.select(item(view));
+                    self.wait_until = pause(450);
+                }
+                "zoom" => {
+                    view.camera.zoom = (view.camera.zoom * arg.parse().unwrap_or(1.0)).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+                    self.wait_until = pause(400);
+                }
+                "sweep" => {
+                    let ms = arg.parse().unwrap_or(3000);
+                    self.sweep = Some(Sweep { start: now, dur: Duration::from_millis(ms), base: view.camera, ratio: 0.3 });
+                    self.wait_until = pause(ms + 50);
+                }
+                "pan" => {
+                    let ms: u64 = arg.parse().unwrap_or(2000);
+                    let (from, shift) = (view.camera, 900.0 / view.camera.zoom);
+                    let to = Camera { cx: from.cx + shift, cy: from.cy + shift * 0.3, ..from };
+                    view.flight = Some(Flight { from, to, start: now, dur: Duration::from_millis(ms), arc: 0.0 });
+                    self.wait_until = pause(ms + 50);
+                }
+                "mark" => {
+                    view.stats.frames.clear();
+                    view.stats.forced = 0;
+                }
+                "stats" => report(arg, view),
+                "dump" => {
+                    self.pending = Some(After::Dump);
+                    self.wait_until = pause(100);
+                }
+                "shot" => match &self.shots {
+                    Some(dir) => {
+                        // Draw once more, then take the picture of that frame.
+                        self.pending = Some(After::Shot(dir.join(format!("{arg}.png"))));
+                        self.wait_until = pause(250);
+                    }
+                    None => eprintln!("script: set RECON_SHOTS to a folder to take pictures"),
+                },
+                "quit" => {
+                    self.done = true;
+                    cx.quit();
+                }
+                other => eprintln!("script: unknown step {other:?}"),
+            }
+            self.steps.pop_front();
+            cx.notify();
+            if self.wait_until > now || self.done {
+                return None;
+            }
+        }
+        self.done = true;
+        None
+    }
+}
+
+fn report(name: &str, view: &mut MapView) {
+    let mut frames = std::mem::take(&mut view.stats.frames);
+    if frames.is_empty() {
+        eprintln!("stats {name}: no frames");
+        return;
+    }
+    let n = frames.len();
+    let pick = |frames: &mut Vec<(f32, f32)>, f: fn(&(f32, f32)) -> f32| -> (f32, f32, f32) {
+        frames.sort_by(|a, b| f(a).total_cmp(&f(b)));
+        (frames.iter().map(f).sum::<f32>() / n as f32, f(&frames[(n * 95 / 100).min(n - 1)]), f(&frames[n - 1]))
+    };
+    let over = frames.iter().filter(|f| f.0 > 20.0).count();
+    let (ia, ip, iw) = pick(&mut frames, |f| f.0);
+    let (pa, pp, pw) = pick(&mut frames, |f| f.1);
+    let forced = match std::mem::take(&mut view.stats.forced) {
+        0 => String::new(),
+        n => format!(" | {n} frames drawn by the script: the display was not asking for them, so the intervals mean nothing"),
+    };
+    eprintln!(
+        "stats {name}: frames={n} interval_ms avg={ia:.2} p95={ip:.2} worst={iw:.2} over20={over} | paint_ms avg={pa:.2} p95={pp:.2} worst={pw:.2} | items={} edges={} labels={}{forced}",
+        view.stats.items_drawn, view.stats.edges_drawn, view.stats.labels_drawn
+    );
+}
+
+/// The boxes on the map from the top down, a row per line.
+pub fn dump(view: &MapView) {
+    let Some(scene) = &view.scene else { return };
+    let mut rows: Vec<(u8, i64, Vec<(i64, String)>)> = Vec::new();
+    for p in view.placed.iter().skip(1) {
+        let it = &scene.items[p.item];
+        let name = if p.open > 0.0 { format!("[{}]", it.title) } else { it.title.clone() };
+        let y = p.rect.y.round() as i64;
+        match rows.iter_mut().find(|r| r.0 == p.depth && r.1 == y) {
+            Some(row) => row.2.push((p.rect.x.round() as i64, name)),
+            None => rows.push((p.depth, y, vec![(p.rect.x.round() as i64, name)])),
+        }
+    }
+    eprintln!("map: {} items placed, {} links ({} at rest)", view.placed.len().saturating_sub(1), scene.links.len(), scene.links.iter().filter(|l| l.strong).count());
+    for (depth, _, mut row) in rows {
+        row.sort();
+        let names: Vec<String> = row.into_iter().map(|r| r.1).collect();
+        eprintln!("{}{}", "    ".repeat(depth as usize - 1), names.join("  |  "));
+    }
+}

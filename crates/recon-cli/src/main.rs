@@ -256,7 +256,7 @@ fn main() -> Result<()> {
             for n in &view.nodes {
                 let kind = match n.kind {
                     query::NodeKind::Package(k) => k.label(),
-                    query::NodeKind::Dir => "dir",
+                    query::NodeKind::Dir | query::NodeKind::Root => "dir",
                     query::NodeKind::File => "file",
                 };
                 println!(
@@ -270,7 +270,8 @@ fn main() -> Result<()> {
                 );
             }
             for e in view.edges.iter().take(edges) {
-                println!("  {} → {}  ×{}", view.nodes[e.from].name, view.nodes[e.to].name, e.weight);
+                let by_name = if e.guess > 0 { format!("  (+{} by name only)", e.guess) } else { String::new() };
+                println!("  {} → {}  ×{}{by_name}", view.nodes[e.from].name, view.nodes[e.to].name, e.weight);
             }
             println!(
                 "-- {} nodes, {} dependencies ({} shown) in {:.1} ms",

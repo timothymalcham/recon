@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -102,6 +104,42 @@ struct Changes {
     structure: bool,
 }
 
+/// What an indexer is doing right now.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Idle = 0,
+    Scanning = 1,
+    Parsing = 2,
+    Resolving = 3,
+    Finishing = 4,
+}
+
+/// How far the current run has got. Shared, so another thread can show it.
+#[derive(Default)]
+pub struct Progress {
+    stage: AtomicU8,
+    /// Files this run has to look at, and how many it has been through.
+    pub total: AtomicUsize,
+    pub done: AtomicUsize,
+}
+
+impl Progress {
+    pub fn stage(&self) -> Stage {
+        match self.stage.load(Ordering::Relaxed) {
+            1 => Stage::Scanning,
+            2 => Stage::Parsing,
+            3 => Stage::Resolving,
+            4 => Stage::Finishing,
+            _ => Stage::Idle,
+        }
+    }
+
+    fn set(&self, stage: Stage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+}
+
 /// One open repository: its index and, between updates, the symbols held in
 /// memory so the next update does not have to load them again.
 pub struct Indexer {
@@ -112,6 +150,7 @@ pub struct Indexer {
     world: Option<World>,
     /// Keep symbols in memory after an update. Off for one-shot runs.
     pub keep_world: bool,
+    pub progress: Arc<Progress>,
 }
 
 pub fn index(root: &Path, db_path: &Path, opts: &IndexOptions) -> Result<IndexReport> {
@@ -122,7 +161,15 @@ impl Indexer {
     pub fn open(root: &Path, db_path: &Path, opts: IndexOptions) -> Result<Indexer> {
         let root = root.canonicalize().with_context(|| format!("cannot open {}", root.display()))?;
         let store = Store::open(db_path)?;
-        Ok(Indexer { root, db_path: db_path.to_path_buf(), store, opts, world: None, keep_world: false })
+        Ok(Indexer {
+            root,
+            db_path: db_path.to_path_buf(),
+            store,
+            opts,
+            world: None,
+            keep_world: false,
+            progress: Arc::default(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -142,6 +189,7 @@ impl Indexer {
     pub fn sync(&mut self) -> Result<IndexReport> {
         let started = Instant::now();
         let mut report = IndexReport::default();
+        self.progress.set(Stage::Scanning);
         let (candidates, manifests) = scan(&self.root, &mut report);
         let existing = self.store.existing_files()?;
         let seen: HashSet<&str> = candidates.iter().map(|c| c.rel.as_str()).collect();
@@ -229,6 +277,7 @@ impl Indexer {
     }
 
     fn finish(&mut self, started: Instant, mut report: IndexReport) -> Result<IndexReport> {
+        self.progress.set(Stage::Finishing);
         let c = &self.store.conn;
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         report.loc = c.query_row("SELECT COALESCE(SUM(loc), 0) FROM files", [], |r| r.get(0))?;
@@ -246,6 +295,7 @@ impl Indexer {
         if !self.keep_world {
             self.world = None;
         }
+        self.progress.set(Stage::Idle);
         Ok(report)
     }
 
@@ -269,6 +319,10 @@ impl Indexer {
             .collect();
         report.files_removed = removed.len();
         let first_run = existing.is_empty();
+        let progress = &*self.progress;
+        progress.total.store(work.len(), Ordering::Relaxed);
+        progress.done.store(0, Ordering::Relaxed);
+        progress.set(Stage::Parsing);
 
         // Parse in parallel, write on this thread. The channel is bounded so
         // parsed-but-unwritten files cannot pile up in memory.
@@ -329,6 +383,7 @@ impl Indexer {
             }
             let mut next_sym = store.next_symbol_id()?;
             for parsed in rx {
+                progress.done.fetch_add(1, Ordering::Relaxed);
                 match parsed {
                     Parsed::Unchanged { file_id, size, mtime } => store.touch(file_id, size, mtime)?,
                     Parsed::Skipped => report.files_skipped += 1,
@@ -359,6 +414,7 @@ impl Indexer {
             return Ok(());
         }
         let t = Instant::now();
+        progress.set(Stage::Resolving);
         let scope = if everything { None } else { Some(affected(store, &mut ch)?) };
         let families: Vec<Family> = match &scope {
             None => Family::ALL.to_vec(),

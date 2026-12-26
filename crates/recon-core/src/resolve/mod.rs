@@ -315,7 +315,7 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
     let mut ins_edge = c.prepare_cached(
         "INSERT INTO edges(src_sym, dst_sym, kind, prov, line, count) VALUES(?1,?2,?3,?4,?5,?6)",
     )?;
-    let mut ins_dep = c.prepare_cached("INSERT INTO file_deps(src_file, dst_file, weight) VALUES(?1,?2,?3)")?;
+    let mut ins_dep = c.prepare_cached("INSERT INTO file_deps(src_file, dst_file, weight, guess) VALUES(?1,?2,?3,?4)")?;
     let mut ins_bound = c.prepare_cached("INSERT INTO boundaries(src_sym, kind, lib, line) VALUES(?1,?2,?3,?4)")?;
     let mut set_stats = c.prepare_cached("UPDATE files SET stats = ?2 WHERE id = ?1")?;
 
@@ -328,7 +328,8 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
         let in_test = crate::index::is_test_path(&info.path);
         let base = w.ranges[&file].0;
         let mut b = Buckets::default();
-        let mut deps: HashMap<i64, i64> = HashMap::new();
+        // Destination file → (uses that are established, uses matched by name alone).
+        let mut deps: HashMap<i64, (i64, i64)> = HashMap::new();
         // Import bindings that lead outside the repository: local name → path.
         let mut outside: HashMap<&str, String> = HashMap::new();
 
@@ -344,12 +345,12 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
                 Some(t) => {
                     b.imports_internal += 1;
                     if t != file {
-                        *deps.entry(t).or_default() += 1;
+                        deps.entry(t).or_default().0 += 1;
                     }
                 }
                 None => {
                     let external = match fam {
-                        Family::Rust => rust.is_outside(imp),
+                        Family::Rust => rust.is_outside(file, imp),
                         Family::Python => py.is_outside(file, imp),
                         Family::Js => js.is_outside(imp),
                     };
@@ -433,11 +434,15 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
             ins_edge.execute(params![src, dst, kind, prov as u8, line, count])?;
             let dst_file = w.sym(dst).file;
             if dst_file != file {
-                *deps.entry(dst_file).or_default() += count as i64;
+                let dep = deps.entry(dst_file).or_default();
+                match prov {
+                    Prov::Heuristic => dep.1 += count as i64,
+                    _ => dep.0 += count as i64,
+                }
             }
         }
-        for (dst, weight) in deps {
-            ins_dep.execute(params![file, dst, weight])?;
+        for (dst, (weight, guess)) in deps {
+            ins_dep.execute(params![file, dst, weight, guess])?;
         }
         for ((src, kind), (lib, line)) in bounds {
             ins_bound.execute(params![src, kind, lib, line])?;

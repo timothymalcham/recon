@@ -1,0 +1,25 @@
+[package]
+name = "recon-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "recon-app"
+path = "src/main.rs"
+
+[features]
+# Lets a script drive the window and save what it draws as PNG files, for
+# checking the map by eye without a person at the screen. Off in a normal build.
+shots = ["gpui_platform/test-support", "dep:image"]
+
+[dependencies]
+recon-core = { path = "../recon-core" }
+gpui = "=0.3.0"
+# font-kit: without it the macOS backend draws no text. runtime_shaders: compile the Metal
+# shaders at launch, so the build does not need Xcode's separately downloaded Metal Toolchain.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+anyhow = "1"
+serde_json = "1"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }

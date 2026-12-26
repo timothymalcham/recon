@@ -20,7 +20,7 @@ use crate::pack;
 /// SQLite's page cache, as it takes it: negative means kilobytes.
 const CACHE_KB: i64 = -32_000;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS edges(
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst_sym);
 CREATE TABLE IF NOT EXISTS file_deps(
   src_file INTEGER NOT NULL, dst_file INTEGER NOT NULL, weight INTEGER NOT NULL,
+  guess INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(src_file, dst_file)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS boundaries(
   src_sym INTEGER NOT NULL, kind INTEGER NOT NULL, lib TEXT NOT NULL, line INTEGER NOT NULL,
@@ -143,6 +144,16 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema', ?1)", [SCHEMA_VERSION])?;
+        Ok(Store { conn })
+    }
+
+    /// Opens an existing index for reading only: no schema check, no writes,
+    /// so it never waits on a run that is writing. For a second thread that
+    /// draws from the index while the indexer keeps it up to date.
+    pub fn open_reader(path: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -4_000)?;
         Ok(Store { conn })
     }
 
