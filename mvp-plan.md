@@ -152,6 +152,14 @@ The chat drives the canvas. Answers cite entities as chips that highlight on hov
 
 **Line-by-line walkthrough** is on demand for one symbol: one call returns ordered steps (line range plus a note), the code drawer spotlights each range in turn, and the result is cached by content hash.
 
+What Phase 5 built of this:
+
+- **Asking.** "Walk through" in the drawer's header, or `w`, whenever the drawer shows a function or the top of a file: from the map, from a step of a path, or from a citation. The function is sent once with its line numbers, at most 400 lines of it, with no tools and at low effort, and the model replies with one line per step as `FIRST-LAST: text`. Ranges that overlap, run backwards or fall outside the function are put right or dropped, so a careless reply cannot point at the wrong lines.
+- **Reading.** A band of light sits on the step's lines and the rest of the function dims. A caption under the code gives the step, its lines and one or two sentences. The arrow keys or the caption's two marks move on and back; the band glides to the next range and the code scrolls only when the band would leave the comfortable part of the drawer. The caption is as tall as the longest note needs, so the code does not shift between steps. Escape ends the walkthrough and leaves the code open. While one is on, the arrow keys belong to it and not to the path on the map.
+- **Kept.** Like cards and tours: a fingerprint of the model and every byte sent names the result, so the same function costs nothing again until its text changes, from the window or from `recon walk`. A function reached three ways is asked about under the one name the index has for it.
+- **In a question.** With a walkthrough on, a question carries the lines being read ("reading lines 172-192").
+- **Not built.** A function longer than 400 lines is walked as far as that and the last caption says where the code runs on to. The request also shows in the chat as its raw reply. Nothing walks a whole path function by function.
+
 What Phase 4 built of this. It was built against a stand-in that answers from a fixed text, and then run against Codex 0.180.0 (see "Build order"):
 
 - **Chat column.** 380 points on the right (a third of a narrow window), opened with `/` or the "Ask" button on the map. The code drawer now slides in to its left and takes 46% of what the chat leaves. Painted by hand like the rail and the drawer: the app still does not depend on GPUI Kit, so the table below describes a plan that was not followed.
@@ -159,7 +167,7 @@ What Phase 4 built of this. It was built against a stand-in that answers from a 
 - **Answers.** Each lookup the model makes is listed above the answer as it happens ("trace main"). The text is written out as it arrives, at 90 characters a second or faster when it is behind. `Code`, bold text and bullets are drawn as such. The model is told to write no tables, code blocks or headings, since the column is narrow; when it writes them anyway a table row is read across with a mark between its cells and a code block keeps its line breaks and indentation. A stopped answer keeps what had arrived, and the lookups it had made are counted and stay available to the next question.
 - **Citations.** Every `path:line` in an answer is a link. Pointing at it lights the box that holds it on the map. Clicking it opens the code in the drawer with that line marked and selects the place on the map.
 - **On the map.** When the model calls `show`, or the reader clicks "On the map" under an answer, the places become a path with numbered stops that plays exactly like one of the guide's: it is drawn on whatever is visible, can be stepped with the arrow keys and opened one level deeper. The drawer says "pointed out in the answer" instead of "calls", since nothing says these places call one another. One place alone is selected and brought into view. When every place falls inside one closed box, which would make a path of a single stop, that box is opened until they come apart: on django the three steps from `QuerySet.filter` to the SQL compiler all sat in `db`.
-- **Meter.** Under each answer: new input, cached input, output and the number of lookups, as Codex reports them ("4,060 new · 3,700 cached · 360 out · 2 lookups"). The column's header carries the session's total. `RECON_TOKEN_CAP` sets a limit; there is no setting for it in the window yet. The limit is soft. Once a question in flight has used what was left, its further lookups are refused and the model answers from what it has, and after that nothing more is sent. The requests needed to finish still run, each carrying the thread: a cap of 12,000 ended at 24,964.
+- **Meter.** Under each answer: new input, cached input, output and the number of lookups, as Codex reports them ("4,060 new · 3,700 cached · 360 out · 2 lookups"). The column's header carries the session's total. `token_cap` in `settings.json`, or `RECON_TOKEN_CAP`, sets a limit; there is no setting for it in the window yet. The limit is soft. Once a question in flight has used what was left, its further lookups are refused and the model answers from what it has, and after that nothing more is sent. The requests needed to finish still run, each carrying the thread: a cap of 12,000 ended at 24,964.
 - **Inspector.** "What was sent" opens the drawer on the exact text behind one answer: the instructions, the standing notes and repository map, the tool definitions, the message, every lookup with what it returned, and what each model request used. For a later question in a conversation it shows only what that question added and says the rest went once.
 - **Cards.** "Explain this" on the selected box, file or function (or `e`) asks for two or three sentences on what it is for. The prompt is built from the index: for a function its callers, callees and at most 30 lines; for a file its outline; for a directory what is in it and what it uses most.
 - **Tours.** "Narrate this path" in a path's caption (or `n`) asks once for a line about every step. The lines then show in the caption as the path is stepped through, and the whole reply stays in the chat. Cards and tours are kept in a file beside the index, named by a fingerprint of the model and every byte sent, so asking again sends nothing and says so.
@@ -464,9 +472,57 @@ Not checked:
 - The four ripgrep and django questions of the cost test after the changes to the index, the trace and the instructions.
 - Each cost figure is one run, and nobody has used the window by hand.
 
-Owed besides: everything Phases 2 and 3 still owe; wrapped functions that are imported; `show` sent with the last lookup, which would save a request on every question; a cap that holds, which means refusing a question that cannot fit in what is left instead of cutting it short; names written the way their language writes them (`QuerySet.filter`, not `QuerySet::filter`); a setting for the token limit; conversations kept across launches; cards on the map itself; and a decision on whether Recon should run every Codex install it finds just to compare versions, given what happened.
+Owed besides: everything Phases 2 and 3 still owe; wrapped functions that are imported; `show` sent with the last lookup, which would save a request on every question; a cap that holds, which means refusing a question that cannot fit in what is left instead of cutting it short; names written the way their language writes them (`QuerySet.filter`, not `QuerySet::filter`); a setting for the token limit in the window (Phase 5 gave it a file); conversations kept across launches; cards on the map itself; and a decision on whether Recon should run every Codex install it finds just to compare versions, given what happened (Phase 5 lets `settings.json` name the one to run, and does not change what happens when nothing is named).
 
-**Phase 5. Depth and packaging.** Line-by-line walkthrough, signed macOS build.
+**Phase 5. Depth and packaging.** **The walkthrough is built and was run against Codex. The app is bundled and runs from the Finder under the hardened runtime, with an ad hoc signature: it is not signed with a Developer ID or notarized, because this machine has no certificate.** Line-by-line walkthrough, signed macOS build.
+
+The walkthrough is described under "Interface". What it was run on, with Codex 0.180.0 at low effort:
+
+| Function | Lines | Steps | Input tokens | Output | Time |
+|---|---|---|---|---|---|
+| ripgrep `run` | 25 | 4 | 598 | 167 | 7 s |
+| ripgrep `search`, asked from the bundled app | 49 | 9 | 791 | 258 | |
+| django `BaseHandler._get_response` | 53 | 8 | 823 | 251 | 10 s |
+| ripgrep `HiArgs::from_low_args` | 224 | 11 | 2,798 | 422 | 27 s |
+| cal.com `UserAvailabilityService._getUserAvailability` | 307 | 14 | 3,557 | 473 | 13 s |
+
+- Every reply was in the form asked for, and its steps covered every line of the function with no gaps or overlaps.
+- Asked again, each returned from the cache with nothing sent. A walkthrough made by `recon walk` was found by the window, which reaches the function another way.
+- Two statements were checked against the source and held (ripgrep's thread count falls back to `RIPGREP_THREADS`; django checks a view's response for `None`). The rest were read, not checked.
+- In the window: the band moved and the code scrolled through the eleven steps of the 224-line function, the arrow keys went to the walkthrough while a path was also on the map, and escape ended it.
+- The phase used 8,567 input and 1,571 output tokens of Codex in all.
+
+What the packaged app needed, besides a bundle:
+
+- **A menu bar.** Recon (Hide, Quit), File (Open Folder, Close Window), Window (Minimize), with the usual keys.
+- **Opening folders.** ⌘O at any time. With nothing named at launch, the folder that was open last comes back. A folder dropped on the app's icon or picked from its recent items is opened in the window that is there.
+- **Settings without an environment.** An app started from the Finder is given almost no environment, so `settings.json` in Recon's data folder (`~/Library/Application Support/recon`) can hold `codex`, `model` and `token_cap`. The environment variables of the same meaning win when set.
+- **Finding Codex.** Already written for this case in Phase 4: the standalone install and the usual folders are tried, not `PATH`. On this machine a Finder launch finds only the standalone install.
+- **An icon**, drawn by a small program in the repository (`cargo run -p recon-app --features shots --example icon`), so it can be changed without a drawing tool.
+
+`packaging/macos/bundle.sh` builds `dist/Recon.app` and signs it:
+
+- The binary is the release build without symbols: 17 MB as an app, 7.2 MB as a disk image. Apple silicon only, built for macOS 11 or later and tried on none but this one.
+- The hardened runtime is on for every signature, the ad hoc one too, so what is tried locally behaves as a signed app will. Recon needs no entitlements.
+- With `SIGN_IDENTITY` it signs with that Developer ID certificate. With `NOTARY_PROFILE` as well it submits the app to Apple, staples the ticket, and makes, signs, notarizes and staples the disk image.
+- `Info.plist` says why Recon reads Documents, Desktop and Downloads, which macOS shows the first time a folder under one of them is opened without the open panel (the reopened last folder, for one).
+
+Checked on the ad hoc build, started with `open` as the Finder starts it:
+
+- `codesign --verify --deep --strict` passes, with the flags `adhoc,runtime`. `spctl` rejects it, as it must: nothing says who made it.
+- Driven by a script: the map, a path, a walkthrough and an answer from the stand-in were drawn as in a development build, so the shaders compile and fonts load under the hardened runtime.
+- It started Codex 0.180.0 as a child and got a walkthrough back. ⌘Q, sent through the key handlers, ended the app and left no Codex running.
+- Without a script: a folder given at launch was indexed into the data folder and remembered; started again with nothing named, it reopened that folder; handed a second folder while running, the same window switched to it. About 100 MB resident a few seconds after opening ripgrep, and 150 MB after switching to django.
+
+Not done, and not checked:
+
+- **Signing with a Developer ID and notarizing.** Those branches of the script have never run. Until they have, the app opens only on the Mac that built it; on any other, Gatekeeper refuses it.
+- An Intel or universal build.
+- Nobody has clicked the menus, used the open panel, or seen the icon in the Dock; the script pressed ⌘Q and nothing else. The prompts for Documents, Desktop and Downloads have not been seen.
+- The bundle identifier is a placeholder, `dev.recon.Recon`, and the version is 0.0.1. There is no update mechanism and no licence or credits screen.
+- A function longer than 400 lines, and what a walkthrough is worth to someone who does not know the code. That is the understanding test again.
+
+Owed besides: everything Phases 2 to 4 still owe; settings in the window instead of a file; several windows, one per folder; a walkthrough's notes drawn with names in the code face, as the chat draws them.
 
 ## Left out on purpose
 
@@ -489,7 +545,7 @@ In rough order of when to revisit:
 - **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
 - **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
-- **Codex flagged as malware.** macOS removed a Codex binary on this machine during Phase 4, and the cause is not known. The standalone install is properly signed and ran without complaint once the user approved it, so the likeliest reading is a false alarm on an old npm install, but that is a guess. Recon must never be the thing that talks a user past such a warning. Mitigation: run only the install the user names; find out which file it was before trusting the others; keep the stand-in so the window can be worked on without a model.
+- **Codex flagged as malware.** macOS removed a Codex binary on this machine during Phase 4, and the cause is not known. The standalone install is properly signed and ran without complaint once the user approved it, so the likeliest reading is a false alarm on an old npm install, but that is a guess. Recon must never be the thing that talks a user past such a warning. Mitigation: run only the install the user names, in `RECON_CODEX` or, for the app started from the Finder, in `settings.json`; find out which file it was before trusting the others; keep the stand-in so the window can be worked on without a model.
 - **Cheap but incomplete on weakly resolved code.** On cal.com Recon's first answers cost a tenth to a seventh of plain Codex's and missed the part the question was about, because the call graph thinned out exactly where the work is done. Three patterns were behind it and are fixed, and both answers are now complete. But they were found only because two questions happened to cross them. Every codebase has its own habits (decorators, dependency injection, wrappers that are imported) and the next will have gaps nobody has looked for. Plain Codex reads files and does not have this limit. Mitigation: ask the test questions on each new kind of repository and read where the answers hedge, since the model says when a trace ran dry; raise the budget when a trace comes back nearly empty.
 - **Follow-ups on a fresh thread.** Nearly every question now starts a thread that knows the conversation only through a recap. That held for the two follow-ups tried. One that needs something from three answers back, of which only a first sentence is kept, may not. Mitigation: the model can look things up again, which costs a lookup and not a wrong answer; watch for it in use.
 - **Codex terms.** The app-server route is not permitted for commercial or hosted products. Mitigation: decide early whether Recon will be sold. If so, apply to the partner programme or plan an API-key mode.

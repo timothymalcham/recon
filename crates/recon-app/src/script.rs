@@ -17,9 +17,11 @@
 //! box; `key:enter` sends it), `ask:<text>`, `waitanswer` (until nothing is
 //! being waited for or written out), `stopanswer`, `fresh` (the "New
 //! conversation" link), `explain` (the selected
-//! item), `narrate` (the path on the map), `inspect` (what was sent for the
+//! item), `narrate` (the path on the map), `walk` (start or end a
+//! walkthrough of the code in the drawer; `key:right` steps it), `inspect` (what was sent for the
 //! last message), `onmap` (play the last answer's places) and `cite:<n>`
-//! (follow the last answer's nth citation). Set `RECON_FAKE_AI` to answer
+//! (follow the last answer's nth citation). `goto:<path>:<line>` opens code
+//! in the drawer as a citation would. Set `RECON_FAKE_AI` to answer
 //! from a fixed text instead of starting Codex.
 //!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
@@ -223,6 +225,15 @@ impl Script {
                 "narrate" => {
                     view.narrate();
                     self.wait_until = pause(200);
+                }
+                "walk" => {
+                    view.walk();
+                    self.wait_until = pause(200);
+                }
+                "goto" => {
+                    let (path, line) = arg.rsplit_once(':').map(|(p, l)| (p, l.parse().unwrap_or(0))).unwrap_or((arg, 0));
+                    view.go_cite(path, line);
+                    self.wait_until = pause(600);
                 }
                 "inspect" | "onmap" | "cite" => {
                     let last = view.chat.msgs.iter().rposition(|m| m.who == crate::chat::Who::Recon);

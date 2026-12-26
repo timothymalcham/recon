@@ -1,6 +1,7 @@
 //! Recon: a map of a codebase, drawn from a local index.
 //!
-//! `recon-app [folder] [--db <index file>]`. With no folder it asks for one.
+//! `recon-app [folder] [--db <index file>]`. With no folder it opens the one
+//! that was open last, and failing that asks for one.
 
 mod canvas;
 mod chat;
@@ -14,11 +15,24 @@ mod pen;
 mod saved;
 mod scene;
 mod script;
+mod settings;
 mod theme;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use gpui::{App, AppContext as _, Bounds, PathPromptOptions, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext as _, Bounds, Context, KeyBinding, Menu, MenuItem, TaskExt as _, Window, WindowBounds, WindowOptions, actions, px, size};
+
+use crate::canvas::MapView;
+
+actions!(recon, [Quit, Hide, OpenFolder, CloseWindow, Minimize]);
+
+/// Runs something on the window's view, if the window is there.
+fn with_view(cx: &mut App, run: impl FnOnce(&mut MapView, &mut Window, &mut Context<MapView>)) {
+    if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<MapView>()) {
+        let _ = window.update(cx, run);
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -30,14 +44,49 @@ fn main() {
                 println!("recon-app [folder] [--db <index file>]");
                 return;
             }
+            // The Finder passes a process serial number to an app it starts.
+            _ if arg.starts_with("-psn_") => {}
             _ => folder = Some(PathBuf::from(arg)),
         }
     }
     let script = script::Script::from_env();
+    // A folder dropped on the app, or picked from its recent items, arrives
+    // from the system, possibly before there is a window to show it in.
+    let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    let app = gpui_platform::application();
+    app.on_open_urls({
+        let asked = asked.clone();
+        move |urls| {
+            if let Ok(mut list) = asked.lock() {
+                list.extend(urls.iter().filter_map(|url| settings::folder_of_url(url)));
+            }
+        }
+    });
+    app.run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-o", OpenFolder, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &OpenFolder, cx| with_view(cx, |view, window, cx| view.choose_folder(window, cx)));
+        cx.on_action(|_: &CloseWindow, cx| with_view(cx, |_, window, _| window.remove_window()));
+        cx.on_action(|_: &Minimize, cx| with_view(cx, |_, window, _| window.minimize_window()));
+        cx.set_menus([
+            Menu::new("Recon").items([MenuItem::action("Hide Recon", Hide), MenuItem::separator(), MenuItem::action("Quit Recon", Quit)]),
+            Menu::new("File").items([MenuItem::action("Open Folder\u{2026}", OpenFolder), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow)]),
+            Menu::new("Window").items([MenuItem::action("Minimize", Minimize)]),
+        ]);
+
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let scripted = script.is_some();
+        // With nothing named, the folder that was open last comes back. A
+        // script starts from what it was given and nothing else.
+        let folder = folder.or_else(|| if scripted { None } else { settings::last_folder() });
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -48,25 +97,14 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut view = canvas::MapView::new(script, window, cx);
+                    let mut view = MapView::new(script, window, cx);
+                    view.asked_to_open = asked;
+                    let waiting = view.asked_to_open.lock().map(|list| !list.is_empty()).unwrap_or(false);
                     match &folder {
+                        // What the system asked for is opened at the first poll.
+                        _ if waiting => {}
                         Some(folder) => view.open_repo(folder, db.clone(), window, cx),
-                        None => {
-                            let picked = cx.prompt_for_paths(PathPromptOptions {
-                                files: false,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some("Map this folder".into()),
-                            });
-                            cx.spawn_in(window, async move |this, cx| {
-                                if let Ok(Ok(Some(paths))) = picked.await
-                                    && let Some(path) = paths.first()
-                                {
-                                    let _ = this.update_in(cx, |view, window, cx| view.open_repo(path, None, window, cx));
-                                }
-                            })
-                            .detach();
-                        }
+                        None => view.choose_folder(window, cx),
                     }
                     view
                 })

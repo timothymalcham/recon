@@ -167,3 +167,23 @@ pub fn narrate(root: &Path, db: &Path, start: &str, which: usize, common: &Commo
     }
     Ok(())
 }
+
+/// Walks through one function, or the top of a file, a few lines at a time.
+pub fn walk(root: &Path, db: &Path, what: &str, common: &Common) -> Result<()> {
+    let root = root.canonicalize()?;
+    let store = Store::open_reader(db)?;
+    let place = query::place(&store, what)?;
+    let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (prompt, (first, last)) = recon_ai::cards::walk_prompt(&store, &root, &repo, &place)?;
+    drop(store);
+    if common.dry {
+        dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &prompt)]);
+        return Ok(());
+    }
+    let session = session(&root, db, common)?;
+    let text = run(&session, 1, Kind::Walk { place }, common)?;
+    let steps = recon_ai::cards::parse_walk(&text, first, last);
+    let covered: u32 = steps.iter().map(|s| s.to + 1 - s.from).sum();
+    println!("-- {} steps covering {covered} of {} lines ({first} to {last})", steps.len(), last + 1 - first);
+    Ok(())
+}

@@ -25,7 +25,7 @@ use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 
 use crate::chat::{CHAT_W, Chat, Hit};
-use crate::drawer::{Drawer, MAX_LINES, Shown};
+use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
 use crate::flow::{Play, curve_start, route_start};
 use crate::geom::{Camera, Flight, MAX_ZOOM, MIN_ZOOM, Rect, Tween, ease, lerp};
@@ -164,9 +164,18 @@ pub struct MapView {
     narrations: HashMap<String, Vec<SharedString>>,
     /// Narrations asked for and not yet written: the request and the path.
     tours: Vec<(u64, String, usize)>,
+    /// Walkthroughs already written, by the code they are of.
+    walks: HashMap<String, Vec<recon_ai::cards::Step>>,
+    /// Walkthroughs asked for and not yet written: the request, the code
+    /// and the lines it covers.
+    walking: Vec<(u64, String, (u32, u32))>,
     /// The buttons drawn over the map in the last frame.
     chips: RefCell<Vec<(Rect, Chip)>>,
     chip_hover: Option<Chip>,
+
+    settings: crate::settings::Settings,
+    /// Folders the system has asked the app to open, taken up at the next poll.
+    pub asked_to_open: Arc<std::sync::Mutex<Vec<PathBuf>>>,
 
     pub stats: Stats,
     pub script: Option<Script>,
@@ -328,8 +337,12 @@ impl MapView {
             flow_id: String::new(),
             narrations: HashMap::new(),
             tours: Vec::new(),
+            walks: HashMap::new(),
+            walking: Vec::new(),
             chips: RefCell::new(Vec::new()),
             chip_hover: None,
+            settings: crate::settings::Settings::load(),
+            asked_to_open: Arc::default(),
             stats: Stats::default(),
             script,
         }
@@ -350,12 +363,20 @@ impl MapView {
         self.drawer = Drawer::default();
         self.ai = None;
         self.chat = Chat::default();
-        self.chat.cap = std::env::var("RECON_TOKEN_CAP").ok().and_then(|v| v.parse().ok());
+        self.chat.cap = self.settings.token_cap;
         self.pointed = None;
         self.narrations.clear();
         self.tours.clear();
+        self.walks.clear();
+        self.walking.clear();
+        // What a script or a named index opens is not what the person had open.
+        let theirs = db.is_none() && self.script.is_none();
         match Engine::start(root, db) {
             Ok(engine) => {
+                if theirs {
+                    crate::settings::remember_folder(&engine.root);
+                    cx.add_recent_document(&engine.root);
+                }
                 self.repo_name = engine.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
                 self.saved = Saved::load(&saved::path_for(&engine.db));
                 window.set_window_title(&format!("Recon \u{2014} {}", self.repo_name));
@@ -367,11 +388,28 @@ impl MapView {
         cx.notify();
     }
 
+    /// Asks which folder to map and opens it.
+    pub fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Map this folder".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.first()
+            {
+                let _ = this.update_in(cx, |view, window, cx| view.open_repo(path, None, window, cx));
+            }
+        })
+        .detach();
+    }
+
     // ---- the index ---------------------------------------------------------------
 
     /// Runs a few times a second: takes what the index thread has sent, saves
     /// the map if it changed and moves a script along. Returns a picture to take.
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<After> {
+        let asked = self.asked_to_open.lock().ok().and_then(|mut list| list.pop());
+        if let Some(folder) = asked.filter(|f| f.is_dir()) {
+            self.open_repo(&folder, None, window, cx);
+        }
         let events = self.engine.as_ref().map(|e| e.poll()).unwrap_or_default();
         for event in events {
             match event {
@@ -726,7 +764,29 @@ impl MapView {
                 self.narrate();
                 return true;
             }
+            "w" if self.drawer.walking() || self.drawer.can_walk().is_some() => {
+                self.walk();
+                return true;
+            }
             _ => {}
+        }
+        // A walkthrough has the arrow keys while it is on.
+        if self.drawer.walking() {
+            match key {
+                "right" | "down" | "space" => {
+                    self.drawer.walk_step(true, self.now);
+                    return true;
+                }
+                "left" | "up" => {
+                    self.drawer.walk_step(false, self.now);
+                    return true;
+                }
+                "escape" => {
+                    self.drawer.end_walk();
+                    return true;
+                }
+                _ => {}
+            }
         }
         let playing = self.play.as_ref().is_some_and(|p| !p.leaving);
         if playing && self.flow_key(key) {
@@ -845,11 +905,17 @@ impl MapView {
                         self.act(act);
                     }
                 }
-                Press::Drawer => {
-                    if self.drawer.click(&self.drawer_rect().0, pos.0, pos.1) {
-                        self.drawer.close(self.now);
+                Press::Drawer => match self.drawer.click(&self.drawer_rect().0, pos.0, pos.1) {
+                    Some(DrawerHit::Close) => self.drawer.close(self.now),
+                    Some(DrawerHit::Walk) => self.walk(),
+                    Some(DrawerHit::Back) => {
+                        self.drawer.walk_step(false, self.now);
                     }
-                }
+                    Some(DrawerHit::Forward) => {
+                        self.drawer.walk_step(true, self.now);
+                    }
+                    None => {}
+                },
                 Press::Chat => {
                     if let Some(hit) = self.chat.click(pos.0, pos.1) {
                         self.chat_hit(hit);
@@ -1477,6 +1543,7 @@ impl MapView {
 
     #[allow(clippy::too_many_arguments)]
     fn shown(&mut self, file: i64, sym: Option<i64>, title: String, place: String, note: String, calls: Vec<u32>, exits: Vec<u32>) -> Shown {
+        let walk_name = title.clone();
         match self.read_source(file, sym) {
             Some(src) => {
                 let note = match (note.is_empty(), src.lines.len()) {
@@ -1499,6 +1566,7 @@ impl MapView {
                     calls,
                     exits,
                     aside: false,
+                    walk_of: Some(Place { path: src.path.clone(), file: Some(file), sym, name: walk_name, line: if sym.is_some() { src.start } else { 0 } }),
                 }
             }
             None => Shown {
@@ -1511,6 +1579,7 @@ impl MapView {
                 calls: Vec::new(),
                 exits: Vec::new(),
                 aside: false,
+                walk_of: None,
             },
         }
     }
@@ -2138,7 +2207,8 @@ impl MapView {
             return;
         }
         let Some(engine) = &self.engine else {
-            centred("Choose a folder to map".into(), true, vcy - 12.0, 17.0, col(TEXT, 0.9), window, cx);
+            centred("Open a folder to map it".into(), true, vcy - 22.0, 17.0, col(TEXT, 0.9), window, cx);
+            centred("\u{2318}O, or drop a folder on Recon in the Dock".into(), false, vcy + 8.0, 12.5, col(TEXT_DIM, 1.0), window, cx);
             return;
         };
         centred(format!("Reading {}", self.repo_name).into(), true, vcy - 34.0, 17.0, col(TEXT, 0.92), window, cx);
@@ -2239,7 +2309,9 @@ impl MapView {
             chip(Chip::Ask, "Ask", x + 5.0, y, window, cx);
         }
 
-        let hint: SharedString = if playing.is_some() {
+        let hint: SharedString = if self.drawer.walking() {
+            "\u{2190} \u{2192} step through the code  \u{b7}  esc ends the walkthrough".into()
+        } else if playing.is_some() {
             "\u{2190} \u{2192} step  \u{b7}  space plays or pauses  \u{b7}  enter shows the code  \u{b7}  esc puts the path away".into()
         } else {
             "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  c shows code  \u{b7}  / asks a question  \u{b7}  0 shows everything".into()
@@ -2576,7 +2648,8 @@ impl MapView {
         if self.ai.is_none() {
             let engine = self.engine.as_ref().ok_or("No folder is open.")?;
             let options = recon_ai::Options {
-                model: std::env::var("RECON_MODEL").ok().filter(|m| !m.is_empty()),
+                codex: self.settings.codex.clone(),
+                model: self.settings.model.clone(),
                 fake: std::env::var_os("RECON_FAKE_AI").is_some(),
                 raw_log: std::env::var_os("RECON_AI_LOG").map(std::path::PathBuf::from),
                 ..Default::default()
@@ -2602,7 +2675,7 @@ impl MapView {
             return false;
         }
         self.chat.set_open(true, self.now);
-        self.chat.say("This session has used the tokens it was allowed. Raise RECON_TOKEN_CAP and start again to ask more.");
+        self.chat.say("This session has used the tokens it was allowed. Raise the limit (token_cap in settings.json, or RECON_TOKEN_CAP) and start again to ask more.");
         true
     }
 
@@ -2657,7 +2730,10 @@ impl MapView {
             }
         }
         if let Some((title, place)) = self.drawer.reading() {
-            out.push(format!("Code open: {title} ({place})"));
+            match self.drawer.walk_at() {
+                Some((_, _, from, to)) => out.push(format!("Code open: {title} ({place}), reading lines {from}-{to}")),
+                None => out.push(format!("Code open: {title} ({place})")),
+            }
         }
         out
     }
@@ -2686,6 +2762,23 @@ impl MapView {
                     continue;
                 }
                 AiEvent::Done { ask, text, stopped, .. } => {
+                    if let Some(at) = self.walking.iter().position(|w| w.0 == *ask) {
+                        let (_, key, (first, last)) = self.walking.remove(at);
+                        let steps = if *stopped { Vec::new() } else { recon_ai::cards::parse_walk(text, first, last) };
+                        let here = self.drawer.walk_key().is_some_and(|(k, _)| k == key);
+                        if steps.is_empty() {
+                            // What came back is in the chat, which is where to look.
+                            if here {
+                                self.drawer.walk_failed();
+                            }
+                            self.chat.set_open(true, self.now);
+                        } else {
+                            if here {
+                                self.drawer.start_walk(steps.clone());
+                            }
+                            self.walks.insert(key, steps);
+                        }
+                    }
                     if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
                         let (_, path, stops) = self.tours.remove(at);
                         let lines = recon_ai::cards::parse_tour(text, stops);
@@ -2695,6 +2788,13 @@ impl MapView {
                     }
                 }
                 AiEvent::Failed { ask, .. } => {
+                    if let Some(at) = self.walking.iter().position(|w| w.0 == *ask) {
+                        let (_, key, _) = self.walking.remove(at);
+                        if self.drawer.walk_key().is_some_and(|(k, _)| k == key) {
+                            self.drawer.walk_failed();
+                        }
+                        self.chat.set_open(true, self.now);
+                    }
                     if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
                         self.tours.remove(at);
                         // The narration is shown on the map; why there is none is said in the chat.
@@ -2753,6 +2853,39 @@ impl MapView {
         let id = self.chat.requested(&format!("Tour  \u{b7}  {}  \u{2192}  {}", self.flow_title, self.flow_touch));
         self.tours.push((id, self.flow_id.clone(), flow.hops.len()));
         self.send(Ask { id, kind: AskKind::Tour { flow }, effort: None, allowance: self.chat.left() });
+    }
+
+    /// Starts a walkthrough of the code in the drawer, or ends the one that
+    /// is on. One that was written before is shown at once; otherwise the
+    /// model is asked, once, and the result is kept.
+    pub fn walk(&mut self) {
+        self.now = Instant::now();
+        if self.drawer.walking() {
+            self.drawer.end_walk();
+            return;
+        }
+        let (Some(mut place), Some((key, range))) = (self.drawer.can_walk().cloned(), self.drawer.walk_key()) else { return };
+        // The same function is reached from the map, from a path and from a
+        // citation under slightly different titles. It is asked about under
+        // the one name the index has for it, so it is only ever asked once.
+        if place.sym.is_some()
+            && let Some(found) = self.reader().and_then(|r| query::place(r, &format!("{}:{}", place.path, place.line)).ok())
+            && found.sym == place.sym
+        {
+            place.name = found.name;
+        }
+        if let Some(steps) = self.walks.get(&key) {
+            self.drawer.start_walk(steps.clone());
+            return;
+        }
+        if self.spent() {
+            return;
+        }
+        let title = if place.line > 0 { format!("{}:{}", place.path, place.line) } else { place.path.clone() };
+        let id = self.chat.requested(&format!("Walkthrough  \u{b7}  {}  \u{b7}  {title}", place.name));
+        self.walking.push((id, key, range));
+        self.drawer.walk_asked();
+        self.send(Ask { id, kind: AskKind::Walk { place }, effort: None, allowance: self.chat.left() });
     }
 
     /// Does what a click in the chat column asked for.
@@ -2955,6 +3088,7 @@ impl MapView {
             calls: heads,
             exits: Vec::new(),
             aside: true,
+            walk_of: None,
         };
         self.drawer.show(shown, Instant::now());
         self.keep_stop_in_view();

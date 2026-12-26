@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 /// Changes whenever the wording of a prompt does, so old results are not
 /// taken for answers to the new one.
 const PROMPT_VERSION: &str = "1";
+/// The most lines of one function a walkthrough is given. Longer ones are
+/// walked as far as this and the reader is told where it stopped.
+pub const WALK_LINES: usize = 400;
+const WALK_MAX_STEPS: usize = 14;
 const CARD_OUTLINE_TOKENS: usize = 350;
 const CARD_SOURCE_LINES: usize = 30;
 const CARD_NEIGHBORS: usize = 6;
@@ -132,6 +136,87 @@ stop, say what it reaches outside the program. Reply with one line per stop, as 
     out
 }
 
+/// One step of a walkthrough: a run of lines and what they do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub from: u32,
+    pub to: u32,
+    pub note: String,
+}
+
+/// The message asking for a walk through one function, or the top of a file,
+/// with the lines it covers.
+pub fn walk_prompt(store: &Store, root: &Path, repo: &str, place: &Place) -> Result<(String, (u32, u32))> {
+    let file = place.file.ok_or_else(|| anyhow::anyhow!("{} is a directory: a walkthrough is of one function or file", place.path))?;
+    let src = query::source(store, root, file, place.sym, WALK_LINES)?;
+    if src.lines.is_empty() {
+        anyhow::bail!("{} has no lines to walk through", place.path);
+    }
+    let (first, last) = (src.start, src.start + src.lines.len() as u32 - 1);
+    let what = if place.sym.is_some() { format!("`{}` in {}", place.name, place.path) } else { format!("The file {}", place.path) };
+    let mut out = format!("{what}, in the repository {repo}, lines {first} to {last}");
+    if src.cut > 0 {
+        out.push_str(&format!(" of {}", last + src.cut));
+    }
+    out.push_str(":\n\n");
+    for (i, line) in src.lines.iter().enumerate() {
+        out.push_str(&format!("{:>6}  {}\n", first + i as u32, clip(line, LINE_CHARS)));
+    }
+    let most = (src.lines.len() / 5).clamp(2, WALK_MAX_STEPS);
+    out.push_str(&format!(
+        "\nWalk a reader through this code in the order it is written. Divide it into steps: each step is a run of \
+consecutive lines that do one thing, and together the steps go from line {first} to line {last} without overlapping. \
+Use at most {most} steps; short code needs few. For each step write one or two plain sentences: what these lines do \
+and why, naming the values that matter. Do not quote the code. Reply with one line per step, as \"FIRST-LAST: text\", \
+and nothing else.\n"
+    ));
+    Ok((out, (first, last)))
+}
+
+/// Splits a walkthrough's reply into steps. Ranges are kept inside
+/// `first..=last` and in order; a step that cannot be is left out.
+pub fn parse_walk(text: &str, first: u32, last: u32) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let body = trimmed.trim_start_matches(['-', '*', ' ', '`']);
+        let body = body.strip_prefix("Lines ").or_else(|| body.strip_prefix("lines ")).or_else(|| body.strip_prefix("Line ")).unwrap_or(body);
+        let number = |s: &str| -> Option<(u32, usize)> {
+            let digits = s.chars().take_while(char::is_ascii_digit).count();
+            Some((s[..digits].parse().ok()?, digits))
+        };
+        let range = number(body).and_then(|(from, used)| {
+            let rest = &body[used..];
+            let dash = ['-', '\u{2013}', '\u{2014}'].iter().find_map(|d| rest.strip_prefix(*d));
+            let (to, rest) = match dash.and_then(|after| number(after).map(|(to, used)| (to, &after[used..]))) {
+                Some(found) => found,
+                None => (from, rest),
+            };
+            let note = rest.trim_start_matches(['*', '`']).strip_prefix(':')?;
+            Some((from, to, note.trim_start_matches('*').trim()))
+        });
+        match range {
+            Some((from, to, note)) => {
+                let from = from.max(out.last().map_or(first, |s| s.to + 1));
+                let to = to.min(last);
+                if from <= to && from >= first {
+                    out.push(Step { from, to, note: note.to_string() });
+                }
+            }
+            None => {
+                if let Some(step) = out.last_mut()
+                    && !trimmed.is_empty()
+                {
+                    step.note.push(' ');
+                    step.note.push_str(trimmed);
+                }
+            }
+        }
+    }
+    out.retain(|s| !s.note.is_empty());
+    out
+}
+
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}\u{2026}", s.chars().take(max).collect::<String>()) }
 }
@@ -236,6 +321,19 @@ mod tests {
         assert_eq!(got[1], "Parses arguments and picks a mode.");
         assert_eq!(got[2], "");
         assert_eq!(got[3], "Reads the file. not a stop: 9: x");
+    }
+
+    #[test]
+    fn a_walk_reply_is_split_into_ordered_ranges() {
+        let reply = "10-12: Reads the arguments.\n13: Stops early when there are none.\n**14\u{2013}20:** Builds the walker\n  from them.\n\
+- Lines 18-25: Overlaps the step before, so it starts after it.\n90-95: Past the end.\n3-4: Before the start.\nNo range here.";
+        let got = parse_walk(reply, 10, 30);
+        let ranges: Vec<(u32, u32)> = got.iter().map(|s| (s.from, s.to)).collect();
+        assert_eq!(ranges, [(10, 12), (13, 13), (14, 20), (21, 25)]);
+        assert_eq!(got[0].note, "Reads the arguments.");
+        assert_eq!(got[2].note, "Builds the walker from them.");
+        assert!(got[3].note.ends_with("No range here."));
+        assert!(parse_walk("Sorry, I cannot.", 1, 9).is_empty());
     }
 
     #[test]

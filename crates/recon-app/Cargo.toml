@@ -9,6 +9,10 @@ publish = false
 name = "recon-app"
 path = "src/main.rs"
 
+[[example]]
+name = "icon"
+required-features = ["shots"]
+
 [features]
 # Lets a script drive the window and save what it draws as PNG files, for
 # checking the map by eye without a person at the screen. Off in a normal build.

@@ -822,16 +822,16 @@ pub fn peak_rss() -> u64 {
     if cfg!(target_os = "macos") { max } else { max * 1024 }
 }
 
+/// Where Recon keeps what it writes: indexes, settings, what was open last.
+pub fn data_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") { home.join("Library/Application Support/recon") } else { home.join(".local/share/recon") }
+}
+
 /// Default index location: the app data folder, never inside the repository.
 pub fn default_db_path(root: &Path) -> PathBuf {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let tag = &blake3::hash(root.to_string_lossy().as_bytes()).to_hex()[..10];
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let base = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/recon")
-    } else {
-        home.join(".local/share/recon")
-    };
-    base.join("indexes").join(format!("{name}-{tag}.db"))
+    data_dir().join("indexes").join(format!("{name}-{tag}.db"))
 }

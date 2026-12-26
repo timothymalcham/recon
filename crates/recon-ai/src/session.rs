@@ -76,6 +76,8 @@ pub enum Kind {
     Card { place: Place },
     /// A line of narration for each stop of a path.
     Tour { flow: Flow },
+    /// One function, or the top of a file, taken a few lines at a time.
+    Walk { place: Place },
 }
 
 pub struct Ask {
@@ -288,6 +290,12 @@ impl Worker {
             Kind::Tour { flow } => {
                 let prompt = cards::tour_prompt(&self.root, &self.repo, &flow);
                 self.narrate(ask.id, "tour", prompt, ask.effort)
+            }
+            Kind::Walk { place } => {
+                let store = Store::open_reader(&self.db)?;
+                let (prompt, _) = cards::walk_prompt(&store, &self.root, &self.repo, &place)?;
+                drop(store);
+                self.narrate(ask.id, "walk", prompt, ask.effort)
             }
         }
     }
@@ -608,6 +616,18 @@ impl Worker {
                 Vec::new(),
                 Vec::new(),
             ),
+            Kind::Walk { place } => {
+                let (prompt, (first, last)) = Store::open_reader(&self.db).and_then(|store| cards::walk_prompt(&store, &self.root, &self.repo, place))?;
+                // The lines in four runs, each with a line that says nothing.
+                let size = (last + 1 - first).div_ceil(4).max(1);
+                let text = (first..=last)
+                    .step_by(size as usize)
+                    .enumerate()
+                    .map(|(i, from)| format!("{from}-{}: What part {} of {} does and why, in a sentence or two that a reader can take in before moving on.", (from + size - 1).min(last), i + 1, place.name))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (text, prompt, Vec::new(), Vec::new())
+            }
         };
         let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
         let mut requests = Vec::new();

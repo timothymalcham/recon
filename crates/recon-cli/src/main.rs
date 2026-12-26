@@ -126,6 +126,15 @@ enum Cmd {
         #[command(flatten)]
         model: ModelArgs,
     },
+    /// Have the model walk through one function, or the top of a file, a
+    /// few lines at a time. Kept like `explain`.
+    Walk {
+        path: PathBuf,
+        /// A name, `Type::method`, a path, or `path:line`.
+        what: String,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
     /// Have the model narrate one of the paths from an entry point or function.
     Narrate {
         path: PathBuf,
@@ -300,6 +309,7 @@ fn main() -> Result<()> {
         }
         Cmd::Ask { path, questions, at, model } => ask::ask(&path, &db_for(&cli.db, &path), &questions, &at, &model.common())?,
         Cmd::Explain { path, what, model } => ask::explain(&path, &db_for(&cli.db, &path), &what, &model.common())?,
+        Cmd::Walk { path, what, model } => ask::walk(&path, &db_for(&cli.db, &path), &what, &model.common())?,
         Cmd::Narrate { path, start, which, model } => ask::narrate(&path, &db_for(&cli.db, &path), &start, which, &model.common())?,
         Cmd::Entries { path } => {
             let store = Store::open(&db_for(&cli.db, &path))?;

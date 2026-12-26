@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Recon</string>
+	<key>CFBundleDisplayName</key>
+	<string>Recon</string>
+	<key>CFBundleIdentifier</key>
+	<string>__BUNDLE_ID__</string>
+	<key>CFBundleExecutable</key>
+	<string>Recon</string>
+	<key>CFBundleIconFile</key>
+	<string>Recon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<!-- A folder dropped on the app, or picked from its recent items, is opened. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Shown by macOS the first time code under one of these folders is read. -->
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Recon reads the code in the folder you open, to map it. Nothing is changed.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Recon reads the code in the folder you open, to map it. Nothing is changed.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Recon reads the code in the folder you open, to map it. Nothing is changed.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Recon reads the code in the folder you open, to map it. Nothing is changed.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Recon reads the code in the folder you open, to map it. Nothing is changed.</string>
+</dict>
+</plist>
