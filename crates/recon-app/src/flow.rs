@@ -95,7 +95,7 @@ impl Play {
         let (from, to) = (self.at.get(self.step).copied().unwrap_or(0), self.at.get(step).copied().unwrap_or(0));
         self.step = step;
         if to == from + 1 {
-            self.head.retarget(to as f32, TRAVEL, now);
+            self.head.retarget(to as f32, crate::geom::moving(TRAVEL), now);
         } else if to != from {
             self.head = Tween::fixed(to as f32);
         }

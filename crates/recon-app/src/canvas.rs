@@ -14,7 +14,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels, Render,
     ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, Window, div, point, prelude::*, px, quad,
-    relative, rgb, size,
+    relative, size,
 };
 use recon_ai::{Ask, Event as AiEvent, Kind as AskKind, Session};
 use recon_core::atlas::{self, Atlas};
@@ -34,6 +34,7 @@ use crate::pen::{Face, Pen};
 use crate::saved::{self, Saved};
 use crate::scene::{Kind, Placed, SUB_SIZE, Scene, When, card, compact};
 use crate::script::{After, Script};
+use crate::settings::Choice;
 use crate::theme::*;
 
 pub const MOTION: Duration = Duration::from_millis(400);
@@ -111,6 +112,9 @@ pub struct MapView {
     pub camera: Camera,
     pub flight: Option<Flight>,
     fitted: bool,
+    /// The camera the map was first framed with and the window's size then,
+    /// until either is no longer how things are.
+    fit_at: Option<(Camera, f32, f32)>,
     /// The window: x, y, width, height.
     whole: (f32, f32, f32, f32),
     /// The part of the window the map has, between the rail and the drawer.
@@ -165,15 +169,43 @@ pub struct MapView {
     /// Narrations asked for and not yet written: the request and the path.
     tours: Vec<(u64, String, usize)>,
     /// Walkthroughs already written, by the code they are of.
-    walks: HashMap<String, Vec<recon_ai::cards::Step>>,
+    /// Walkthroughs that have been written, with the last line each was asked to cover.
+    walks: HashMap<String, (Vec<recon_ai::cards::Step>, u32)>,
     /// Walkthroughs asked for and not yet written: the request, the code
     /// and the lines it covers.
     walking: Vec<(u64, String, (u32, u32))>,
+    /// What the model said about the repository that is kept between launches.
+    notes: crate::notes::Notes,
+    /// Requests for what a box is for, by their ids, with the key of the box
+    /// and whether the request is one the reader made (and so is in the chat).
+    card_asks: HashMap<u64, (String, bool)>,
+    /// The id of the next request made without the reader asking.
+    quiet_ask: u64,
+    /// The requests for "Start here" and for the domains that are still out.
+    start_ask: Option<u64>,
+    domains_ask: Option<u64>,
+    /// For each item of the scene, the domain it belongs to, or `NO_DOMAIN`.
+    domain_of: Vec<u8>,
+    /// For each item, whether it carries its domain's mark: the parts
+    /// themselves, and a box whose parts are all of one domain.
+    domain_mark: Vec<bool>,
+    /// The domain lit on the map; kept while it fades out.
+    domain_lit: Option<usize>,
+    domain_mix: Tween,
     /// The buttons drawn over the map in the last frame.
     chips: RefCell<Vec<(Rect, Chip)>>,
     chip_hover: Option<Chip>,
 
     settings: crate::settings::Settings,
+    /// A script is driving the window. (`script` itself is taken out while a step runs.)
+    scripted: bool,
+    /// The Settings panel is up.
+    settings_open: bool,
+    /// What can be clicked in it, as drawn in the last frame, and the panel itself.
+    settings_hits: RefCell<Vec<(Rect, SetHit)>>,
+    settings_rect: RefCell<Rect>,
+    /// The system is showing its light appearance.
+    system_light: bool,
     /// Folders the system has asked the app to open, taken up at the next poll.
     pub asked_to_open: Arc<std::sync::Mutex<Vec<PathBuf>>>,
 
@@ -196,9 +228,25 @@ pub enum Chip {
     Ask,
     /// Say what the selected item is for.
     Explain,
+    /// List the paths from the selected function to the outside.
+    Paths,
     /// Narrate the path being read.
     Narrate,
 }
+
+/// Something to click in the Settings panel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SetHit {
+    Theme(Choice),
+    Motion(Choice),
+    Cap(Option<i64>),
+    Close,
+}
+
+/// The token limits the panel offers.
+const CAPS: [(Option<i64>, &str); 4] = [(None, "No limit"), (Some(50_000), "50k"), (Some(200_000), "200k"), (Some(1_000_000), "1M")];
+
+const NO_DOMAIN: u8 = u8::MAX;
 
 /// The path on the map: one an answer pointed at, or the guide's.
 fn flow_of<'a>(pointed: &'a Option<query::Flow>, guide: &'a Guide) -> Option<&'a query::Flow> {
@@ -304,6 +352,7 @@ impl MapView {
             camera: Camera { cx: 0.0, cy: 0.0, zoom: 1.0 },
             flight: None,
             fitted: false,
+            fit_at: None,
             whole: (0.0, 0.0, 1.0, 1.0),
             view: (0.0, 0.0, 1.0, 1.0),
             now,
@@ -339,9 +388,23 @@ impl MapView {
             tours: Vec::new(),
             walks: HashMap::new(),
             walking: Vec::new(),
+            notes: crate::notes::Notes::default(),
+            card_asks: HashMap::new(),
+            quiet_ask: 1 << 40,
+            start_ask: None,
+            domains_ask: None,
+            domain_of: Vec::new(),
+            domain_mark: Vec::new(),
+            domain_lit: None,
+            domain_mix: Tween::fixed(0.0),
             chips: RefCell::new(Vec::new()),
             chip_hover: None,
             settings: crate::settings::Settings::load(),
+            scripted,
+            settings_open: false,
+            settings_hits: RefCell::new(Vec::new()),
+            settings_rect: RefCell::new(Rect::default()),
+            system_light: false,
             asked_to_open: Arc::default(),
             stats: Stats::default(),
             script,
@@ -355,6 +418,7 @@ impl MapView {
         self.scene = None;
         self.reader = None;
         self.fitted = false;
+        self.fit_at = None;
         self.indexed_once = false;
         self.selected = None;
         self.set_hover(None);
@@ -369,6 +433,12 @@ impl MapView {
         self.tours.clear();
         self.walks.clear();
         self.walking.clear();
+        self.notes = crate::notes::Notes::default();
+        self.card_asks.clear();
+        (self.start_ask, self.domains_ask) = (None, None);
+        self.domain_of.clear();
+        self.domain_lit = None;
+        self.domain_mix = Tween::fixed(0.0);
         // What a script or a named index opens is not what the person had open.
         let theirs = db.is_none() && self.script.is_none();
         match Engine::start(root, db) {
@@ -379,6 +449,11 @@ impl MapView {
                 }
                 self.repo_name = engine.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
                 self.saved = Saved::load(&saved::path_for(&engine.db));
+                self.notes = crate::notes::Notes::load(&crate::notes::path_for(&engine.db));
+                // The conversation about this repository, as it was left.
+                if let Some(kept) = std::fs::read_to_string(engine.db.with_extension("chat.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+                    self.chat.restore(&kept);
+                }
                 window.set_window_title(&format!("Recon \u{2014} {}", self.repo_name));
                 self.error = None;
                 self.engine = Some(engine);
@@ -489,6 +564,7 @@ impl MapView {
         self.lit_mix = Tween::fixed(0.0);
         self.info = None;
         self.load_guide(reading, flow.filter(|_| playing), step);
+        self.apply_notes();
         if let Some(flow) = pointed {
             // A path an answer pointed at is put back where it was.
             let mut play = Play::new(self.now);
@@ -558,6 +634,14 @@ impl MapView {
     }
 
     pub fn fly_to(&mut self, to: Camera, dur: Duration) {
+        // With reduced motion the map is simply where it was going.
+        if crate::geom::reduced() || dur.is_zero() {
+            self.flight = None;
+            self.anchor = None;
+            self.camera = to;
+            self.touch();
+            return;
+        }
         let from = self.camera;
         let dist = (to.cx - from.cx).hypot(to.cy - from.cy) * from.zoom.min(to.zoom);
         let arc = (dist / (self.view.2 * 4.0)).clamp(0.0, 0.45);
@@ -596,7 +680,7 @@ impl MapView {
         // A box that closes while its top is out of sight is brought back into view.
         let at = self.screen_rect_of(item);
         let Some(scene) = &mut self.scene else { return };
-        scene.set_open(item, open, self.now, MOTION);
+        scene.set_open(item, open, self.now, crate::geom::moving(MOTION));
         if open {
             self.restore_files();
         }
@@ -604,7 +688,7 @@ impl MapView {
             let (x0, y0) = (self.view.0 + 40.0, self.view.1 + 70.0);
             let (x1, y1) = (self.view.0 + self.view.2 - 280.0, self.view.1 + self.view.3 - 140.0);
             let to = if open { (at.x, at.y) } else { (at.x.clamp(x0, x1.max(x0)), at.y.clamp(y0, y1.max(y0))) };
-            self.anchor = Some(Anchor { item, from: (at.x, at.y), to, start: self.now });
+            self.anchor = (!crate::geom::reduced()).then_some(Anchor { item, from: (at.x, at.y), to, start: self.now });
             self.flight = None;
         }
         self.relayout();
@@ -697,7 +781,34 @@ impl MapView {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let command = stroke.modifiers.platform || stroke.modifiers.control;
-        let handled = if self.chat.typing && command {
+        let handled = if self.settings_open {
+            // The panel has the keyboard while it is up; \u{2318}, and \u{2318}Q are the menu's.
+            if command {
+                return;
+            }
+            self.press_key(stroke.key.as_str())
+        } else if command && stroke.key == "f" && self.scene.is_some() {
+            self.find();
+            true
+        } else if self.guide.finding && command {
+            match stroke.key.as_str() {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.guide.find.replace(None, text.lines().next().unwrap_or(""));
+                        self.found_again();
+                    }
+                    true
+                }
+                "backspace" => {
+                    self.guide.find.take();
+                    self.found_again();
+                    true
+                }
+                _ => false,
+            }
+        } else if self.guide.finding {
+            self.find_key(stroke.key.as_str())
+        } else if self.chat.typing && command {
             match stroke.key.as_str() {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -723,6 +834,120 @@ impl MapView {
         }
     }
 
+    /// The box that has the keyboard, or the chat's when neither has.
+    fn field(&self) -> &crate::chat::Input {
+        if self.guide.finding { &self.guide.find } else { &self.chat.input }
+    }
+
+    fn field_mut(&mut self) -> &mut crate::chat::Input {
+        if self.guide.finding { &mut self.guide.find } else { &mut self.chat.input }
+    }
+
+    /// Gives the keyboard to the box in the rail that finds entry points and functions.
+    pub fn find(&mut self) {
+        self.chat.typing = false;
+        self.guide.set_finding(true);
+    }
+
+    /// What is typed in the rail's box has changed: looks the functions up again.
+    pub fn found_again(&mut self) {
+        if !self.guide.finding && self.guide.find.text.is_empty() {
+            return;
+        }
+        let wanted = self.guide.find.text.trim().to_string();
+        let found: Vec<query::Hit> = if wanted.chars().count() < 2 {
+            Vec::new()
+        } else {
+            let mut hits: Vec<query::Hit> = self
+                .reader()
+                .and_then(|r| query::search(r, &wanted, 60).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| matches!(h.kind, recon_core::model::SymKind::Function | recon_core::model::SymKind::Method))
+                .collect();
+            // The index ranks by words; what was typed is most often the
+            // start of a name, so names that begin with it, then names that
+            // hold it, come first. The sort keeps the index's order otherwise.
+            let low = wanted.to_lowercase();
+            hits.sort_by_key(|h| {
+                let name = h.name.to_lowercase();
+                if name == low {
+                    0
+                } else if name.starts_with(&low) {
+                    1
+                } else if name.contains(&low) {
+                    2
+                } else {
+                    3
+                }
+            });
+            hits.truncate(14);
+            hits
+        };
+        self.guide.set_found(found);
+    }
+
+    /// Types into the rail's box, as a script does.
+    pub fn guide_find(&mut self, text: &str) {
+        self.guide.find.take();
+        self.guide.find.replace(None, text);
+        self.found_again();
+    }
+
+    /// A key pressed while the rail's box has the keyboard. False if it is text.
+    fn find_key(&mut self, key: &str) -> bool {
+        match key {
+            "enter" => {
+                if let Some(act) = self.guide.first_found().filter(|_| !self.guide.find.text.trim().is_empty()) {
+                    self.act(act);
+                }
+            }
+            "escape" if !self.guide.find.text.is_empty() => {
+                self.guide.find.take();
+                self.found_again();
+            }
+            "escape" => self.guide.set_finding(false),
+            "backspace" => {
+                self.guide.find.backspace();
+                self.found_again();
+            }
+            "left" => self.guide.find.step(false),
+            "right" => self.guide.find.step(true),
+            "up" | "down" | "tab" => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// Starts from a function that is not an entry point: lists the paths
+    /// from it to the outside as the rail does for an entry point, and
+    /// plays the first.
+    pub fn start_from(&mut self, sym: i64, name: &str, path: &str, line: u32) {
+        let entry = self.guide.add_pick(sym, name, path, line);
+        self.guide.clear_find();
+        if self.guide.chosen != Some(entry) {
+            self.act(Act::Entry(entry));
+        }
+    }
+
+    /// The function selected on the map, if paths could be followed from it.
+    fn selected_function(&self) -> Option<(i64, String, String, u32)> {
+        let scene = self.scene.as_ref()?;
+        let it = scene.items.get(self.selected?)?;
+        let Kind::Sym(kind) = it.kind else { return None };
+        if !matches!(kind, recon_core::model::SymKind::Function | recon_core::model::SymKind::Method) {
+            return None;
+        }
+        Some((it.sym?, it.title.clone(), it.key.split('#').next().unwrap_or("").to_string(), it.line))
+    }
+
+    /// Lists the paths from the function selected on the map.
+    pub fn paths_from_selected(&mut self) {
+        if let Some((sym, name, path, line)) = self.selected_function() {
+            self.start_from(sym, &name, &path, line);
+        }
+    }
+
     /// A key pressed while the box to type in has the keyboard. False if it is text.
     fn type_key(&mut self, key: &str, shift: bool) -> bool {
         match key {
@@ -744,9 +969,159 @@ impl MapView {
         true
     }
 
+    // ---- settings ------------------------------------------------------------------
+
+    /// Puts the Settings panel up, or takes it down.
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.chat.typing = false;
+        self.guide.set_finding(false);
+        // The system's motion setting is read when the panel opens as well
+        // as at launch: nothing tells the app when it changes.
+        self.apply_look();
+    }
+
+    /// Makes the colours and the motion what the settings say, or what the
+    /// system says where they leave it to the system.
+    pub fn apply_look(&mut self) {
+        crate::theme::set_light(match self.settings.theme {
+            Choice::System => self.system_light,
+            Choice::On => true,
+            Choice::Off => false,
+        });
+        crate::geom::set_reduced(match self.settings.motion {
+            Choice::System => crate::settings::system_reduces_motion(),
+            Choice::On => true,
+            Choice::Off => false,
+        });
+    }
+
+    /// The system changed between its light and dark appearance.
+    pub fn system_look(&mut self, light: bool) {
+        // A script draws the same picture whatever the machine is set to.
+        self.system_light = light && !self.scripted;
+        self.apply_look();
+    }
+
+    pub fn set_theme(&mut self, theme: Choice) {
+        self.settings.theme = theme;
+        self.settings_changed();
+    }
+
+    pub fn set_motion(&mut self, motion: Choice) {
+        self.settings.motion = motion;
+        self.settings_changed();
+    }
+
+    fn settings_changed(&mut self) {
+        self.apply_look();
+        self.chat.cap = self.settings.token_cap;
+        // A script tries things out; it does not change what the person chose.
+        if !self.scripted {
+            let _ = self.settings.save();
+        }
+    }
+
+    fn press_setting(&mut self, hit: SetHit) {
+        match hit {
+            SetHit::Theme(theme) => self.settings.theme = theme,
+            SetHit::Motion(motion) => self.settings.motion = motion,
+            SetHit::Cap(cap) if !self.settings.cap_fixed => self.settings.token_cap = cap,
+            SetHit::Cap(_) => {}
+            SetHit::Close => {
+                self.settings_open = false;
+                return;
+            }
+        }
+        self.settings_changed();
+    }
+
+    fn paint_settings(&self, window: &mut Window, cx: &mut App) {
+        self.settings_hits.borrow_mut().clear();
+        if !self.settings_open {
+            return;
+        }
+        let s = &self.settings;
+        let (w, h) = (480.0f32.min(self.whole.2 - 40.0), 386.0);
+        let (x, y) = (self.whole.0 + (self.whole.2 - w) / 2.0, self.whole.1 + ((self.whole.3 - h) / 2.0 - 20.0).max(20.0));
+        *self.settings_rect.borrow_mut() = Rect { x, y, w, h };
+        // The window behind steps back.
+        crate::guide::round(window, &Rect { x: self.whole.0, y: self.whole.1, w: self.whole.2, h: self.whole.3 }, 0.0, col(BG, 0.55));
+        crate::guide::round(window, &Rect { x: x - 1.0, y: y - 1.0, w: w + 2.0, h: h + 2.0 }, 11.0, col(CARD_BORDER, 1.0));
+        crate::guide::round(window, &Rect { x, y, w, h }, 10.0, col(PANEL, 1.0));
+        let (left, right) = (x + 24.0, x + w - 24.0);
+        self.ui_text(&"Settings".into(), true, left, y + 20.0, 15.0, col(TEXT, 0.96), window, cx);
+        self.ui_text(&"\u{d7}".into(), false, right - 10.0, y + 16.0, 17.0, col(TEXT_DIM, 1.0), window, cx);
+        self.settings_hits.borrow_mut().push((Rect { x: right - 18.0, y: y + 12.0, w: 30.0, h: 30.0 }, SetHit::Close));
+
+        let mut row = y + 64.0;
+        // One row of choices, the chosen one outlined.
+        let choices = |label: &str, options: &[(&str, SetHit, bool)], row: &mut f32, window: &mut Window, cx: &mut App| {
+            self.ui_text(&label.to_string().into(), false, left, *row, 12.0, col(TEXT_DIM, 1.0), window, cx);
+            let mut at = left;
+            for (name, hit, chosen) in options {
+                let name: SharedString = name.to_string().into();
+                let tw = self.ui_width(&name, false, 12.5, window);
+                let r = Rect { x: at, y: *row + 22.0, w: tw + 26.0, h: 28.0 };
+                crate::guide::round(window, &r, 7.0, col(if *chosen { ACCENT } else { CARD_BORDER }, if *chosen { 0.9 } else { 0.8 }));
+                crate::guide::round(window, &Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, 6.0, col(if *chosen { CARD } else { PANEL }, 1.0));
+                self.ui_text(&name, false, r.x + 13.0, r.y + 6.0, 12.5, col(TEXT, if *chosen { 0.98 } else { 0.78 }), window, cx);
+                self.settings_hits.borrow_mut().push((r, *hit));
+                at += r.w + 8.0;
+            }
+            *row += 68.0;
+        };
+        let three = |make: fn(Choice) -> SetHit, now: Choice, on: &'static str, off: &'static str| {
+            [("Match the system", make(Choice::System), now == Choice::System), (on, make(Choice::On), now == Choice::On), (off, make(Choice::Off), now == Choice::Off)]
+        };
+        choices("Appearance", &three(SetHit::Theme, s.theme, "Light", "Dark"), &mut row, window, cx);
+        choices("Motion", &three(SetHit::Motion, s.motion, "Reduced", "Full"), &mut row, window, cx);
+        let moving: SharedString =
+            if crate::geom::reduced() { "Reduced now: nothing slides or flies, and a path waits to be stepped through." } else { "Full now: boxes, the map and paths move as they change." }.into();
+        self.ui_text(&moving, false, left, row - 12.0, 11.0, col(TEXT_FAINT, 1.0), window, cx);
+        row += 16.0;
+        if s.cap_fixed {
+            self.ui_text(&"Tokens a session may use".into(), false, left, row, 12.0, col(TEXT_DIM, 1.0), window, cx);
+            let fixed: SharedString = format!("{}  \u{b7}  set by RECON_TOKEN_CAP", s.token_cap.map(|c| compact(c as u64)).unwrap_or_else(|| "No limit".into())).into();
+            self.ui_text(&fixed, false, left, row + 26.0, 12.5, col(TEXT, 0.85), window, cx);
+            row += 68.0;
+        } else {
+            let mut caps: Vec<(String, SetHit, bool)> = CAPS.iter().map(|(cap, name)| (name.to_string(), SetHit::Cap(*cap), s.token_cap == *cap)).collect();
+            // A limit written by hand that is none of these is shown as it is.
+            if let Some(own) = s.token_cap.filter(|c| !CAPS.iter().any(|(cap, _)| *cap == Some(*c))) {
+                caps.push((compact(own as u64), SetHit::Cap(Some(own)), true));
+            }
+            let caps: Vec<(&str, SetHit, bool)> = caps.iter().map(|(name, hit, chosen)| (name.as_str(), *hit, *chosen)).collect();
+            choices("Tokens a session may use", &caps, &mut row, window, cx);
+        }
+        // What the panel only reports: these are set by hand.
+        let model: SharedString = format!("Model  \u{b7}  {}", s.model.as_deref().unwrap_or("Codex's own default")).into();
+        let codex: SharedString = match &s.codex {
+            Some(path) => format!("Codex  \u{b7}  {}", path.display()),
+            None if std::env::var_os("RECON_CODEX").is_some() => "Codex  \u{b7}  the one RECON_CODEX names".to_string(),
+            None => "Codex  \u{b7}  the one found on this machine".to_string(),
+        }
+        .into();
+        self.ui_text(&self.pen.fit(&model, Face::Plain, 12.0, w - 48.0, window), false, left, row - 6.0, 12.0, col(TEXT_DIM, 1.0), window, cx);
+        self.ui_text(&self.pen.fit(&codex, Face::Plain, 12.0, w - 48.0, window), false, left, row + 13.0, 12.0, col(TEXT_DIM, 1.0), window, cx);
+        for (i, line) in ["Model and Codex are set by hand, in settings.json in Recon's folder", "under Application Support. Esc closes this."].iter().enumerate() {
+            let line: SharedString = self.pen.fit(line, Face::Plain, 10.5, w - 48.0, window);
+            self.ui_text(&line, false, left, y + h - 46.0 + 15.0 * i as f32, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+        }
+    }
+
     /// A key, by its name. False if it means nothing here.
     pub fn press_key(&mut self, key: &str) -> bool {
         self.now = Instant::now();
+        if self.settings_open {
+            if key == "escape" {
+                self.settings_open = false;
+            }
+            return true;
+        }
+        if self.guide.finding {
+            return self.find_key(key);
+        }
         if self.chat.typing {
             return self.type_key(key, false);
         }
@@ -754,6 +1129,10 @@ impl MapView {
             "/" => {
                 self.chat.set_open(true, self.now);
                 self.chat.typing = true;
+                return true;
+            }
+            "p" if self.selected_function().is_some() => {
+                self.paths_from_selected();
                 return true;
             }
             "e" if self.selected.is_some() => {
@@ -774,7 +1153,7 @@ impl MapView {
         if self.drawer.walking() {
             match key {
                 "right" | "down" | "space" => {
-                    self.drawer.walk_step(true, self.now);
+                    self.walk_on();
                     return true;
                 }
                 "left" | "up" => {
@@ -810,6 +1189,7 @@ impl MapView {
             }
             "c" => self.toggle_code(),
             "escape" if self.drawer.is_open() => self.drawer.close(self.now),
+            "escape" if self.guide.domain.is_some() && self.selected.is_none() => self.choose_domain(None),
             "escape" => {
                 self.selected = None;
                 self.relight();
@@ -836,6 +1216,21 @@ impl MapView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent) {
+        if self.settings_open {
+            self.press = None;
+            self.drag = None;
+            if event.button == MouseButton::Left {
+                let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
+                let hit = self.settings_hits.borrow().iter().find(|(r, _)| r.contains(pos.0, pos.1)).map(|(_, hit)| *hit);
+                match hit {
+                    Some(hit) => self.press_setting(hit),
+                    // A click outside the panel puts it away.
+                    None if !self.settings_rect.borrow().contains(pos.0, pos.1) => self.settings_open = false,
+                    None => {}
+                }
+            }
+            return;
+        }
         if event.button != MouseButton::Left {
             return;
         }
@@ -844,6 +1239,9 @@ impl MapView {
         if self.press != Some(Press::Chat) {
             self.chat.typing = false;
         }
+        // The rail's box has the keyboard from a click on it to a click elsewhere.
+        let on_find = self.press == Some(Press::Rail) && self.guide.find_rect(&self.rail_rect()).contains(pos.0, pos.1);
+        self.guide.set_finding(on_find);
         if self.press.is_some() {
             return;
         }
@@ -911,9 +1309,7 @@ impl MapView {
                     Some(DrawerHit::Back) => {
                         self.drawer.walk_step(false, self.now);
                     }
-                    Some(DrawerHit::Forward) => {
-                        self.drawer.walk_step(true, self.now);
-                    }
+                    Some(DrawerHit::Forward) => self.walk_on(),
                     None => {}
                 },
                 Press::Chat => {
@@ -1015,6 +1411,37 @@ impl MapView {
     pub fn select(&mut self, item: Option<usize>) {
         self.selected = item;
         self.relight();
+        self.recall_card();
+    }
+
+    /// What `query::place` knows the item as, and its key on the map.
+    fn place_of_item(&mut self, item: usize) -> Option<(query::Place, String)> {
+        let (what, key) = {
+            let it = self.scene.as_ref()?.items.get(item)?;
+            let what = match it.kind {
+                Kind::Sym(_) => format!("{}:{}", it.key.split('#').next().unwrap_or(""), it.line),
+                Kind::More => return None,
+                _ => it.key.clone(),
+            };
+            (what, it.key.clone())
+        };
+        let place = self.reader().and_then(|r| query::place(r, &what).ok())?;
+        Some((place, key))
+    }
+
+    /// Looks for what was said before about the selected item, without
+    /// asking the model anything: an explanation that is still good for the
+    /// code as it is now is shown on the item, and one that is not is dropped.
+    fn recall_card(&mut self) {
+        let Some(item) = self.selected else { return };
+        let Some((place, key)) = self.place_of_item(item) else { return };
+        if self.card_asks.values().any(|(k, _)| *k == key) {
+            return;
+        }
+        let id = self.quiet_ask;
+        self.quiet_ask += 1;
+        self.card_asks.insert(id, (key, false));
+        self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: None, kept_only: true });
     }
 
     /// Decides whose connections are lit: what the pointer is on, or failing
@@ -1081,6 +1508,9 @@ impl MapView {
         lines.extend(side("Uses", true, true));
         lines.extend(side("Used by", false, true));
         lines.extend(side("Shares names with", true, false));
+        if let Some(domain) = self.domain_of.get(item).and_then(|&d| self.guide.domains.get(d as usize)) {
+            lines.push(format!("Domain  {}  (inferred)", domain.name).into());
+        }
         Info { item, title: title.into(), lines }
     }
 
@@ -1152,7 +1582,22 @@ impl MapView {
     fn load_guide(&mut self, reading: Option<(String, String)>, flow: Option<usize>, step: usize) {
         let entries = self.reader().and_then(|r| query::entries(r).ok()).unwrap_or_default();
         let repo = self.repo_name.to_string();
+        // A function the reader picked is found again by its name and file,
+        // since the index may have given it another id; one that is gone is dropped.
+        let picks: Vec<(String, String, u32)> = self.guide.picks().iter().map(|e| (e.name.clone(), e.path.clone(), e.line)).collect();
         self.guide.set_entries(entries, &repo);
+        for (name, path, line) in picks {
+            let again = self
+                .reader()
+                .and_then(|r| query::search(r, &name, 40).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| h.name == name && h.path == path)
+                .min_by_key(|h| h.line.abs_diff(line));
+            if let Some(hit) = again {
+                self.guide.add_pick(hit.id, &hit.name, &hit.path, hit.line);
+            }
+        }
         self.chat.suggestions = self.suggestions();
         self.play = None;
         self.targets.clear();
@@ -1185,7 +1630,14 @@ impl MapView {
                 self.close_flow();
                 self.guide.choose(None, Vec::new());
             }
+            Act::Pick(n) => {
+                if let Some(hit) = self.guide.found.get(n) {
+                    let (sym, name, path, line) = (hit.id, hit.name.clone(), hit.path.clone(), hit.line);
+                    self.start_from(sym, &name, &path, line);
+                }
+            }
             Act::Entry(i) => {
+                self.guide.clear_find();
                 let flows = self.flows_from(i);
                 let none = flows.is_empty();
                 self.close_flow();
@@ -1206,7 +1658,238 @@ impl MapView {
             }
             Act::Deeper => self.deepen(),
             Act::All(_) => {}
+            Act::SuggestStart => self.suggest(true),
+            Act::SuggestDomains => self.suggest(false),
+            Act::Lead(i) => self.follow_lead(i),
+            Act::Domain(d) => self.choose_domain(if self.guide.domain == Some(d) { None } else { Some(d) }),
+            Act::Part(d, p) => {
+                if let Some(path) = self.guide.domains.get(d).and_then(|dom| dom.parts.get(p)).cloned() {
+                    self.show_part(&path, false);
+                }
+            }
         }
+    }
+
+    // ---- start here and domains ----------------------------------------------------
+
+    /// Puts what is kept about the repository in the rail, leaving out any
+    /// place the index no longer has.
+    fn apply_notes(&mut self) {
+        let known = |path: &str| self.scene.as_ref().is_some_and(|s| s.file_item(path).is_some());
+        let start = self.notes.start.clone().map(|mut start| {
+            start.leads.retain(|l| if l.spot.entry { self.guide.entries.iter().any(|e| e.name == l.spot.name && e.path == l.spot.path) } else { known(&l.spot.path) });
+            start
+        });
+        let domains: Vec<recon_ai::cards::Domain> = self
+            .notes
+            .domains
+            .iter()
+            .map(|d| recon_ai::cards::Domain { parts: d.parts.iter().filter(|p| known(p)).cloned().collect(), ..d.clone() })
+            .filter(|d| !d.parts.is_empty())
+            .collect();
+        self.guide.set_start(start);
+        self.guide.set_domains(domains);
+        self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
+        self.domain_of.clear();
+        if self.guide.domain.is_none() {
+            self.domain_lit = None;
+            self.domain_mix = Tween::fixed(0.0);
+        } else {
+            self.domain_lit = self.guide.domain;
+        }
+    }
+
+    fn save_notes(&mut self) {
+        if let Some(engine) = &self.engine {
+            let _ = self.notes.store(&crate::notes::path_for(&engine.db));
+        }
+    }
+
+    /// Asks the model where to start, or to group the map into domains.
+    pub fn suggest(&mut self, start: bool) {
+        if self.scene.is_none() || (if start { self.start_ask } else { self.domains_ask }).is_some() {
+            return;
+        }
+        self.now = Instant::now();
+        if self.spent() {
+            return;
+        }
+        let id = self.chat.requested(if start { "Start here" } else { "Domains" });
+        if start {
+            self.start_ask = Some(id);
+        } else {
+            self.domains_ask = Some(id);
+        }
+        self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
+        let kind = if start { AskKind::Start } else { AskKind::Domains };
+        self.send(Ask { id, kind, effort: None, allowance: self.chat.left(), kept_only: false });
+    }
+
+    /// A request did not come to anything: whatever was waiting for it stops waiting.
+    fn ask_ended(&mut self, id: u64) {
+        if self.start_ask == Some(id) {
+            self.start_ask = None;
+        }
+        if self.domains_ask == Some(id) {
+            self.domains_ask = None;
+        }
+        self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
+    }
+
+    /// Goes to one of the places "Start here" suggests: plays the first path
+    /// from an entry point, or opens a part of the map.
+    pub fn follow_lead(&mut self, lead: usize) {
+        let Some(spot) = self.guide.start.as_ref().and_then(|s| s.leads.get(lead)).map(|l| l.spot.clone()) else { return };
+        self.now = Instant::now();
+        if spot.entry {
+            let Some(entry) = self.guide.entries.iter().position(|e| e.name == spot.name && e.path == spot.path) else { return };
+            if self.guide.chosen != Some(entry) {
+                self.act(Act::Entry(entry));
+            } else if self.guide.flows.is_empty() {
+                self.show_entry(entry);
+            } else {
+                self.start_flow(0);
+            }
+        } else {
+            self.show_part(&spot.path, true);
+        }
+        self.guide.set_lead(Some(lead));
+    }
+
+    /// Opens every box above each of these items, so that they are on the
+    /// map. True if anything had to open.
+    fn reveal(&mut self, items: &[usize]) -> bool {
+        let mut changed = false;
+        for &item in items {
+            let mut above: Vec<usize> = Vec::new();
+            if let Some(scene) = &self.scene {
+                let mut at = scene.items.get(item).and_then(|i| i.parent);
+                while let Some(p) = at {
+                    if scene.items[p].parent.is_some() {
+                        above.push(p);
+                    }
+                    at = scene.items[p].parent;
+                }
+            }
+            for &anc in above.iter().rev() {
+                if self.scene.as_ref().is_some_and(|s| !s.is_open(anc))
+                    && self.load_file(anc)
+                    && let Some(scene) = &mut self.scene
+                {
+                    scene.set_open(anc, true, self.now, crate::geom::moving(MOTION));
+                    changed = true;
+                }
+            }
+            if let Some(scene) = &mut self.scene {
+                changed |= scene.bring_out(item);
+            }
+        }
+        if changed {
+            self.restore_files();
+            self.anchor = None;
+            self.relayout();
+            self.touch();
+        }
+        changed
+    }
+
+    /// Where these items will be once the map has settled, taken together.
+    fn span_of(&mut self, items: &[usize]) -> Option<Rect> {
+        let settled = self.scene.as_mut()?.place(When::Settled);
+        let mut span: Option<Rect> = None;
+        for p in settled.iter().filter(|p| items.contains(&p.item)) {
+            let r = p.rect;
+            span = Some(match span {
+                None => r,
+                Some(s) => {
+                    let (x, y) = (s.x.min(r.x), s.y.min(r.y));
+                    Rect { x, y, w: (s.x + s.w).max(r.x + r.w) - x, h: (s.y + s.h).max(r.y + r.h) - y }
+                }
+            });
+        }
+        span
+    }
+
+    /// Shows one part of the map by its path: selects it and brings it into
+    /// view, opened if asked.
+    pub fn show_part(&mut self, path: &str, open: bool) {
+        let Some(item) = self.scene.as_ref().and_then(|s| s.file_item(path)) else { return };
+        self.now = Instant::now();
+        self.close_flow();
+        self.reveal(&[item]);
+        self.select(Some(item));
+        if open && self.scene.as_ref().is_some_and(|s| s.openable(item) && !s.is_open(item)) {
+            self.set_open(item, true);
+        } else if let Some(r) = self.span_of(&[item]) {
+            self.show_rect(&r, true);
+        }
+    }
+
+    /// Lights one domain on the map, with everything else stepped back, or
+    /// puts the light away.
+    pub fn choose_domain(&mut self, domain: Option<usize>) {
+        self.now = Instant::now();
+        let domain = domain.filter(|&d| d < self.guide.domains.len());
+        self.guide.choose_domain(domain);
+        let fade = Duration::from_millis(260);
+        let Some(d) = domain else {
+            self.domain_mix.retarget(0.0, fade, self.now);
+            return;
+        };
+        self.close_flow();
+        self.selected = None;
+        let items: Vec<usize> = match &self.scene {
+            Some(scene) => self.guide.domains[d].parts.iter().filter_map(|p| scene.file_item(p)).collect(),
+            None => Vec::new(),
+        };
+        self.reveal(&items);
+        self.domain_lit = Some(d);
+        self.domain_mix.retarget(1.0, fade, self.now);
+        if let Some(span) = self.span_of(&items) {
+            self.show_rect(&span, false);
+        }
+        self.relight();
+    }
+
+    /// Works out which domain every item on the map belongs to. Done again
+    /// whenever the domains or the items change.
+    fn ensure_domains(&mut self) {
+        let Some(scene) = &self.scene else { return };
+        let n = scene.items.len();
+        if self.domain_of.len() == n {
+            return;
+        }
+        let mut of = vec![NO_DOMAIN; n];
+        let mut mark = vec![false; n];
+        // A box above the parts is of a domain when all the parts in it are.
+        let mut above: HashMap<usize, Option<u8>> = HashMap::new();
+        for (d, domain) in self.guide.domains.iter().enumerate().take(NO_DOMAIN as usize) {
+            for item in domain.parts.iter().filter_map(|p| scene.file_item(p)) {
+                of[item] = d as u8;
+                mark[item] = true;
+                let mut at = scene.items[item].parent;
+                while let Some(p) = at.filter(|&p| scene.items[p].parent.is_some()) {
+                    above.entry(p).and_modify(|seen| *seen = seen.filter(|&s| s == d as u8)).or_insert(Some(d as u8));
+                    at = scene.items[p].parent;
+                }
+            }
+        }
+        for (item, domain) in above {
+            if let Some(d) = domain.filter(|_| of[item] == NO_DOMAIN) {
+                of[item] = d;
+                mark[item] = true;
+            }
+        }
+        // What is inside a part is of its domain. Parents come before children.
+        for item in 1..n {
+            if of[item] == NO_DOMAIN
+                && let Some(p) = scene.items[item].parent
+            {
+                of[item] = of[p];
+            }
+        }
+        self.domain_of = of;
+        self.domain_mark = mark;
     }
 
     /// An entry point with no path to follow: shows where it is.
@@ -1244,12 +1927,16 @@ impl MapView {
 
     fn begin_flow(&mut self, flow: usize, play: bool) {
         self.pointed = None;
+        // A path has the map to itself.
+        self.guide.choose_domain(None);
+        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guide.set_flow(Some(flow));
         let mut next = Play::new(self.now);
         if self.play.as_ref().is_some_and(|p| !p.leaving) || !play {
             next.mix = Tween::fixed(1.0);
         }
-        next.auto = play;
+        // With reduced motion a path waits to be stepped through; it does not play itself.
+        next.auto = play && !crate::geom::reduced();
         self.play = Some(next);
         let entry = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| e.name.clone()).unwrap_or_default();
         self.flow_title = entry.into();
@@ -1342,7 +2029,7 @@ impl MapView {
                 continue;
             }
             if let Some(scene) = &mut self.scene {
-                scene.set_open(item, true, self.now, MOTION);
+                scene.set_open(item, true, self.now, crate::geom::moving(MOTION));
             }
         }
         self.restore_files();
@@ -1390,7 +2077,14 @@ impl MapView {
         }
         let most = if small { cam.zoom.max(0.9) } else { cam.zoom };
         let zoom = ((right - left) / r.w.max(1.0)).min((bottom - top) / r.h.max(1.0)).min(most).clamp(MIN_ZOOM, MAX_ZOOM);
-        let (cx, cy) = r.center();
+        let (mut cx, mut cy) = r.center();
+        // Too big to take in even from furthest out: show where it starts.
+        if r.w * zoom > right - left {
+            cx = r.x + (vcx - left) / zoom;
+        }
+        if r.h * zoom > bottom - top {
+            cy = r.y + (vcy - top) / zoom;
+        }
         self.fly_to(Camera { cx, cy, zoom }, MOTION);
     }
 
@@ -1490,10 +2184,12 @@ impl MapView {
         let (sym, title, place) = (hop.sym, hop.name.clone(), format!("{}:{}", hop.path, hop.line));
         let mut calls = Vec::new();
         let mut exits = Vec::new();
+        // A walkthrough of this stop can go on to the one after it.
+        let next: Option<SharedString> = flow.hops.get(step + 1).map(|h| h.name.clone().into());
         if self.pointed.is_some() {
             // Places an answer pointed at are not known to call one another.
             let note = format!("Stop {} of {}  \u{b7}  pointed out in the answer", step + 1, flow.hops.len());
-            return Some(self.shown(file, sym, title, place, note, calls, exits));
+            return Some(Shown { next, ..self.shown(file, sym, title, place, note, calls, exits) });
         }
         let note = match flow.hops.get(step + 1) {
             Some(next) => {
@@ -1521,7 +2217,7 @@ impl MapView {
                 format!("Step {} of {}  \u{b7}  {}", step + 1, flow.hops.len(), said.join(", "))
             }
         };
-        Some(self.shown(file, sym, title, place, note, calls, exits))
+        Some(Shown { next, ..self.shown(file, sym, title, place, note, calls, exits) })
     }
 
     /// The code behind a card on the map: a function, or the top of a file.
@@ -1567,6 +2263,7 @@ impl MapView {
                     exits,
                     aside: false,
                     walk_of: Some(Place { path: src.path.clone(), file: Some(file), sym, name: walk_name, line: if sym.is_some() { src.start } else { 0 } }),
+                    next: None,
                 }
             }
             None => Shown {
@@ -1580,6 +2277,7 @@ impl MapView {
                 exits: Vec::new(),
                 aside: false,
                 walk_of: None,
+                next: None,
             },
         }
     }
@@ -1708,6 +2406,15 @@ impl MapView {
         }
         out.extend(self.drawer.describe());
         out.extend(self.chat.describe());
+        out.push(format!(
+            "settings: {} | theme {:?}, {} now | motion {:?}, {} now | token limit {:?}",
+            if self.settings_open { "open" } else { "closed" },
+            self.settings.theme,
+            if crate::theme::is_light() { "light" } else { "dark" },
+            self.settings.motion,
+            if crate::geom::reduced() { "reduced" } else { "full" },
+            self.settings.token_cap
+        ));
         if let Some(lines) = self.narrations.get(&self.flow_id) {
             out.push(format!("narration: {} lines | {}", lines.len(), lines.first().map(|l| l.to_string()).unwrap_or_default()));
         }
@@ -1789,6 +2496,7 @@ impl MapView {
             || moving
             || self.settle.active(now)
             || self.lit_mix.active(now)
+            || self.domain_mix.active(now)
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.drawer.animating(now)
             || self.chat.animating(now)
@@ -1901,15 +2609,28 @@ impl MapView {
         self.whole = (bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into());
         self.set_view();
         self.chips.borrow_mut().clear();
-        window.paint_quad(gpui::fill(bounds, rgb(BG)));
+        window.paint_quad(gpui::fill(bounds, col(BG, 1.0)));
         if self.scene.is_none() {
             self.paint_waiting(window, cx);
+            self.paint_settings(window, cx);
             return;
         }
         if !self.fitted && self.view.2 > 1.0 {
             self.fitted = true;
             self.camera = self.saved.camera.unwrap_or_else(|| self.fit_camera());
             self.prev_zoom = self.camera.zoom;
+            self.fit_at = self.saved.camera.is_none().then_some((self.camera, self.whole.2, self.whole.3));
+        } else if let Some((camera, w, h)) = self.fit_at {
+            // The window can be given its real size a frame after it first
+            // draws. While the map is still as it was first framed, it is
+            // framed again for the size the window turned out to have.
+            if camera != self.camera || self.flight.is_some() {
+                self.fit_at = None;
+            } else if (w, h) != (self.whole.2, self.whole.3) {
+                self.camera = self.fit_camera();
+                self.prev_zoom = self.camera.zoom;
+                self.fit_at = Some((self.camera, self.whole.2, self.whole.3));
+            }
         }
         let now = self.now;
         let cam = self.camera;
@@ -1919,6 +2640,10 @@ impl MapView {
         let flow_mix = self.play.as_ref().map(|p| p.mix.value(now)).unwrap_or(0.0);
         let lit_mix = self.lit_mix.value(now) * (1.0 - flow_mix);
         let lit = self.lit.filter(|_| lit_mix > 0.001);
+        // A domain lit from the rail: what is not of it steps back.
+        self.ensure_domains();
+        let dom_mix = self.domain_mix.value(now) * (1.0 - flow_mix);
+        let dom = self.domain_lit.filter(|_| dom_mix > 0.001).map(|d| d as u8);
 
         // What to draw: every placed item that is on screen, parents first.
         struct Draw {
@@ -1994,7 +2719,13 @@ impl MapView {
             let tests = if scene.items[item].tests { 0.62 } else { 1.0 };
             let dim = if lit.is_none() || near[item] { 1.0 } else { lerp(1.0, 0.32, lit_mix) };
             let aside = if reach.get(item).is_some_and(|r| r.is_some()) { 1.0 } else { lerp(1.0, 0.36, flow_mix) };
-            tests * dim * aside
+            let other = if dom.is_some_and(|d| self.domain_of.get(item) != Some(&d)) { lerp(1.0, 0.34, dom_mix) } else { 1.0 };
+            tests * dim * aside * other
+        };
+        // The colour an item wears for its domain, when it carries the mark.
+        let marked = |item: usize| -> Option<(u32, bool)> {
+            let d = *self.domain_of.get(item).filter(|&&d| d != NO_DOMAIN && self.domain_mark.get(item) == Some(&true))?;
+            Some((domain(d as usize), dom == Some(d)))
         };
         let cards: Vec<(usize, Rect)> = match &self.play {
             Some(_) => draws.iter().filter(|d| d.open <= 0.0).map(|d| (d.item, d.r)).collect(),
@@ -2013,7 +2744,11 @@ impl MapView {
                 for d in draws.iter().filter(|d| d.open > 0.0) {
                     let selected = self.selected == Some(d.item);
                     let fill = blend(CARD, box_fill(d.depth), d.open);
-                    let border = if selected { col(ACCENT, d.alpha) } else { col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha) };
+                    let border = match (selected, marked(d.item)) {
+                        (true, _) => col(ACCENT, d.alpha),
+                        (false, Some((tint, true))) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.75 * dom_mix), d.alpha),
+                        _ => col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha),
+                    };
                     window.paint_quad(quad(
                         bounds_of(&d.r),
                         px((9.0 * d.s).min(d.r.h / 2.0)),
@@ -2108,6 +2843,8 @@ impl MapView {
                         col(TEXT_DIM, alpha)
                     } else if let Some(Some(tint)) = role.get(d.item) {
                         col(blend(CARD_BORDER, *tint, 0.55 * lit_mix), alpha)
+                    } else if let Some((tint, true)) = marked(d.item) {
+                        col(blend(CARD_BORDER, tint, 0.8 * dom_mix), alpha)
                     } else {
                         col(CARD_BORDER, alpha)
                     };
@@ -2170,6 +2907,27 @@ impl MapView {
                     }
                 }
             });
+            // The mark of a domain: a dot in its colour at the top right of
+            // each of its parts, quiet until the domain is lit.
+            window.paint_layer(|window| {
+                for d in draws.iter().filter(|d| d.r.h >= 14.0 && d.s >= 0.28) {
+                    let alpha = d.alpha * if d.open > 0.0 { 1.0 } else { fade(d.item) } * (1.0 - flow_mix * 0.7);
+                    let mut right = d.r.x + d.r.w - 8.0 * d.s;
+                    if let Some((tint, on)) = marked(d.item) {
+                        let size = 6.0 * d.s;
+                        let dot = Rect { x: right - size, y: d.r.y + 8.0 * d.s, w: size, h: size };
+                        window.paint_quad(quad(bounds_of(&dot), px(size / 2.0), col(tint, alpha * if on { 1.0 } else { 0.7 }), px(0.0), gpui::transparent_black(), BorderStyle::Solid));
+                        right -= size + 6.0 * d.s;
+                    }
+                    // Explained already: two short lines, as of a note, say so.
+                    if self.notes.cards.contains_key(&scene.items[d.item].key) {
+                        let w = 8.0 * d.s;
+                        for (row, len) in [(0.0, 1.0), (1.0, 0.65)] {
+                            plain(window, right - w, d.r.y + (8.5 + row * 3.5) * d.s, w * len, (1.5 * d.s).max(1.0), col(TEXT_DIM, alpha * 0.75));
+                        }
+                    }
+                }
+            });
             window.paint_layer(|window| self.paint_flow(&cards, window, cx));
             window.paint_layer(|window| self.paint_chrome(window, cx));
         });
@@ -2184,6 +2942,7 @@ impl MapView {
         window.paint_layer(|window| self.drawer.paint(&self.pen, &drawer, full, now, window, cx));
         let (chat, full) = self.chat_rect();
         window.paint_layer(|window| self.chat.paint(&self.pen, &chat, full, window, cx));
+        window.paint_layer(|window| self.paint_settings(window, cx));
         self.stats.edges_drawn = edges_drawn;
         self.stats.labels_drawn = labels_drawn;
 
@@ -2303,6 +3062,29 @@ impl MapView {
                 }
             }
         }
+        // The domain lit from the rail: its name, that it is the model's
+        // reading and not the index's, and what it is for.
+        if playing.is_none()
+            && let Some((d, domain)) = self.guide.domain.and_then(|d| self.guide.domains.get(d).map(|dom| (d, dom)))
+        {
+            let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
+            let room = (self.view.2 - 56.0).min(460.0);
+            let name = self.pen.fit(&domain.name, Face::Strong, 13.0, room - 18.0, window);
+            let parts = if domain.parts.len() == 1 { "1 part".to_string() } else { format!("{} parts", domain.parts.len()) };
+            let sub: SharedString = format!("Domain  \u{b7}  {parts}  \u{b7}  inferred by the model").into();
+            let about: Vec<SharedString> = self.pen.wrap(&domain.about.replace('`', ""), Face::Plain, 12.5, room, window).into_iter().take(4).collect();
+            let mut w = (self.ui_width(&name, true, 13.0, window) + 16.0).max(self.ui_width(&sub, false, 11.5, window));
+            for line in &about {
+                w = w.max(self.ui_width(line, false, 12.5, window));
+            }
+            panel(window, x - 10.0, y - 7.0, w + 22.0, 52.0 + about.len() as f32 * 18.0 + if about.is_empty() { 0.0 } else { 6.0 });
+            window.paint_quad(quad(bounds_of(&Rect { x, y: y + 5.0, w: 8.0, h: 8.0 }), px(4.0), col(crate::theme::domain(d), 1.0), px(0.0), gpui::transparent_black(), BorderStyle::Solid));
+            self.ui_text(&name, true, x + 16.0, y, 13.0, col(TEXT, 0.95), window, cx);
+            self.ui_text(&sub, false, x, y + 21.0, 11.5, col(TEXT_DIM, 1.0), window, cx);
+            for (n, line) in about.iter().enumerate() {
+                self.ui_text(line, false, x, y + 46.0 + n as f32 * 18.0, 12.5, col(TEXT, 0.9), window, cx);
+            }
+        }
         if !self.chat.is_open() && self.view.2 > 420.0 {
             let (x, y) = (self.view.0 + self.view.2 - 62.0, self.view.1 + 14.0);
             panel(window, x - 12.0, y - 7.0, 56.0, 30.0);
@@ -2336,18 +3118,45 @@ impl MapView {
         for line in &info.lines {
             widest = widest.max(self.ui_width(line, false, 12.0, window));
         }
+        // What the model said this is for, if it has been asked: on the item, not only in the chat.
+        let said: Vec<SharedString> = self
+            .scene
+            .as_ref()
+            .and_then(|s| self.notes.cards.get(&s.items.get(info.item)?.key))
+            .map(|text| self.pen.wrap(&text.replace('`', ""), Face::Plain, 12.0, widest.max(380.0).min(self.view.2 - 80.0), window).into_iter().take(9).collect())
+            .unwrap_or_default();
+        for line in &said {
+            widest = widest.max(self.ui_width(line, false, 12.0, window));
+        }
         let widest = widest.min(self.view.2 - 80.0);
         // What is selected can be explained; what is only pointed at cannot be clicked.
-        let explain = self.selected == Some(info.item) && self.hover.is_none_or(|h| h == info.item);
-        let height = 20.0 + 18.0 * info.lines.len() as f32 + 16.0 + if explain { 22.0 } else { 0.0 };
+        let selected = self.selected == Some(info.item) && self.hover.is_none_or(|h| h == info.item);
+        let explain = selected && said.is_empty();
+        let paths = selected && self.selected_function().is_some();
+        let said_h = if said.is_empty() { 0.0 } else { 10.0 + 17.0 * said.len() as f32 + 19.0 };
+        let height = 20.0 + 18.0 * info.lines.len() as f32 + 16.0 + said_h + if explain || paths { 22.0 } else { 0.0 };
         let (ix, iy) = (self.view.0 + 18.0, self.view.1 + self.view.3 - height - 14.0);
         panel(window, ix - 10.0, iy - 8.0, widest + 24.0, height);
         self.ui_text(&info.title, true, ix, iy, 13.0, col(TEXT, 0.95), window, cx);
         for (n, line) in info.lines.iter().enumerate() {
             self.ui_text(line, false, ix, iy + 21.0 + 18.0 * n as f32, 12.0, col(TEXT_DIM, 1.0), window, cx);
         }
+        let mut y = iy + 23.0 + 18.0 * info.lines.len() as f32;
+        if !said.is_empty() {
+            plain(window, ix, y + 2.0, widest, 1.0, col(BOX_BORDER, 0.9));
+            for (n, line) in said.iter().enumerate() {
+                self.ui_text(line, false, ix, y + 10.0 + 17.0 * n as f32, 12.0, col(TEXT, 0.9), window, cx);
+            }
+            y += 10.0 + 17.0 * said.len() as f32;
+            self.ui_text(&"The model's reading, kept from when it was asked".into(), false, ix, y + 1.0, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+            y += 15.0;
+        }
+        let mut x = ix;
         if explain {
-            chip(Chip::Explain, "Explain this", ix, iy + 23.0 + 18.0 * info.lines.len() as f32, window, cx);
+            x += chip(Chip::Explain, "Explain this", x, y, window, cx) + 22.0;
+        }
+        if paths {
+            chip(Chip::Paths, "Paths from here", x, y, window, cx);
         }
     }
 }
@@ -2384,15 +3193,6 @@ fn panel(window: &mut Window, x: f32, y: f32, w: f32, h: f32) {
         col(BOX_BORDER, 0.9),
         BorderStyle::Solid,
     ));
-}
-
-/// Mixes two colours given as 0xRRGGBB.
-fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |shift: u32| -> u32 {
-        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
-        (lerp(x, y, t.clamp(0.0, 1.0)).round() as u32) << shift
-    };
-    ch(16) | ch(8) | ch(0)
 }
 
 /// A curve from the side of `a` that faces `b` to the side of `b` that faces
@@ -2654,7 +3454,14 @@ impl MapView {
                 raw_log: std::env::var_os("RECON_AI_LOG").map(std::path::PathBuf::from),
                 ..Default::default()
             };
-            self.ai = Some(Session::start(&engine.root, &engine.db, options).map_err(|e| format!("{e:#}"))?);
+            let session = Session::start(&engine.root, &engine.db, options).map_err(|e| format!("{e:#}"))?;
+            // What was said before this launch: the model is given a recap of
+            // it with the first question, as it is after any long conversation.
+            let before = self.chat.turns();
+            if !before.is_empty() {
+                session.recall(before);
+            }
+            self.ai = Some(session);
         }
         Ok(self.ai.as_ref().expect("just set"))
     }
@@ -2664,7 +3471,11 @@ impl MapView {
         match self.session() {
             Ok(session) => session.ask(ask),
             Err(why) => {
+                if let Some((_, false)) = self.card_asks.remove(&id) {
+                    return;
+                }
                 self.chat.on_event(AiEvent::Failed { ask: id, why });
+                self.ask_ended(id);
             }
         }
     }
@@ -2692,7 +3503,7 @@ impl MapView {
         }
         let looking_at = self.looking_at();
         let id = self.chat.asked(question);
-        self.send(Ask { id, kind: AskKind::Chat { question: question.to_string(), looking_at }, effort: None, allowance: self.chat.left() });
+        self.send(Ask { id, kind: AskKind::Chat { question: question.to_string(), looking_at }, effort: None, allowance: self.chat.left(), kept_only: false });
         true
     }
 
@@ -2761,22 +3572,82 @@ impl MapView {
                     self.point_at(&places);
                     continue;
                 }
+                AiEvent::Start { ask, found } => {
+                    if self.start_ask == Some(*ask) {
+                        if found.leads.is_empty() {
+                            // What came back is in the chat, which is where to look.
+                            self.chat.set_open(true, self.now);
+                        } else {
+                            self.notes.start = Some(found.clone());
+                            self.save_notes();
+                        }
+                        self.ask_ended(*ask);
+                        self.apply_notes();
+                    }
+                    continue;
+                }
+                AiEvent::Domains { ask, found } => {
+                    if self.domains_ask == Some(*ask) {
+                        if found.is_empty() {
+                            self.chat.set_open(true, self.now);
+                        } else {
+                            self.notes.domains = found.clone();
+                            self.save_notes();
+                        }
+                        self.ask_ended(*ask);
+                        self.apply_notes();
+                    }
+                    continue;
+                }
+                AiEvent::Absent { ask } => {
+                    // What was kept about this item is about code that has changed since.
+                    if let Some((key, _)) = self.card_asks.remove(ask)
+                        && self.notes.cards.remove(&key).is_some()
+                    {
+                        self.save_notes();
+                    }
+                    continue;
+                }
                 AiEvent::Done { ask, text, stopped, .. } => {
+                    if let Some((key, asked)) = self.card_asks.remove(ask) {
+                        if !*stopped && !text.trim().is_empty() && self.notes.cards.get(&key) != Some(text) {
+                            self.notes.cards.insert(key, text.clone());
+                            self.save_notes();
+                        }
+                        // Looked up without being asked for: the chat was never told of it.
+                        if !asked {
+                            continue;
+                        }
+                    }
+                    // A reply that was stopped, or that held nothing, is read by no one.
+                    if *stopped || text.trim().is_empty() {
+                        self.ask_ended(*ask);
+                    }
                     if let Some(at) = self.walking.iter().position(|w| w.0 == *ask) {
                         let (_, key, (first, last)) = self.walking.remove(at);
                         let steps = if *stopped { Vec::new() } else { recon_ai::cards::parse_walk(text, first, last) };
                         let here = self.drawer.walk_key().is_some_and(|(k, _)| k == key);
+                        // A later part of a walkthrough that is already kept goes on from its end.
+                        let more = self.walks.get(&key).and_then(|(kept, _)| kept.last()).is_some_and(|s| first > s.to);
                         if steps.is_empty() {
                             // What came back is in the chat, which is where to look.
                             if here {
                                 self.drawer.walk_failed();
                             }
                             self.chat.set_open(true, self.now);
+                        } else if more {
+                            if here && self.drawer.walking() {
+                                self.drawer.extend_walk(&steps, last, self.now);
+                            }
+                            if let Some((kept, asked_to)) = self.walks.get_mut(&key) {
+                                kept.extend(steps);
+                                *asked_to = last;
+                            }
                         } else {
                             if here {
-                                self.drawer.start_walk(steps.clone());
+                                self.drawer.start_walk(steps.clone(), last);
                             }
-                            self.walks.insert(key, steps);
+                            self.walks.insert(key, (steps, last));
                         }
                     }
                     if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
@@ -2788,6 +3659,13 @@ impl MapView {
                     }
                 }
                 AiEvent::Failed { ask, .. } => {
+                    if let Some((_, false)) = self.card_asks.remove(ask) {
+                        continue;
+                    }
+                    if self.start_ask == Some(*ask) || self.domains_ask == Some(*ask) {
+                        self.ask_ended(*ask);
+                        self.chat.set_open(true, self.now);
+                    }
                     if let Some(at) = self.walking.iter().position(|w| w.0 == *ask) {
                         let (_, key, _) = self.walking.remove(at);
                         if self.drawer.walk_key().is_some_and(|(k, _)| k == key) {
@@ -2803,24 +3681,29 @@ impl MapView {
                 }
                 _ => {}
             }
+            let settled = matches!(event, AiEvent::Done { .. });
             self.chat.on_event(event);
+            if settled {
+                self.save_chat();
+            }
         }
         any
+    }
+
+    /// Keeps the conversation beside the index, so that it is there at the next launch.
+    fn save_chat(&self) {
+        let Some(engine) = &self.engine else { return };
+        let path = engine.db.with_extension("chat.json");
+        let tmp = path.with_extension("json.tmp");
+        if serde_json::to_vec(&self.chat.kept()).ok().and_then(|bytes| std::fs::write(&tmp, bytes).ok()).is_some() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     /// Asks what the selected item is for.
     pub fn explain(&mut self) {
         let Some(item) = self.selected else { return };
-        let what = {
-            let Some(scene) = &self.scene else { return };
-            let it = &scene.items[item];
-            match it.kind {
-                Kind::Sym(_) => format!("{}:{}", it.key.split('#').next().unwrap_or(""), it.line),
-                Kind::More => return,
-                _ => it.key.clone(),
-            }
-        };
-        let Some(place) = self.reader().and_then(|r| query::place(r, &what).ok()) else { return };
+        let Some((place, key)) = self.place_of_item(item) else { return };
         self.now = Instant::now();
         self.chat.set_open(true, self.now);
         if self.spent() {
@@ -2828,7 +3711,8 @@ impl MapView {
         }
         let title = if place.line > 0 { format!("{}  \u{b7}  {}:{}", place.name, place.path, place.line) } else { place.path.clone() };
         let id = self.chat.requested(&title);
-        self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: self.chat.left() });
+        self.card_asks.insert(id, (key, true));
+        self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: self.chat.left(), kept_only: false });
     }
 
     /// One of the guide's paths is on the map and has not been narrated or asked about.
@@ -2852,7 +3736,7 @@ impl MapView {
         }
         let id = self.chat.requested(&format!("Tour  \u{b7}  {}  \u{2192}  {}", self.flow_title, self.flow_touch));
         self.tours.push((id, self.flow_id.clone(), flow.hops.len()));
-        self.send(Ask { id, kind: AskKind::Tour { flow }, effort: None, allowance: self.chat.left() });
+        self.send(Ask { id, kind: AskKind::Tour { flow }, effort: None, allowance: self.chat.left(), kept_only: false });
     }
 
     /// Starts a walkthrough of the code in the drawer, or ends the one that
@@ -2864,18 +3748,12 @@ impl MapView {
             self.drawer.end_walk();
             return;
         }
-        let (Some(mut place), Some((key, range))) = (self.drawer.can_walk().cloned(), self.drawer.walk_key()) else { return };
-        // The same function is reached from the map, from a path and from a
-        // citation under slightly different titles. It is asked about under
-        // the one name the index has for it, so it is only ever asked once.
-        if place.sym.is_some()
-            && let Some(found) = self.reader().and_then(|r| query::place(r, &format!("{}:{}", place.path, place.line)).ok())
-            && found.sym == place.sym
-        {
-            place.name = found.name;
+        if self.drawer.can_walk().is_none() {
+            return;
         }
-        if let Some(steps) = self.walks.get(&key) {
-            self.drawer.start_walk(steps.clone());
+        let (Some(place), Some((key, range))) = (self.walk_place(), self.drawer.walk_key()) else { return };
+        if let Some((steps, asked_to)) = self.walks.get(&key) {
+            self.drawer.start_walk(steps.clone(), *asked_to);
             return;
         }
         if self.spent() {
@@ -2885,7 +3763,50 @@ impl MapView {
         let id = self.chat.requested(&format!("Walkthrough  \u{b7}  {}  \u{b7}  {title}", place.name));
         self.walking.push((id, key, range));
         self.drawer.walk_asked();
-        self.send(Ask { id, kind: AskKind::Walk { place }, effort: None, allowance: self.chat.left() });
+        self.send(Ask { id, kind: AskKind::Walk { place, from: 0 }, effort: None, allowance: self.chat.left(), kept_only: false });
+    }
+
+    /// What a walkthrough of the code in the drawer is asked about.
+    fn walk_place(&mut self) -> Option<Place> {
+        let mut place = self.drawer.walk_place().cloned()?;
+        // The same function is reached from the map, from a path and from a
+        // citation under slightly different titles. It is asked about under
+        // the one name the index has for it, so it is only ever asked once.
+        if place.sym.is_some()
+            && let Some(found) = self.reader().and_then(|r| query::place(r, &format!("{}:{}", place.path, place.line)).ok())
+            && found.sym == place.sym
+        {
+            place.name = found.name;
+        }
+        Some(place)
+    }
+
+    /// Moves a walkthrough on a step. Past its last step it goes on to the
+    /// rest of a function too long to take in one part, and after that, on
+    /// a path, to the function at the next stop.
+    pub fn walk_on(&mut self) {
+        self.now = Instant::now();
+        if self.drawer.walk_step(true, self.now) {
+            return;
+        }
+        if let Some(range) = self.drawer.walk_more() {
+            let (Some(place), Some((key, _))) = (self.walk_place(), self.drawer.walk_key()) else { return };
+            if self.spent() {
+                return;
+            }
+            let id = self.chat.requested(&format!("Walkthrough  \u{b7}  {}  \u{b7}  from line {}", place.name, range.0));
+            self.walking.push((id, key, range));
+            self.drawer.walk_more_asked();
+            self.send(Ask { id, kind: AskKind::Walk { place, from: range.0 }, effort: None, allowance: self.chat.left(), kept_only: false });
+            return;
+        }
+        if self.drawer.walk_next().is_some()
+            && let Some(next) = self.play.as_ref().filter(|p| !p.leaving && p.step + 1 < p.steps()).map(|p| p.step + 1)
+        {
+            // The drawer is open, so the next stop's code takes its place.
+            self.go_step(next);
+            self.walk();
+        }
     }
 
     /// Does what a click in the chat column asked for.
@@ -2911,6 +3832,7 @@ impl MapView {
                     ai.forget();
                 }
                 self.chat.clear();
+                self.save_chat();
             }
         }
     }
@@ -2922,6 +3844,7 @@ impl MapView {
                 self.chat.typing = true;
             }
             Chip::Explain => self.explain(),
+            Chip::Paths => self.paths_from_selected(),
             Chip::Narrate => self.narrate(),
         }
     }
@@ -3001,6 +3924,8 @@ impl MapView {
             _ => {}
         }
         self.close_flow();
+        self.guide.choose_domain(None);
+        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guesses = vec![false; hops.len()];
         self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched: 0 });
         self.play = Some(Play::new(self.now));
@@ -3089,6 +4014,7 @@ impl MapView {
             exits: Vec::new(),
             aside: true,
             walk_of: None,
+            next: None,
         };
         self.drawer.show(shown, Instant::now());
         self.keep_stop_in_view();
@@ -3097,34 +4023,36 @@ impl MapView {
 
 impl EntityInputHandler for MapView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
-        let input = &self.chat.input;
+        let input = self.field();
         let (start, end) = (input.from_utf16(range.start), input.from_utf16(range.end));
         *adjusted = Some(input.to_utf16(start)..input.to_utf16(end));
         Some(input.text[start..end].to_string())
     }
 
     fn selected_text_range(&mut self, _ignore_disabled: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
-        let at = self.chat.input.to_utf16(self.chat.input.cursor);
+        let at = self.field().to_utf16(self.field().cursor);
         Some(UTF16Selection { range: at..at, reversed: false })
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let input = &self.chat.input;
+        let input = self.field();
         input.marked.as_ref().map(|m| input.to_utf16(m.start)..input.to_utf16(m.end))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.chat.input.marked = None;
+        self.field_mut().marked = None;
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chat.typing {
+        if !self.chat.typing && !self.guide.finding {
             return;
         }
-        let input = &mut self.chat.input;
+        let finding = self.guide.finding;
+        let input = self.field_mut();
         let range = range.map(|r| input.from_utf16(r.start)..input.from_utf16(r.end));
-        let text: String = text.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+        let text: String = text.chars().filter(|c| !c.is_control() || (*c == '\n' && !finding)).collect();
         input.replace(range, &text);
+        self.found_again();
         cx.notify();
     }
 
@@ -3136,18 +4064,19 @@ impl EntityInputHandler for MapView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat.typing {
+        if !self.chat.typing && !self.guide.finding {
             return;
         }
-        let input = &mut self.chat.input;
+        let input = self.field_mut();
         let range = range.map(|r| input.from_utf16(r.start)..input.from_utf16(r.end));
         input.replace(range, new_text);
         input.marked = (!new_text.is_empty()).then(|| input.cursor - new_text.len()..input.cursor);
+        self.found_again();
         cx.notify();
     }
 
     fn bounds_for_range(&mut self, _range: Range<usize>, _element: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        Some(bounds_of(&self.chat.input_rect))
+        Some(bounds_of(&if self.guide.finding { self.guide.find_rect(&self.rail_rect()) } else { self.chat.input_rect }))
     }
 
     fn character_index_for_point(&mut self, _point: gpui::Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {

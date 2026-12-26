@@ -17,8 +17,8 @@ use crate::pen::{Face, Pen};
 use crate::theme::*;
 
 pub const DRAWER_W: f32 = 560.0;
-/// At most this many lines of one function are read.
-pub const MAX_LINES: usize = 600;
+/// At most this many lines of one function are read: as far as a walkthrough reaches.
+pub const MAX_LINES: usize = recon_ai::cards::WALK_REACH;
 const SLIDE: Duration = Duration::from_millis(320);
 const LINE_H: f32 = 19.0;
 const CODE_SIZE: f32 = 12.0;
@@ -52,6 +52,13 @@ struct Walk {
     notes_w: f32,
     /// Bring the band into view at the next paint.
     follow: bool,
+    /// The last line the model has been asked about. A long function is
+    /// walked a part at a time, and the next part goes on from here.
+    asked_to: u32,
+    /// The next part has been asked for and has not arrived.
+    more_asked: bool,
+    /// No further part is to be had: asking for one came to nothing.
+    done: bool,
 }
 
 /// What the drawer is showing.
@@ -73,6 +80,8 @@ pub struct Shown {
     /// What a walkthrough of this code would be asked about. None when it
     /// cannot be walked.
     pub walk_of: Option<Place>,
+    /// On a path: the stop after this one, which a walkthrough can go on to.
+    pub next: Option<SharedString>,
 }
 
 impl Shown {
@@ -101,11 +110,14 @@ pub struct Drawer {
     hits: Vec<(Rect, DrawerHit)>,
     /// How much of the bottom of the drawer the caption had in the last frame.
     caption_h: f32,
+    /// How each line of the code is coloured. Empty when it is not code in
+    /// a language the app reads.
+    tones: Vec<Vec<crate::syntax::Span>>,
 }
 
 impl Default for Drawer {
     fn default() -> Self {
-        Drawer { open: Tween::fixed(0.0), shown: None, scroll: Tween::fixed(0.0), settle: false, walk: None, asking: false, hits: Vec::new(), caption_h: 0.0 }
+        Drawer { open: Tween::fixed(0.0), shown: None, scroll: Tween::fixed(0.0), settle: false, walk: None, asking: false, hits: Vec::new(), caption_h: 0.0, tones: Vec::new() }
     }
 }
 
@@ -115,6 +127,10 @@ impl Drawer {
     }
 
     pub fn show(&mut self, shown: Shown, now: Instant) {
+        self.tones = match shown.walk_of.as_ref().and_then(|p| crate::syntax::family_of(&p.path)) {
+            Some(family) if !shown.aside => crate::syntax::tones(&shown.lines, family),
+            _ => Vec::new(),
+        };
         self.shown = Some(shown);
         self.scroll = Tween::fixed(0.0);
         self.settle = true;
@@ -122,7 +138,7 @@ impl Drawer {
         self.asking = false;
         self.caption_h = 0.0;
         if !self.is_open() {
-            self.open.retarget(1.0, SLIDE, now);
+            self.open.retarget(1.0, crate::geom::moving(SLIDE), now);
         }
     }
 
@@ -133,7 +149,7 @@ impl Drawer {
 
     pub fn close(&mut self, now: Instant) {
         if self.is_open() {
-            self.open.retarget(0.0, SLIDE, now);
+            self.open.retarget(0.0, crate::geom::moving(SLIDE), now);
         }
     }
 
@@ -162,18 +178,82 @@ impl Drawer {
 
     pub fn walk_failed(&mut self) {
         self.asking = false;
+        if let Some(walk) = &mut self.walk {
+            walk.more_asked = false;
+            walk.done = true;
+        }
+    }
+
+    /// What a walkthrough of this code is asked about, whether or not one is on.
+    pub fn walk_place(&self) -> Option<&Place> {
+        self.shown.as_ref().filter(|_| self.is_open())?.walk_of.as_ref()
+    }
+
+    /// The last line of the code that is shown.
+    fn last_shown(shown: &Shown) -> u32 {
+        shown.start + (shown.lines.len() as u32).saturating_sub(1)
+    }
+
+    /// At the last step of a walkthrough that has not reached the end of
+    /// the code: the lines its next part would cover.
+    pub fn walk_more(&self) -> Option<(u32, u32)> {
+        let (walk, shown) = (self.walk.as_ref()?, self.shown.as_ref()?);
+        let last = Self::last_shown(shown);
+        if walk.more_asked || walk.done || walk.at + 1 != walk.steps.len() || walk.asked_to >= last {
+            return None;
+        }
+        let from = walk.steps.last()?.to + 1;
+        (from <= last).then(|| (from, (from + recon_ai::cards::WALK_LINES as u32 - 1).min(last)))
+    }
+
+    pub fn walk_more_asked(&mut self) {
+        if let Some(walk) = &mut self.walk {
+            walk.more_asked = true;
+        }
+    }
+
+    /// At the last step of a walkthrough that has no more of this code to
+    /// cover: the stop of the path it can go on to.
+    pub fn walk_next(&self) -> Option<&SharedString> {
+        let (walk, shown) = (self.walk.as_ref()?, self.shown.as_ref()?);
+        if walk.at + 1 != walk.steps.len() || walk.more_asked || self.walk_more().is_some() {
+            return None;
+        }
+        shown.next.as_ref()
+    }
+
+    /// Adds the next part of a walkthrough and moves on to it.
+    pub fn extend_walk(&mut self, steps: &[Step], asked_to: u32, now: Instant) {
+        let Some(walk) = &mut self.walk else { return };
+        walk.steps.extend_from_slice(steps);
+        walk.notes.clear();
+        walk.more_asked = false;
+        walk.asked_to = walk.asked_to.max(asked_to);
+        self.walk_step(true, now);
     }
 
     pub fn walking(&self) -> bool {
         self.walk.is_some()
     }
 
-    /// Begins walking through the code that is open.
-    pub fn start_walk(&mut self, steps: Vec<Step>) {
+    /// Begins walking through the code that is open. `asked_to` is the
+    /// last line the steps were asked to cover.
+    pub fn start_walk(&mut self, steps: Vec<Step>, asked_to: u32) {
         self.asking = false;
         let (Some(shown), Some(first)) = (&self.shown, steps.first()) else { return };
         let (top, height) = Self::band(shown.start, first);
-        self.walk = Some(Walk { steps, at: 0, top: Tween::fixed(top), height: Tween::fixed(height), notes: Vec::new(), notes_w: 0.0, follow: true });
+        self.walk = Some(Walk {
+            steps,
+            at: 0,
+            top: Tween::fixed(top),
+            height: Tween::fixed(height),
+            notes: Vec::new(),
+            notes_w: 0.0,
+            follow: true,
+            asked_to,
+            more_asked: false,
+            done: false,
+        });
     }
 
     pub fn end_walk(&mut self) {
@@ -188,8 +268,8 @@ impl Drawer {
         let Some(step) = walk.steps.get(to) else { return false };
         walk.at = to;
         let (top, height) = Self::band(shown.start, step);
-        walk.top.retarget(top, GLIDE, now);
-        walk.height.retarget(height, GLIDE, now);
+        walk.top.retarget(top, crate::geom::moving(GLIDE), now);
+        walk.height.retarget(height, crate::geom::moving(GLIDE), now);
         walk.follow = true;
         true
     }
@@ -285,7 +365,7 @@ impl Drawer {
             let on = top - self.scroll.target() + 12.0;
             let fits = on >= code.h * 0.06 && on + height <= code.h * 0.86;
             if !fits {
-                self.scroll.retarget((top - code.h * 0.2).clamp(0.0, most), GLIDE, now);
+                self.scroll.retarget((top - code.h * 0.2).clamp(0.0, most), crate::geom::moving(GLIDE), now);
             }
         }
         let scroll = self.scroll.value(now).clamp(0.0, most);
@@ -293,6 +373,9 @@ impl Drawer {
         let mask = |r: &Rect| ContentMask { bounds: Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) } };
         let mut hits: Vec<(Rect, DrawerHit)> = Vec::new();
         let (walking, asking) = (self.walk.is_some(), self.asking);
+        // What the last step of the walkthrough can go on to: more of this code, or the next stop of a path.
+        let more = self.walk_more();
+        let next = self.walk_next().cloned();
         window.with_content_mask(Some(mask(rect)), |window| {
             fill(window, &whole, col(RAIL, 1.0));
             fill(window, &Rect { x: rect.x, y: rect.y, w: 1.0, h: rect.h }, col(BOX_BORDER, 1.0));
@@ -368,7 +451,17 @@ impl Drawer {
                     None => (col(TEXT_FAINT, 0.9), 0.86),
                 };
                 pen.text(&label, Face::Code, code_x - 18.0 - w, y, CODE_SIZE, faint, window, cx);
-                pen.text(line, Face::Code, code_x, y, CODE_SIZE, col(TEXT, bright), window, cx);
+                match self.tones.get(n) {
+                    Some(spans) => {
+                        // The colours are a little brighter than plain text is drawn, so that they tell.
+                        let runs: Vec<(usize, gpui::Hsla)> =
+                            spans.iter().map(|&(len, tone)| (len, col(syntax(tone), if tone == crate::syntax::Tone::Plain { bright } else { (bright * 1.08).min(1.0) }))).collect();
+                        pen.runs(line, Face::Code, code_x, y, CODE_SIZE, &runs, window, cx);
+                    }
+                    None => {
+                        pen.text(line, Face::Code, code_x, y, CODE_SIZE, col(TEXT, bright), window, cx);
+                    }
+                }
             }
             if shown.cut > 0 {
                 let y = code.y + 12.0 + shown.lines.len() as f32 * LINE_H - scroll + 4.0;
@@ -394,7 +487,8 @@ impl Drawer {
                 pen.text(&head, Face::Strong, x, under.y + 14.0, 12.0, col(ACCENT, 0.95), window, cx);
                 // Back and forward, for the mouse.
                 let (bx, by) = (under.x + full - 74.0, under.y + 9.0);
-                for (n, (mark, hit, live)) in [("\u{2039}", DrawerHit::Back, walk.at > 0), ("\u{203a}", DrawerHit::Forward, walk.at + 1 < walk.steps.len())].into_iter().enumerate() {
+                let onward = walk.at + 1 < walk.steps.len() || more.is_some() || next.is_some();
+                for (n, (mark, hit, live)) in [("\u{2039}", DrawerHit::Back, walk.at > 0), ("\u{203a}", DrawerHit::Forward, onward)].into_iter().enumerate() {
                     let x = bx + n as f32 * 28.0;
                     pen.text(&mark.into(), Face::Plain, x + 8.0, by, 17.0, col(if live { TEXT } else { TEXT_FAINT }, if live { 0.9 } else { 0.5 }), window, cx);
                     if live {
@@ -405,7 +499,13 @@ impl Drawer {
                     pen.text(line, Face::Plain, x, under.y + 40.0 + n as f32 * NOTE_LINE, NOTE_SIZE, col(TEXT, 0.93), window, cx);
                 }
                 let stops_short = walk.at + 1 == walk.steps.len() && step.to + 3 < last_line;
-                let hint: SharedString = if stops_short {
+                let hint: SharedString = if walk.more_asked {
+                    "Writing the next part\u{2026}".into()
+                } else if let Some((from, _)) = more {
+                    format!("\u{2192} goes on from line {from}, of {last_line}  \u{b7}  esc ends the walkthrough").into()
+                } else if let Some(next) = &next {
+                    pen.fit(&format!("\u{2192} goes on to {next}, the next step of the path  \u{b7}  esc ends"), Face::Plain, 11.0, full - 44.0, window)
+                } else if stops_short {
                     format!("The walkthrough stops here; the code runs on to line {last_line}").into()
                 } else {
                     "\u{2190} \u{2192} step  \u{b7}  esc ends the walkthrough".into()

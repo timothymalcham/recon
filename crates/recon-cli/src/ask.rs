@@ -38,7 +38,7 @@ fn session(root: &Path, db: &Path, common: &Common) -> Result<Session> {
 /// Waits for one request to finish, printing as it goes. Returns the answer.
 fn run(session: &Session, id: u64, kind: Kind, common: &Common) -> Result<String> {
     let started = Instant::now();
-    session.ask(Ask { id, kind, effort: common.effort.clone(), allowance: common.allowance });
+    session.ask(Ask { id, kind, effort: common.effort.clone(), allowance: common.allowance, kept_only: false });
     let mut requests: Vec<Usage> = Vec::new();
     let mut lookups: Vec<String> = Vec::new();
     loop {
@@ -50,7 +50,7 @@ fn run(session: &Session, id: u64, kind: Kind, common: &Common) -> Result<String
             Event::Show { places, .. } => {
                 lookups.push(format!("show {}", places.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" > ")));
             }
-            Event::Begin { .. } | Event::Delta { .. } => {}
+            Event::Begin { .. } | Event::Delta { .. } | Event::Start { .. } | Event::Domains { .. } | Event::Absent { .. } => {}
             Event::Failed { why, .. } => bail!("{why}"),
             Event::Done { text, sent, from_cache, .. } => {
                 if common.sent {
@@ -169,21 +169,60 @@ pub fn narrate(root: &Path, db: &Path, start: &str, which: usize, common: &Commo
 }
 
 /// Walks through one function, or the top of a file, a few lines at a time.
-pub fn walk(root: &Path, db: &Path, what: &str, common: &Common) -> Result<()> {
+pub fn walk(root: &Path, db: &Path, what: &str, from: u32, common: &Common) -> Result<()> {
     let root = root.canonicalize()?;
     let store = Store::open_reader(db)?;
     let place = query::place(&store, what)?;
     let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let (prompt, (first, last)) = recon_ai::cards::walk_prompt(&store, &root, &repo, &place)?;
+    let (prompt, (first, last)) = recon_ai::cards::walk_prompt(&store, &root, &repo, &place, from)?;
     drop(store);
     if common.dry {
         dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &prompt)]);
         return Ok(());
     }
     let session = session(&root, db, common)?;
-    let text = run(&session, 1, Kind::Walk { place }, common)?;
+    let text = run(&session, 1, Kind::Walk { place, from }, common)?;
     let steps = recon_ai::cards::parse_walk(&text, first, last);
     let covered: u32 = steps.iter().map(|s| s.to + 1 - s.from).sum();
     println!("-- {} steps covering {covered} of {} lines ({first} to {last})", steps.len(), last + 1 - first);
+    Ok(())
+}
+
+/// Suggests where someone new to the repository should start.
+pub fn start(root: &Path, db: &Path, common: &Common) -> Result<()> {
+    let root = root.canonicalize()?;
+    let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (prompt, spots) = recon_ai::cards::start_prompt(&Store::open_reader(db)?, &repo)?;
+    if common.dry {
+        dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &prompt)]);
+        return Ok(());
+    }
+    let session = session(&root, db, common)?;
+    let text = run(&session, 1, Kind::Start, common)?;
+    let found = recon_ai::cards::parse_start(&text, &spots);
+    println!("-- read as: about {} characters, {} places", found.about.len(), found.leads.len());
+    for lead in &found.leads {
+        println!("   {} {}  {}", if lead.spot.entry { "starts at" } else { "part" }, lead.spot.name, lead.spot.path);
+    }
+    Ok(())
+}
+
+/// Groups the map's parts into domains.
+pub fn domains(root: &Path, db: &Path, common: &Common) -> Result<()> {
+    let root = root.canonicalize()?;
+    let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (prompt, parts) = recon_ai::cards::domains_prompt(&Store::open_reader(db)?, &repo)?;
+    if common.dry {
+        dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &prompt)]);
+        return Ok(());
+    }
+    let session = session(&root, db, common)?;
+    let text = run(&session, 1, Kind::Domains, common)?;
+    let found = recon_ai::cards::parse_domains(&text, &parts);
+    let placed: usize = found.iter().map(|d| d.parts.len()).sum();
+    println!("-- read as: {} domains holding {placed} of {} parts", found.len(), parts.len());
+    for d in &found {
+        println!("   {}: {}", d.name, d.parts.join(", "));
+    }
     Ok(())
 }

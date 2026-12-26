@@ -24,6 +24,18 @@
 //! in the drawer as a citation would. Set `RECON_FAKE_AI` to answer
 //! from a fixed text instead of starting Codex.
 //!
+//! `theme:<light|dark|system>` and `motion:<reduced|full|system>` set what
+//! the Settings panel sets, without writing the settings file, and
+//! `settings` puts the panel up or takes it down.
+//!
+//! `find:<text>` types into the rail's box (`key:enter` takes the first
+//! thing found, `key:escape` clears it) and `paths` lists the paths from the
+//! function selected on the map.
+//!
+//! For the model's part of the rail: `suggest:start` and `suggest:domains`
+//! ask for them, `lead:<n>` follows the nth place "Start here" suggests and
+//! `domain:<n>` lights the nth domain on the map (`domain:0` puts it away).
+//!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
 //! `type` call the view directly and skip both.
@@ -229,6 +241,40 @@ impl Script {
                 "walk" => {
                     view.walk();
                     self.wait_until = pause(200);
+                }
+                "theme" | "motion" => {
+                    let choice = match arg {
+                        "light" | "reduced" => crate::settings::Choice::On,
+                        "dark" | "full" => crate::settings::Choice::Off,
+                        _ => crate::settings::Choice::System,
+                    };
+                    if verb == "theme" { view.set_theme(choice) } else { view.set_motion(choice) }
+                    self.wait_until = pause(200);
+                }
+                "settings" => {
+                    view.toggle_settings();
+                    self.wait_until = pause(200);
+                }
+                "find" => {
+                    view.find();
+                    view.guide_find(arg);
+                    self.wait_until = pause(200);
+                }
+                "paths" => {
+                    view.paths_from_selected();
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "suggest" => {
+                    view.suggest(arg != "domains");
+                    self.wait_until = pause(200);
+                }
+                "lead" => {
+                    view.follow_lead(arg.parse::<usize>().unwrap_or(1).saturating_sub(1));
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "domain" => {
+                    view.choose_domain(arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1)));
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
                 }
                 "goto" => {
                     let (path, line) = arg.rsplit_once(':').map(|(p, l)| (p, l.parse().unwrap_or(0))).unwrap_or((arg, 0));

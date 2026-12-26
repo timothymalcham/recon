@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use recon_core::atlas::{Atlas, NodeKind};
+use recon_core::project::EntryKind;
 use recon_core::query::{self, Flow, Place};
 use recon_core::store::Store;
 use serde_json::{Value, json};
@@ -18,12 +20,19 @@ const PROMPT_VERSION: &str = "1";
 /// The most lines of one function a walkthrough is given. Longer ones are
 /// walked as far as this and the reader is told where it stopped.
 pub const WALK_LINES: usize = 400;
+/// A walkthrough of something longer goes on in further parts, this far into it at most.
+pub const WALK_REACH: usize = 2400;
 const WALK_MAX_STEPS: usize = 14;
 const CARD_OUTLINE_TOKENS: usize = 350;
 const CARD_SOURCE_LINES: usize = 30;
 const CARD_NEIGHBORS: usize = 6;
 const CARD_CHILDREN: usize = 14;
 const LINE_CHARS: usize = 160;
+/// How many boxes of the map the model is asked to group into domains, and
+/// how many it is offered as places to start.
+pub const DOMAIN_PARTS: usize = 40;
+const START_PARTS: usize = 20;
+const START_ENTRIES: usize = 12;
 
 /// The half-open range of paths under a directory, for `path >= ?1 AND path < ?2`.
 fn under(dir: &str) -> (String, String) {
@@ -145,24 +154,34 @@ pub struct Step {
 }
 
 /// The message asking for a walk through one function, or the top of a file,
-/// with the lines it covers.
-pub fn walk_prompt(store: &Store, root: &Path, repo: &str, place: &Place) -> Result<(String, (u32, u32))> {
+/// with the lines it covers. A walkthrough is of [`WALK_LINES`] lines at a
+/// time: `from` is the line a later part goes on from, or 0 for the first.
+pub fn walk_prompt(store: &Store, root: &Path, repo: &str, place: &Place, from: u32) -> Result<(String, (u32, u32))> {
     let file = place.file.ok_or_else(|| anyhow::anyhow!("{} is a directory: a walkthrough is of one function or file", place.path))?;
-    let src = query::source(store, root, file, place.sym, WALK_LINES)?;
+    let src = query::source(store, root, file, place.sym, WALK_REACH)?;
     if src.lines.is_empty() {
         anyhow::bail!("{} has no lines to walk through", place.path);
     }
-    let (first, last) = (src.start, src.start + src.lines.len() as u32 - 1);
+    let skip = from.saturating_sub(src.start) as usize;
+    if skip >= src.lines.len() {
+        anyhow::bail!("{} has no line {from} for a walkthrough to go on from", place.path);
+    }
+    let lines = &src.lines[skip..(skip + WALK_LINES).min(src.lines.len())];
+    let (first, end) = (src.start + skip as u32, src.start + src.lines.len() as u32 - 1 + src.cut);
+    let last = first + lines.len() as u32 - 1;
     let what = if place.sym.is_some() { format!("`{}` in {}", place.name, place.path) } else { format!("The file {}", place.path) };
     let mut out = format!("{what}, in the repository {repo}, lines {first} to {last}");
-    if src.cut > 0 {
-        out.push_str(&format!(" of {}", last + src.cut));
+    if last < end {
+        out.push_str(&format!(" of {end}"));
+    }
+    if skip > 0 {
+        out.push_str(&format!(" (it starts on line {}; the reader has been walked through the lines before {first})", src.start));
     }
     out.push_str(":\n\n");
-    for (i, line) in src.lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         out.push_str(&format!("{:>6}  {}\n", first + i as u32, clip(line, LINE_CHARS)));
     }
-    let most = (src.lines.len() / 5).clamp(2, WALK_MAX_STEPS);
+    let most = (lines.len() / 5).clamp(2, WALK_MAX_STEPS);
     out.push_str(&format!(
         "\nWalk a reader through this code in the order it is written. Divide it into steps: each step is a run of \
 consecutive lines that do one thing, and together the steps go from line {first} to line {last} without overlapping. \
@@ -219,6 +238,297 @@ pub fn parse_walk(text: &str, first: u32, last: u32) -> Vec<Step> {
 
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}\u{2026}", s.chars().take(max).collect::<String>()) }
+}
+
+fn short(n: u64) -> String {
+    if n >= 10_000 { format!("{}k", n / 1000) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
+}
+
+/// One box of the map, as the model is told of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub path: String,
+    pub kind: &'static str,
+    pub files: u32,
+    pub loc: u64,
+    /// The largest things inside it, by name.
+    pub holds: Vec<String>,
+    /// The other parts it uses most, by path.
+    pub uses: Vec<String>,
+}
+
+impl Part {
+    fn line(&self) -> String {
+        let mut out = format!("{}  {}  {} files  {} lines", self.path, self.kind, self.files, short(self.loc));
+        if !self.holds.is_empty() {
+            out.push_str(&format!("  holds {}", self.holds.join(", ")));
+        }
+        if !self.uses.is_empty() {
+            out.push_str(&format!("  uses {}", self.uses.join(", ")));
+        }
+        out
+    }
+}
+
+/// The map cut into at most `most` parts: the top-level boxes, with any box
+/// that holds a tenth of the code and is itself divided replaced by what it
+/// holds. When that makes more than `most`, the smallest are let go. Test
+/// code and scraps (under a three-hundredth of the code) are left out.
+pub fn parts(store: &Store, most: usize) -> Result<Vec<Part>> {
+    let atlas = Atlas::load(store)?;
+    let node = |n: u32| &atlas.nodes[n as usize];
+    let live = |n: u32| !node(n).tests;
+    let total: u64 = atlas.root().children.iter().filter(|&&c| live(c)).map(|&c| node(c).loc).sum::<u64>().max(1);
+    let mut chosen: Vec<u32> = atlas.root().children.iter().copied().filter(|&c| live(c)).collect();
+    let trim = |chosen: &mut Vec<u32>| {
+        chosen.retain(|&n| node(n).loc * 300 >= total);
+        chosen.sort_by_key(|&n| (std::cmp::Reverse(node(n).loc), n));
+        chosen.truncate(most);
+    };
+    trim(&mut chosen);
+    loop {
+        // A box is divided when a second box inside it holds a tenth of it:
+        // a crate that is `src` and one example is not.
+        let divided = |n: u32| {
+            let mut boxes: Vec<u64> = node(n).children.iter().filter(|&&c| live(c) && node(c).kind != NodeKind::File).map(|&c| node(c).loc).collect();
+            boxes.sort_unstable_by_key(|&loc| std::cmp::Reverse(loc));
+            // A box that is most of the repository is looked into even
+            // when it is one box in another (`src`, then `src/vs`).
+            let most_of_it = node(n).loc * 10 >= total * 4 && !boxes.is_empty();
+            most_of_it || boxes.get(1).is_some_and(|&second| second * 10 >= node(n).loc)
+        };
+        let pick = chosen.iter().copied().filter(|&n| node(n).kind != NodeKind::File && node(n).loc * 10 >= total && divided(n)).max_by_key(|&n| (node(n).loc, std::cmp::Reverse(n)));
+        let Some(n) = pick else { break };
+        chosen.retain(|&c| c != n);
+        chosen.extend(node(n).children.iter().copied().filter(|&c| live(c)));
+        trim(&mut chosen);
+    }
+    chosen.sort_by(|&a, &b| node(a).path.cmp(&node(b).path));
+
+    // Every node stands for the part it is inside, so that what the files
+    // use sums to what the parts use.
+    let mut stands = vec![0u32; atlas.nodes.len()];
+    for i in 1..atlas.nodes.len() {
+        let parent = atlas.nodes[i].parent.unwrap_or(0) as usize;
+        stands[i] = if chosen.contains(&(i as u32)) { i as u32 } else { stands[parent] };
+    }
+    let links = atlas.lift(&stands);
+    Ok(chosen
+        .iter()
+        .map(|&n| {
+            let it = node(n);
+            let kind = match it.kind {
+                NodeKind::Package(k) => k.label(),
+                NodeKind::File => "file",
+                NodeKind::Dir | NodeKind::Root => "dir",
+            };
+            let holds = it.children.iter().filter(|&&c| live(c)).take(6).map(|&c| node(c).name.clone()).collect();
+            let mut uses: Vec<(u64, &str)> =
+                links.iter().filter(|l| l.from == n && l.to != n && l.to != 0 && l.weight > 0).map(|l| (l.weight, node(l.to).path.as_str())).collect();
+            uses.sort_by_key(|u| (std::cmp::Reverse(u.0), u.1));
+            Part { path: it.path.clone(), kind, files: it.files, loc: it.loc, holds, uses: uses.iter().take(2).map(|u| u.1.to_string()).collect() }
+        })
+        .collect())
+}
+
+/// Somewhere a newcomer could be sent first: a place the program starts, or
+/// a part of the map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+    pub entry: bool,
+    pub name: String,
+    pub path: String,
+    pub line: u32,
+}
+
+/// One of the places suggested, with why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lead {
+    pub spot: Spot,
+    pub why: String,
+}
+
+/// What "Start here" shows: what the repository is, and where to look first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Suggested {
+    pub about: String,
+    pub leads: Vec<Lead>,
+}
+
+/// An area of responsibility the model proposed, and the parts of the map in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Domain {
+    pub name: String,
+    pub about: String,
+    pub parts: Vec<String>,
+}
+
+/// The message asking where someone new should start, and the places it
+/// numbers, in that order.
+pub fn start_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Spot>)> {
+    let aside = ["script", "bench", "example", "tool", "doc", "fuzz", "test", "xtask"];
+    let mut entries = query::entries(store)?;
+    entries.sort_by_key(|e| {
+        let path = e.path.to_ascii_lowercase();
+        let named = e.name.eq_ignore_ascii_case(repo) || e.name.rsplit(['/', '-', '_']).next().is_some_and(|n| n.eq_ignore_ascii_case(repo));
+        (e.kind == EntryKind::Library, aside.iter().any(|a| path.contains(a)), !named)
+    });
+    // Helper scripts and examples are places a program starts, but seldom
+    // where to start reading: a few are listed when there is anything else.
+    let is_aside = |e: &query::EntryPoint| aside.iter().any(|a| e.path.to_ascii_lowercase().contains(a));
+    let main = entries.iter().filter(|e| !is_aside(e)).count();
+    let before = entries.len();
+    let mut asides = 0;
+    entries.retain(|e| {
+        if !is_aside(e) || main == 0 {
+            return true;
+        }
+        asides += 1;
+        asides <= 3
+    });
+    entries.truncate(START_ENTRIES);
+    let left_out = before - entries.len();
+    let mut spots: Vec<Spot> = Vec::new();
+    let mut out = format!("The repository {repo}.\n");
+    if !entries.is_empty() {
+        out.push_str("\nWhere a program starts or a library is entered:\n");
+    }
+    for e in &entries {
+        spots.push(Spot { entry: true, name: e.name.clone(), path: e.path.clone(), line: e.line });
+        let place = if e.line > 1 { format!("{}:{}", e.path, e.line) } else { e.path.clone() };
+        out.push_str(&format!("{:>3}. {}  {}  {place}", spots.len(), e.name, e.kind.label()));
+        if e.kind != EntryKind::Library {
+            let start = match e.sym {
+                Some(sym) => query::Start::Function(sym),
+                None => query::Start::File(e.file),
+            };
+            let flows = query::flows(store, start, 24).unwrap_or_default();
+            // What it reaches, by kind, with the first two libraries of each.
+            let mut reached: Vec<(&str, Vec<&str>)> = Vec::new();
+            for (kind, lib, _) in flows.iter().flat_map(|f| &f.boundaries) {
+                let at = match reached.iter().position(|r| r.0 == kind.label()) {
+                    Some(at) => at,
+                    None => {
+                        reached.push((kind.label(), Vec::new()));
+                        reached.len() - 1
+                    }
+                };
+                if !reached[at].1.contains(&lib.as_str()) && reached[at].1.len() < 2 {
+                    reached[at].1.push(lib);
+                }
+            }
+            if !reached.is_empty() {
+                let said: Vec<String> = reached.iter().map(|(kind, libs)| format!("{kind} ({})", libs.join(", "))).collect();
+                out.push_str(&format!("  paths from it reach the {}", said.join(", ")));
+            }
+        }
+        out.push('\n');
+    }
+    if left_out > 0 {
+        out.push_str(&format!("     (+{left_out} more)\n"));
+    }
+    out.push_str("\nIts parts:\n");
+    for part in parts(store, START_PARTS)? {
+        spots.push(Spot { entry: false, name: part.path.rsplit('/').next().unwrap_or(&part.path).to_string(), path: part.path.clone(), line: 0 });
+        out.push_str(&format!("{:>3}. {}\n", spots.len(), part.line()));
+    }
+    out.push_str(
+        "\nA developer is opening this repository for the first time. Reply with one line that starts \"About: \" and says \
+in two sentences what the repository is and how its code is laid out. Then pick three to five of the numbered places \
+above, the ones to read first, in reading order, and write one line for each as \"N: text\", where text is one sentence \
+on what to look for there. Prefer a place where the program starts when one shows the main work, and follow it with the \
+parts that work passes through. Nothing else.\n",
+    );
+    Ok((out, spots))
+}
+
+/// Reads the reply to `start_prompt`. A line that names no known place is left out.
+pub fn parse_start(text: &str, spots: &[Spot]) -> Suggested {
+    let mut out = Suggested::default();
+    // What a line that does not start a new item adds to.
+    let mut into: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', ' ']).trim_end_matches('*');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("about:") {
+            out.about = trimmed[6..].trim().trim_start_matches('*').trim().to_string();
+            into = None;
+            continue;
+        }
+        let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+        let rest = &trimmed[digits..];
+        let numbered = digits > 0 && rest.starts_with([':', '.', ')']);
+        match (numbered, trimmed[..digits].parse::<usize>()) {
+            (true, Ok(n)) => {
+                into = None;
+                let Some(spot) = n.checked_sub(1).and_then(|i| spots.get(i)) else { continue };
+                let why = rest[1..].trim().trim_start_matches('*').trim().to_string();
+                if out.leads.len() < 6 && !why.is_empty() && !out.leads.iter().any(|l| l.spot == *spot) {
+                    out.leads.push(Lead { spot: spot.clone(), why });
+                    into = Some(out.leads.len() - 1);
+                }
+            }
+            _ => match into {
+                Some(i) => {
+                    out.leads[i].why.push(' ');
+                    out.leads[i].why.push_str(trimmed);
+                }
+                None if out.leads.is_empty() && !out.about.is_empty() => {
+                    out.about.push(' ');
+                    out.about.push_str(trimmed);
+                }
+                None => {}
+            },
+        }
+    }
+    out
+}
+
+/// The message asking for the map's parts to be grouped into domains, and
+/// the parts it numbers.
+pub fn domains_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Part>)> {
+    let parts = parts(store, DOMAIN_PARTS)?;
+    let mut out = format!("The parts of the repository {repo}:\n\n");
+    for (i, part) in parts.iter().enumerate() {
+        out.push_str(&format!("{:>3}. {}\n", i + 1, part.line()));
+    }
+    out.push_str(
+        "\nGroup these parts into four to eight domains: the areas of responsibility a developer on the project would \
+name, such as \"Search\", \"Output\" or \"Configuration\". Every part goes in exactly one domain, and a domain may hold \
+a single part. Name each domain in one to three words for what the code does; do not just repeat a folder's name \
+where a plainer word exists. Reply with one line per domain, the most central first, as \"Name | numbers separated by \
+spaces | one sentence on what the area is responsible for\", and nothing else.\n",
+    );
+    Ok((out, parts))
+}
+
+/// Reads the reply to `domains_prompt`. A part goes to the first domain that
+/// claims it; a domain left with no parts is dropped.
+pub fn parse_domains(text: &str, parts: &[Part]) -> Vec<Domain> {
+    let mut taken = vec![false; parts.len()];
+    let mut out: Vec<Domain> = Vec::new();
+    for line in text.lines() {
+        let mut cells = line.split('|').map(|c| c.trim().trim_matches(['*', '`']).trim());
+        let (Some(name), Some(numbers), Some(about)) = (cells.next(), cells.next(), cells.next()) else { continue };
+        // "1. Search" and "- Search" are the name with a mark before it.
+        let name = name.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | ' ')).trim_matches(['*', '`']).trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            continue;
+        }
+        let mut mine: Vec<String> = Vec::new();
+        for n in numbers.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()) {
+            if let Some(i) = n.checked_sub(1).filter(|&i| i < parts.len() && !taken[i]) {
+                taken[i] = true;
+                mine.push(parts[i].path.clone());
+            }
+        }
+        if !mine.is_empty() {
+            out.push(Domain { name: name.to_string(), about: about.to_string(), parts: mine });
+        }
+    }
+    out
 }
 
 /// Splits a tour's reply into one text per stop. A stop the model left out
@@ -334,6 +644,30 @@ mod tests {
         assert_eq!(got[2].note, "Builds the walker from them.");
         assert!(got[3].note.ends_with("No range here."));
         assert!(parse_walk("Sorry, I cannot.", 1, 9).is_empty());
+    }
+
+    #[test]
+    fn a_start_reply_is_read_by_number() {
+        let spot = |entry: bool, name: &str| Spot { entry, name: name.to_string(), path: format!("src/{name}"), line: 1 };
+        let spots = vec![spot(true, "rg"), spot(false, "core"), spot(false, "ignore")];
+        let reply = "About: A line-oriented search tool.\nIts crates each do one job.\n\n1: Start at main.\n3. The walker\n   skips ignored files.\n**2:** Flags.\n9: Nowhere.\n1: Again.";
+        let got = parse_start(reply, &spots);
+        assert_eq!(got.about, "A line-oriented search tool. Its crates each do one job.");
+        let names: Vec<&str> = got.leads.iter().map(|l| l.spot.name.as_str()).collect();
+        assert_eq!(names, ["rg", "ignore", "core"]);
+        assert_eq!(got.leads[1].why, "The walker skips ignored files.");
+        assert!(parse_start("I cannot say.", &spots).leads.is_empty());
+    }
+
+    #[test]
+    fn a_domains_reply_gives_each_part_to_one_domain() {
+        let part = |path: &str| Part { path: path.to_string(), kind: "dir", files: 1, loc: 10, holds: Vec::new(), uses: Vec::new() };
+        let parts = vec![part("a"), part("b"), part("c"), part("d")];
+        let reply = "Search | 1 3 | Finds matches.\n- **Output** | 2, 3, 9 | Prints them.\nNothing | 1 | Already taken.\nnot a domain\n4. Setup | 4 | Reads flags.";
+        let got = parse_domains(reply, &parts);
+        let shape: Vec<(&str, Vec<&str>)> = got.iter().map(|d| (d.name.as_str(), d.parts.iter().map(String::as_str).collect())).collect();
+        assert_eq!(shape, [("Search", vec!["a", "c"]), ("Output", vec!["b"]), ("Setup", vec!["d"])]);
+        assert_eq!(got[1].about, "Prints them.");
     }
 
     #[test]

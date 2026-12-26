@@ -4407,6 +4407,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "objc2 0.6.5",
  "recon-ai",
  "recon-core",
  "serde_json",

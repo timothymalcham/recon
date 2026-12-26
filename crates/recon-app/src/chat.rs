@@ -193,7 +193,12 @@ pub struct Chat {
     pub suggestions: Vec<SharedString>,
     next_ask: u64,
     last_tick: Instant,
+    /// How many of the messages, from the first, are from an earlier launch.
+    restored: usize,
 }
+
+/// How many messages of a conversation are kept between launches.
+const KEPT: usize = 60;
 
 impl Default for Chat {
     fn default() -> Self {
@@ -214,6 +219,7 @@ impl Default for Chat {
             suggestions: Vec::new(),
             next_ask: 1,
             last_tick: Instant::now(),
+            restored: 0,
         }
     }
 }
@@ -236,7 +242,7 @@ impl Chat {
 
     pub fn set_open(&mut self, open: bool, now: Instant) {
         if self.is_open() != open {
-            self.open.retarget(if open { 1.0 } else { 0.0 }, SLIDE, now);
+            self.open.retarget(if open { 1.0 } else { 0.0 }, crate::geom::moving(SLIDE), now);
         }
         if !open {
             self.typing = false;
@@ -308,6 +314,74 @@ impl Chat {
         self.push(Who::Recon, title, String::new(), State::Waiting)
     }
 
+    /// The conversation as it is kept between launches: what was asked and
+    /// what was answered, with what each answer cost. What was sent for
+    /// each is not kept; it can be long, and it was shown at the time.
+    pub fn kept(&self) -> serde_json::Value {
+        let settled: Vec<&Msg> = self.msgs.iter().filter(|m| matches!(m.state, State::Done | State::Stopped) && !m.text.trim().is_empty()).collect();
+        let msgs: Vec<serde_json::Value> = settled[settled.len().saturating_sub(KEPT)..]
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "you": m.who == Who::You,
+                    "title": m.title.to_string(),
+                    "text": m.text,
+                    "stopped": m.state == State::Stopped,
+                    "steps": m.steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    "usage": [m.usage.input, m.usage.cached, m.usage.output, m.usage.requests as i64],
+                    "from_cache": m.from_cache,
+                })
+            })
+            .collect();
+        serde_json::json!({ "version": 1, "messages": msgs })
+    }
+
+    /// Puts back a conversation kept by [`Chat::kept`]. Returns how many
+    /// messages came back.
+    pub fn restore(&mut self, v: &serde_json::Value) -> usize {
+        if v["version"] != 1 {
+            return 0;
+        }
+        let Some(msgs) = v["messages"].as_array() else { return 0 };
+        for m in msgs {
+            let text = m["text"].as_str().unwrap_or("").to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let who = if m["you"].as_bool().unwrap_or(false) { Who::You } else { Who::Recon };
+            let state = if m["stopped"].as_bool().unwrap_or(false) { State::Stopped } else { State::Done };
+            self.push(who, m["title"].as_str().unwrap_or(""), text, state);
+            let msg = self.msgs.last_mut().expect("just pushed");
+            msg.steps = m["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).map(|s| s.to_string().into()).collect()).unwrap_or_default();
+            let n = |i: usize| m["usage"][i].as_i64().unwrap_or(0);
+            msg.usage = Usage { input: n(0), cached: n(1), output: n(2), requests: n(3) as u32 };
+            msg.from_cache = m["from_cache"].as_bool().unwrap_or(false);
+            // Written out already, the last time.
+            msg.reveal = msg.text.chars().count() as f32;
+        }
+        self.restored = self.msgs.len();
+        self.restored
+    }
+
+    /// The questions asked and their answers, oldest first: what a new
+    /// thread's recap is made from.
+    pub fn turns(&self) -> Vec<recon_ai::Turn> {
+        let mut out = Vec::new();
+        let mut question: Option<&str> = None;
+        for m in &self.msgs {
+            match m.who {
+                Who::You => question = Some(&m.text),
+                Who::Recon if m.title.is_empty() && matches!(m.state, State::Done | State::Stopped) => {
+                    if let Some(q) = question.take() {
+                        out.push(recon_ai::Turn { question: q.to_string(), answer: m.text.clone() });
+                    }
+                }
+                Who::Recon => {}
+            }
+        }
+        out
+    }
+
     /// Says something in the column without asking anything.
     pub fn say(&mut self, text: &str) {
         self.push(Who::Recon, "", text.to_string(), State::Failed);
@@ -315,6 +389,7 @@ impl Chat {
     }
 
     pub fn clear(&mut self) {
+        self.restored = 0;
         self.msgs.clear();
         self.scroll = 0.0;
         self.follow = true;
@@ -372,6 +447,8 @@ impl Chat {
                 m.laid = None;
                 return Some(at);
             }
+            // These are for the window, which reads them before passing the rest on.
+            Event::Start { .. } | Event::Domains { .. } | Event::Absent { .. } => {}
             Event::Failed { ask, why } => {
                 if let Some(m) = self.msg(ask) {
                     m.text = why;
@@ -563,6 +640,8 @@ impl Chat {
                         Tone::Cite => (Face::Plain, col(ACCENT, if over { 1.0 } else { 0.85 })),
                         Tone::Faint => (Face::Plain, col(TEXT_FAINT, 1.0)),
                     };
+                    // What was said before this launch is a step back from what is said now.
+                    let color = if n < self.restored { Hsla { a: color.a * 0.74, ..color } } else { color };
                     let size = match f.tone {
                         Tone::Code => SIZE - 1.0,
                         Tone::Faint => SMALL,
@@ -679,11 +758,12 @@ impl Chat {
     /// The column as text, for a script.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![format!(
-            "chat: open={} typing={} busy={} | {} messages | session {} in ({} cached) {} out over {} requests | model {}",
+            "chat: open={} typing={} busy={} | {} messages, {} from before | session {} in ({} cached) {} out over {} requests | model {}",
             self.is_open(),
             self.typing,
             self.busy(),
             self.msgs.len(),
+            self.restored,
             self.total.input,
             self.total.cached,
             self.total.output,

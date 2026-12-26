@@ -33,6 +33,23 @@ impl Rect {
     }
 }
 
+static REDUCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With reduced motion, nothing slides, flies or grows: it is where it is
+/// going at once. Fades still fade.
+pub fn set_reduced(on: bool) {
+    REDUCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn reduced() -> bool {
+    REDUCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How long something that moves takes to: no time at all with reduced motion.
+pub fn moving(dur: Duration) -> Duration {
+    if reduced() { Duration::ZERO } else { dur }
+}
+
 /// A scalar that eases from one value to another over a fixed duration.
 #[derive(Clone, Copy, Debug)]
 pub struct Tween {

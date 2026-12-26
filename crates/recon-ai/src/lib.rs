@@ -10,4 +10,5 @@ pub mod codex;
 pub mod session;
 pub mod tools;
 
+pub use broker::Turn;
 pub use session::{Ask, Event, Kind, Options, Sent, Session, Usage};

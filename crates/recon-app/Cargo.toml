@@ -28,3 +28,7 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"]
 anyhow = "1"
 serde_json = "1"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+
+# For one question GPUI does not ask for us: whether the system is set to reduce motion.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

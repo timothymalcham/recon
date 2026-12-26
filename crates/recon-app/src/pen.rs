@@ -54,6 +54,18 @@ impl Pen {
         width
     }
 
+    /// Draws one line in several colours: each run is a length in bytes and
+    /// its colour, and together they cover the line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn runs(&self, text: &SharedString, face: Face, x: f32, y: f32, size: f32, runs: &[(usize, Hsla)], window: &mut Window, cx: &mut App) {
+        if text.is_empty() || runs.iter().map(|r| r.0).sum::<usize>() != text.len() {
+            return;
+        }
+        let runs: Vec<TextRun> = runs.iter().map(|&(len, color)| self.run(len, face, color)).collect();
+        let line = window.text_system().shape_line(text.clone(), px(size), &runs, None);
+        let _ = line.paint(point(px(x), px(y)), px(size * 1.4), TextAlign::Left, None, window, cx);
+    }
+
     /// The text, or as much of it as fits in `room` followed by an ellipsis.
     pub fn fit(&self, text: &str, face: Face, size: f32, room: f32, window: &mut Window) -> SharedString {
         let whole: SharedString = text.to_string().into();

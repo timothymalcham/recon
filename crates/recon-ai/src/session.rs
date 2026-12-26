@@ -77,7 +77,12 @@ pub enum Kind {
     /// A line of narration for each stop of a path.
     Tour { flow: Flow },
     /// One function, or the top of a file, taken a few lines at a time.
-    Walk { place: Place },
+    /// `from` is the line a later part of a long one goes on from; 0 for the first part.
+    Walk { place: Place, from: u32 },
+    /// Where someone new to the repository should start.
+    Start,
+    /// The map's parts grouped into areas of responsibility.
+    Domains,
 }
 
 pub struct Ask {
@@ -91,6 +96,9 @@ pub struct Ask {
     /// this request has used that many, further lookups are refused and
     /// the model answers from what it has.
     pub allowance: Option<i64>,
+    /// Answer only if the result was kept from before, and send nothing
+    /// otherwise. For cards, tours, walkthroughs and the guide's two lists.
+    pub kept_only: bool,
 }
 
 /// Exactly what one request put in front of the model.
@@ -122,6 +130,12 @@ pub enum Event {
     /// One model request finished.
     Usage { ask: u64, usage: Usage },
     Done { ask: u64, text: String, sent: Sent, from_cache: bool, stopped: bool },
+    /// What a `Start` request came to, read from its reply. Follows `Done`.
+    Start { ask: u64, found: cards::Suggested },
+    /// What a `Domains` request came to. Follows `Done`.
+    Domains { ask: u64, found: Vec<cards::Domain> },
+    /// A request for a kept result only: there was none, and nothing was sent.
+    Absent { ask: u64 },
     Failed { ask: u64, why: String },
 }
 
@@ -129,6 +143,7 @@ enum Cmd {
     Ask(Ask),
     Stop,
     Forget,
+    Recall(Vec<Turn>),
 }
 
 pub struct Session {
@@ -159,6 +174,7 @@ impl Session {
             turns: Vec::new(),
             allowance: None,
             forget_pending: false,
+            stood_in: std::collections::HashMap::new(),
         };
         std::thread::Builder::new().name("recon-ai".into()).spawn(move || worker.run())?;
         Ok(Session { cmds, events })
@@ -177,6 +193,13 @@ impl Session {
     /// that is told nothing of this one.
     pub fn forget(&self) {
         let _ = self.cmds.send(Cmd::Forget);
+    }
+
+    /// Tells the session what was asked and answered before it started, so
+    /// that a follow-up to a conversation from an earlier launch has
+    /// something to follow.
+    pub fn recall(&self, turns: Vec<Turn>) {
+        let _ = self.cmds.send(Cmd::Recall(turns));
     }
 
     /// What has happened since the last call. Never waits.
@@ -219,6 +242,9 @@ struct Worker {
     allowance: Option<i64>,
     /// "New conversation" arrived while an answer was being written.
     forget_pending: bool,
+    /// What the stand-in has written, so that it too can say "kept". Never
+    /// saved: made-up text must not be found later as a real result.
+    stood_in: std::collections::HashMap<String, String>,
 }
 
 struct Answer {
@@ -237,6 +263,12 @@ impl Worker {
                     Ok(Cmd::Stop) => continue,
                     Ok(Cmd::Forget) => {
                         self.forget();
+                        continue;
+                    }
+                    Ok(Cmd::Recall(turns)) => {
+                        if self.turns.is_empty() {
+                            self.turns = turns;
+                        }
                         continue;
                     }
                     Err(_) => return,
@@ -285,17 +317,35 @@ impl Worker {
                 let store = Store::open_reader(&self.db)?;
                 let prompt = cards::card_prompt(&store, &self.root, &self.repo, &place)?;
                 drop(store);
-                self.narrate(ask.id, "card", prompt, ask.effort)
+                self.narrate(ask.id, "card", prompt, ask.effort, ask.kept_only).map(|_| ())
             }
             Kind::Tour { flow } => {
                 let prompt = cards::tour_prompt(&self.root, &self.repo, &flow);
-                self.narrate(ask.id, "tour", prompt, ask.effort)
+                self.narrate(ask.id, "tour", prompt, ask.effort, ask.kept_only).map(|_| ())
             }
-            Kind::Walk { place } => {
+            Kind::Walk { place, from } => {
                 let store = Store::open_reader(&self.db)?;
-                let (prompt, _) = cards::walk_prompt(&store, &self.root, &self.repo, &place)?;
+                let (prompt, _) = cards::walk_prompt(&store, &self.root, &self.repo, &place, from)?;
                 drop(store);
-                self.narrate(ask.id, "walk", prompt, ask.effort)
+                self.narrate(ask.id, "walk", prompt, ask.effort, ask.kept_only).map(|_| ())
+            }
+            Kind::Start => {
+                let store = Store::open_reader(&self.db)?;
+                let (prompt, spots) = cards::start_prompt(&store, &self.repo)?;
+                drop(store);
+                if let Some(text) = self.narrate(ask.id, "start", prompt, ask.effort, ask.kept_only)? {
+                    self.send(Event::Start { ask: ask.id, found: cards::parse_start(&text, &spots) });
+                }
+                Ok(())
+            }
+            Kind::Domains => {
+                let store = Store::open_reader(&self.db)?;
+                let (prompt, parts) = cards::domains_prompt(&store, &self.repo)?;
+                drop(store);
+                if let Some(text) = self.narrate(ask.id, "domains", prompt, ask.effort, ask.kept_only)? {
+                    self.send(Event::Domains { ask: ask.id, found: cards::parse_domains(&text, &parts) });
+                }
+                Ok(())
             }
         }
     }
@@ -408,8 +458,10 @@ impl Worker {
     }
 
     /// A card or a tour: one message with the facts in it, no tools, and the
-    /// result kept under a fingerprint of what was sent.
-    fn narrate(&mut self, ask: u64, kind: &str, prompt: String, effort: Option<String>) -> Result<()> {
+    /// result kept under a fingerprint of what was sent. Returns the whole
+    /// reply, or None if there is none to read: it was stopped, or only a
+    /// kept one was wanted and there was not one.
+    fn narrate(&mut self, ask: u64, kind: &str, prompt: String, effort: Option<String>, kept_only: bool) -> Result<Option<String>> {
         let sent = |requests: Vec<Usage>| Sent {
             base: broker::NARRATOR.to_string(),
             message: prompt.clone(),
@@ -422,16 +474,20 @@ impl Worker {
         let guess = self.options.model.clone().unwrap_or_else(|| if self.model.is_empty() { self.cache.model.clone() } else { self.model.clone() });
         if let Some(text) = self.cache.get(&cards::fingerprint(kind, &guess, &prompt)) {
             let text = text.to_string();
-            self.send(Event::Done { ask, text, sent: sent(Vec::new()), from_cache: true, stopped: false });
-            return Ok(());
+            self.send(Event::Done { ask, text: text.clone(), sent: sent(Vec::new()), from_cache: true, stopped: false });
+            return Ok(Some(text));
+        }
+        if kept_only {
+            self.send(Event::Absent { ask });
+            return Ok(None);
         }
         self.tools.begin(0)?;
         let thread = self.start_thread(broker::NARRATOR, "", false)?;
         let key = cards::fingerprint(kind, &self.model, &prompt);
         if let Some(text) = self.cache.get(&key) {
             let text = text.to_string();
-            self.send(Event::Done { ask, text, sent: sent(Vec::new()), from_cache: true, stopped: false });
-            return Ok(());
+            self.send(Event::Done { ask, text: text.clone(), sent: sent(Vec::new()), from_cache: true, stopped: false });
+            return Ok(Some(text));
         }
         let answer = self.turn(ask, &thread, &prompt, Some(effort.unwrap_or_else(|| "low".to_string())))?;
         // The thread has done its one job.
@@ -440,8 +496,9 @@ impl Worker {
             self.cache.model = self.model.clone();
             self.cache.put(key, answer.text.clone());
         }
+        let whole = (!answer.stopped && !answer.text.trim().is_empty()).then(|| answer.text.clone());
         self.send(Event::Done { ask, text: answer.text, sent: sent(answer.requests), from_cache: false, stopped: answer.stopped });
-        Ok(())
+        Ok(whole)
     }
 
     /// Runs one turn to its end, answering tool calls and passing on what
@@ -468,7 +525,7 @@ impl Worker {
                         answer.stopped = true;
                         let _ = self.client()?.call("turn/interrupt", json!({ "threadId": thread, "turnId": turn }));
                     }
-                    Cmd::Stop => {}
+                    Cmd::Stop | Cmd::Recall(_) => {}
                 }
             }
             if begun.elapsed() > TURN_LIMIT {
@@ -574,6 +631,9 @@ impl Worker {
             self.send(Event::Ready { model: self.model.clone(), server: String::new() });
         }
         let id = ask.id;
+        // What the reply is read into, for the two requests that are read here.
+        let mut spots: Vec<cards::Spot> = Vec::new();
+        let mut parts: Vec<cards::Part> = Vec::new();
         let (text, message, calls, show): (String, String, Vec<Call>, Vec<&str>) = match &ask.kind {
             Kind::Chat { question, looking_at } => {
                 let mut message = broker::header(looking_at);
@@ -616,8 +676,8 @@ impl Worker {
                 Vec::new(),
                 Vec::new(),
             ),
-            Kind::Walk { place } => {
-                let (prompt, (first, last)) = Store::open_reader(&self.db).and_then(|store| cards::walk_prompt(&store, &self.root, &self.repo, place))?;
+            Kind::Walk { place, from } => {
+                let (prompt, (first, last)) = Store::open_reader(&self.db).and_then(|store| cards::walk_prompt(&store, &self.root, &self.repo, place, *from))?;
                 // The lines in four runs, each with a line that says nothing.
                 let size = (last + 1 - first).div_ceil(4).max(1);
                 let text = (first..=last)
@@ -628,7 +688,58 @@ impl Worker {
                     .join("\n");
                 (text, prompt, Vec::new(), Vec::new())
             }
+            Kind::Start => {
+                let (prompt, found) = Store::open_reader(&self.db).and_then(|store| cards::start_prompt(&store, &self.repo))?;
+                spots = found;
+                // The first place the program starts, then the first two parts.
+                let picks: Vec<usize> = (0..spots.len()).filter(|&i| i == 0 || !spots[i].entry).take(3).collect();
+                let mut text = format!("About: What {} is and how its code is laid out, in the two sentences this stand-in would write.\n", self.repo);
+                for i in picks {
+                    text.push_str(&format!("{}: What to look for in {}, in a sentence.\n", i + 1, spots[i].name));
+                }
+                (text, prompt, Vec::new(), Vec::new())
+            }
+            Kind::Domains => {
+                let (prompt, found) = Store::open_reader(&self.db).and_then(|store| cards::domains_prompt(&store, &self.repo))?;
+                parts = found;
+                // Three areas, the parts dealt out in turn.
+                let names = ["Reading input", "The main work", "Writing output"];
+                let text = names
+                    .iter()
+                    .enumerate()
+                    .map(|(d, name)| {
+                        let mine: Vec<String> = (0..parts.len()).filter(|i| i % names.len() == d).map(|i| (i + 1).to_string()).collect();
+                        format!("{name} | {} | What this area is responsible for, in a sentence.", mine.join(" "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (text, prompt, Vec::new(), Vec::new())
+            }
         };
+        let label = match &ask.kind {
+            Kind::Chat { .. } => "chat",
+            Kind::Card { .. } => "card",
+            Kind::Tour { .. } => "tour",
+            Kind::Walk { .. } => "walk",
+            Kind::Start => "start",
+            Kind::Domains => "domains",
+        };
+        let key = cards::fingerprint(label, "stand-in", &message);
+        let kept = self.stood_in.get(&key).cloned().filter(|_| label != "chat");
+        if let Some(text) = &kept {
+            let sent = Sent { base: broker::NARRATOR.to_string(), message, new_thread: true, ..Sent::default() };
+            self.send(Event::Done { ask: id, text: text.clone(), sent, from_cache: true, stopped: false });
+            match &ask.kind {
+                Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(text, &spots) }),
+                Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(text, &parts) }),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if ask.kept_only {
+            self.send(Event::Absent { ask: id });
+            return Ok(());
+        }
         let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
         let mut requests = Vec::new();
         for (n, call) in calls.iter().enumerate() {
@@ -651,8 +762,16 @@ impl Worker {
         let mut written = String::new();
         let chars: Vec<char> = text.chars().collect();
         for piece in chars.chunks(9) {
-            if matches!(self.cmds.try_recv(), Ok(Cmd::Stop)) {
-                stopped = true;
+            // As with the model: a question that arrives meanwhile waits its turn.
+            while let Ok(cmd) = self.cmds.try_recv() {
+                match cmd {
+                    Cmd::Ask(next) => self.waiting.push_back(next),
+                    Cmd::Forget => self.forget_pending = true,
+                    Cmd::Stop => stopped = true,
+                    Cmd::Recall(_) => {}
+                }
+            }
+            if stopped {
                 break;
             }
             let piece: String = piece.iter().collect();
@@ -682,8 +801,17 @@ impl Worker {
         };
         if chat {
             self.turns.push(Turn { question: String::new(), answer: written.clone() });
+        } else if !stopped {
+            self.stood_in.insert(key, written.clone());
         }
-        self.send(Event::Done { ask: id, text: written, sent, from_cache: false, stopped });
+        self.send(Event::Done { ask: id, text: written.clone(), sent, from_cache: false, stopped });
+        if !stopped {
+            match &ask.kind {
+                Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(&written, &spots) }),
+                Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(&written, &parts) }),
+                _ => {}
+            }
+        }
         Ok(())
     }
 }

@@ -1,10 +1,13 @@
-//! The rail down the left: where the program starts, the paths from a chosen
-//! start to code that leaves the process, and the steps of a chosen path. All
-//! of it comes from the index; nothing here asks a model.
+//! The rail down the left: where to start, where the program starts, the
+//! paths from a chosen start to code that leaves the process, the steps of a
+//! chosen path, and the domains the map is grouped into. Entry points and
+//! paths come from the index. "Start here" and the domains are the model's,
+//! asked for by the reader, shown as given and marked as such.
 
 use gpui::{App, Bounds, ContentMask, SharedString, Window, point, px, size};
+use recon_ai::cards::{Domain, Suggested};
 use recon_core::project::EntryKind;
-use recon_core::query::{EntryPoint, Flow};
+use recon_core::query::{EntryPoint, Flow, Hit};
 use recon_core::resolve::boundary::Boundary;
 
 use crate::geom::Rect;
@@ -13,6 +16,8 @@ use crate::theme::*;
 
 pub const RAIL_W: f32 = 276.0;
 const HEADER_H: f32 = 66.0;
+/// The box to find things in, under the header.
+const FIND_H: f32 = 44.0;
 const PAD: f32 = 18.0;
 /// How many of a kind of entry point are listed before "Show all".
 const FIRST: usize = 8;
@@ -29,10 +34,29 @@ pub enum Act {
     All(usize),
     /// Open the boxes the path passes through, to see it in more detail.
     Deeper,
+    /// Ask the model where to start.
+    SuggestStart,
+    /// Go to one of the places it suggested.
+    Lead(usize),
+    /// Ask the model to group the map into domains.
+    SuggestDomains,
+    /// Light one domain on the map, or put it away.
+    Domain(usize),
+    /// Go to one part of a domain.
+    Part(usize, usize),
+    /// Start from the nth function found by name.
+    Pick(usize),
 }
 
 enum Look {
     Section,
+    /// Something to click that asks for something.
+    Link,
+    /// A line of running text, set in from the left.
+    Body { indent: f32, faint: bool },
+    Lead { current: bool },
+    Domain { chosen: bool, n: usize },
+    Part,
     Group,
     Entry { chosen: bool },
     Flow { chosen: bool },
@@ -71,6 +95,24 @@ pub struct Guide {
     follow: bool,
     /// The chosen path runs through boxes that could be opened.
     deeper: bool,
+    /// What the model suggested reading first.
+    pub start: Option<Suggested>,
+    /// The suggestion last followed.
+    pub lead: Option<usize>,
+    asking_start: bool,
+    /// The domains the model grouped the map into.
+    pub domains: Vec<Domain>,
+    /// The domain lit on the map.
+    pub domain: Option<usize>,
+    asking_domains: bool,
+    /// What is typed in the box at the top, and whether it has the keyboard.
+    pub find: crate::chat::Input,
+    pub finding: bool,
+    /// Functions whose names match what is typed.
+    pub found: Vec<Hit>,
+    /// Entries from here on are functions the reader picked to start from,
+    /// not entry points the index found.
+    picks_from: usize,
 }
 
 const KINDS: [(EntryKind, &str); 3] =
@@ -138,12 +180,100 @@ impl Guide {
         // The kind that holds the entry point named after the repository is listed first.
         self.order = [0, 1, 2];
         self.order.sort_by_key(|&g| !entries.iter().any(|e| e.kind == KINDS[g].0 && e.kind != EntryKind::Library && named(e)));
+        self.picks_from = entries.len();
         self.entries = entries;
         self.chosen = None;
         self.flows.clear();
         self.flow = None;
         self.step = 0;
         self.stale = true;
+    }
+
+    pub fn set_start(&mut self, start: Option<Suggested>) {
+        if self.start != start {
+            self.start = start;
+            self.lead = None;
+            self.stale = true;
+        }
+    }
+
+    /// Takes the domains. The one that was lit stays lit if it is still there.
+    pub fn set_domains(&mut self, domains: Vec<Domain>) {
+        if self.domains == domains {
+            return;
+        }
+        let lit = self.domain.and_then(|d| self.domains.get(d)).map(|d| d.name.clone());
+        self.domain = lit.and_then(|name| domains.iter().position(|d| d.name == name));
+        self.domains = domains;
+        self.stale = true;
+    }
+
+    pub fn set_asking(&mut self, start: bool, domains: bool) {
+        if (self.asking_start, self.asking_domains) != (start, domains) {
+            (self.asking_start, self.asking_domains) = (start, domains);
+            self.stale = true;
+        }
+    }
+
+    pub fn choose_domain(&mut self, domain: Option<usize>) {
+        if self.domain != domain {
+            self.domain = domain;
+            self.stale = true;
+        }
+    }
+
+    pub fn set_lead(&mut self, lead: Option<usize>) {
+        if self.lead != lead {
+            self.lead = lead;
+            self.stale = true;
+        }
+    }
+
+    /// The functions the reader picked to start from.
+    pub fn picks(&self) -> &[EntryPoint] {
+        &self.entries[self.picks_from.min(self.entries.len())..]
+    }
+
+    /// Adds a function to start from, unless it is there already, and
+    /// returns where it is among the entries.
+    pub fn add_pick(&mut self, sym: i64, name: &str, path: &str, line: u32) -> usize {
+        if let Some(at) = self.entries.iter().position(|e| e.sym == Some(sym)) {
+            return at;
+        }
+        self.entries.push(EntryPoint { kind: EntryKind::Binary, name: name.to_string(), path: path.to_string(), file: 0, sym: Some(sym), line, detail: String::new() });
+        self.stale = true;
+        self.entries.len() - 1
+    }
+
+    pub fn set_finding(&mut self, on: bool) {
+        if self.finding != on {
+            self.finding = on;
+            self.stale = true;
+        }
+    }
+
+    /// What is typed has changed: these are the functions it finds.
+    pub fn set_found(&mut self, found: Vec<Hit>) {
+        self.found = found;
+        self.scroll = 0.0;
+        self.stale = true;
+    }
+
+    pub fn clear_find(&mut self) {
+        self.find.take();
+        self.found.clear();
+        self.finding = false;
+        self.stale = true;
+    }
+
+    /// Where the box to find things in is drawn.
+    pub fn find_rect(&self, rail: &Rect) -> Rect {
+        Rect { x: rail.x + PAD - 6.0, y: rail.y + HEADER_H + 8.0, w: rail.w - PAD * 2.0 + 12.0, h: FIND_H - 14.0 }
+    }
+
+    /// What Return picks while finding: the first thing listed.
+    pub fn first_found(&self) -> Option<Act> {
+        self.rows.iter().find_map(|r| r.act)
     }
 
     pub fn find_entry(&self, name: &str) -> Option<usize> {
@@ -194,20 +324,114 @@ impl Guide {
             rows.push(Row { y: *y, h, act, look, first, second });
             *y += h;
         };
-        push(30.0, None, Look::Section, "START FROM".into(), "".into(), &mut y);
+        // While something is typed in the box, the rail lists what it finds.
+        let wanted = self.find.text.trim().to_lowercase();
+        if !wanted.is_empty() {
+            let entries: Vec<usize> =
+                (0..self.entries.len()).filter(|&i| self.entries[i].name.to_lowercase().contains(&wanted) || self.entries[i].path.to_lowercase().contains(&wanted)).collect();
+            if !entries.is_empty() {
+                push(30.0, None, Look::Section, "ENTRY POINTS".into(), entries.len().to_string().into(), &mut y);
+            }
+            for &i in entries.iter().take(12) {
+                let e = &self.entries[i];
+                let place = if e.line > 1 { format!("{}:{}", e.path, e.line) } else { e.path.clone() };
+                push(42.0, Some(Act::Entry(i)), Look::Entry { chosen: false }, pen.fit(&e.name, Face::Strong, 13.0, room - 8.0, window), pen.fit(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
+            }
+            if !self.found.is_empty() {
+                y += 6.0;
+                push(30.0, None, Look::Section, "FUNCTIONS".into(), "paths from".into(), &mut y);
+            }
+            for (n, hit) in self.found.iter().enumerate() {
+                let place = format!("{}:{}", hit.path, hit.line);
+                push(42.0, Some(Act::Pick(n)), Look::Entry { chosen: false }, pen.fit(&hit.name, Face::Strong, 13.0, room - 8.0, window), pen.fit(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
+            }
+            if entries.is_empty() && self.found.is_empty() {
+                y += 6.0;
+                push(20.0, None, Look::Note, "No entry point or function by that name.".into(), "".into(), &mut y);
+            }
+            self.height = y + 16.0;
+            self.rows = rows;
+            return;
+        }
+        // Where to start: the model's suggestion, once it has been asked for.
+        push(30.0, None, Look::Section, "START HERE".into(), if self.start.is_some() { "suggested" } else { "" }.into(), &mut y);
+        match &self.start {
+            _ if self.asking_start => push(24.0, None, Look::Body { indent: 2.0, faint: true }, "Working out where to start\u{2026}".into(), "".into(), &mut y),
+            None => {
+                push(26.0, Some(Act::SuggestStart), Look::Link, "Suggest where to start".into(), "".into(), &mut y);
+                for line in pen.wrap("Asks the model once, from the map and the entry points. The answer is kept.", Face::Plain, 11.0, room - 4.0, window) {
+                    push(16.0, None, Look::Body { indent: 2.0, faint: true }, line, "".into(), &mut y);
+                }
+            }
+            Some(start) => {
+                for line in pen.wrap(&start.about.replace('`', ""), Face::Plain, 12.0, room - 4.0, window).into_iter().take(7) {
+                    push(18.0, None, Look::Body { indent: 2.0, faint: false }, line, "".into(), &mut y);
+                }
+                y += 6.0;
+                for (i, lead) in start.leads.iter().enumerate() {
+                    let current = self.lead == Some(i);
+                    let name = if lead.spot.entry { lead.spot.name.clone() } else { lead.spot.path.clone() };
+                    push(25.0, Some(Act::Lead(i)), Look::Lead { current }, pen.fit(&name, Face::Strong, 12.5, room - 30.0, window), (i + 1).to_string().into(), &mut y);
+                    for line in pen.wrap(&lead.why.replace('`', ""), Face::Plain, 11.5, room - 30.0, window).into_iter().take(4) {
+                        // A path is one long word, which wrapping cannot break.
+                        let line = pen.fit(&line, Face::Plain, 11.5, room - 30.0, window);
+                        push(16.5, Some(Act::Lead(i)), Look::Body { indent: 24.0, faint: false }, line, "".into(), &mut y);
+                    }
+                    y += 7.0;
+                }
+                push(24.0, Some(Act::SuggestStart), Look::All, "Suggest again".into(), "".into(), &mut y);
+            }
+        }
+        y += 8.0;
+        // The domains: the model's grouping of the map, always marked as its own.
+        push(30.0, None, Look::Section, "DOMAINS".into(), if self.domains.is_empty() { "" } else { "inferred" }.into(), &mut y);
+        if self.asking_domains {
+            push(24.0, None, Look::Body { indent: 2.0, faint: true }, "Grouping the map\u{2026}".into(), "".into(), &mut y);
+        } else if self.domains.is_empty() {
+            push(26.0, Some(Act::SuggestDomains), Look::Link, "Group the map into domains".into(), "".into(), &mut y);
+            for line in pen.wrap("Asks the model once to name the areas the code falls into. The answer is kept.", Face::Plain, 11.0, room - 4.0, window) {
+                push(16.0, None, Look::Body { indent: 2.0, faint: true }, line, "".into(), &mut y);
+            }
+        } else {
+            for (d, domain) in self.domains.iter().enumerate() {
+                let chosen = self.domain == Some(d);
+                let parts = if domain.parts.len() == 1 { "1 part".to_string() } else { format!("{} parts", domain.parts.len()) };
+                push(27.0, Some(Act::Domain(d)), Look::Domain { chosen, n: d }, pen.fit(&domain.name, Face::Plain, 12.5, room - 86.0, window), parts.into(), &mut y);
+                if !chosen {
+                    continue;
+                }
+                for line in pen.wrap(&domain.about.replace('`', ""), Face::Plain, 11.5, room - 24.0, window).into_iter().take(5) {
+                    push(16.5, None, Look::Body { indent: 20.0, faint: false }, line, "".into(), &mut y);
+                }
+                y += 4.0;
+                for (p, part) in domain.parts.iter().enumerate() {
+                    push(22.0, Some(Act::Part(d, p)), Look::Part, pen.fit(part, Face::Plain, 11.5, room - 26.0, window), "".into(), &mut y);
+                }
+                y += 6.0;
+            }
+            push(24.0, Some(Act::SuggestDomains), Look::All, "Group again".into(), "".into(), &mut y);
+        }
+        y += 8.0;
+        push(30.0, None, Look::Section, "ENTRY POINTS".into(), "".into(), &mut y);
         if self.entries.is_empty() {
             for line in pen.wrap("No program, command or library root was found in this folder.", Face::Plain, 11.5, room, window) {
                 push(17.0, None, Look::Note, line, "".into(), &mut y);
             }
         }
-        for group in self.order {
-            let (kind, label) = &KINDS[group];
-            let of_kind: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].kind == *kind).collect();
+        // The functions the reader picked come first, as a group of their own.
+        let picks_from = self.picks_from.min(self.entries.len());
+        for group in std::iter::once(usize::MAX).chain(self.order) {
+            let picked = group == usize::MAX;
+            let (label, of_kind): (&str, Vec<usize>) = if picked {
+                ("Picked functions", (picks_from..self.entries.len()).collect())
+            } else {
+                (KINDS[group].1, (0..picks_from).filter(|&i| self.entries[i].kind == KINDS[group].0).collect())
+            };
             if of_kind.is_empty() {
                 continue;
             }
-            push(26.0, None, Look::Group, (*label).into(), of_kind.len().to_string().into(), &mut y);
-            let limit = if self.all[group] || of_kind.len() <= FIRST + 2 { of_kind.len() } else { FIRST };
+            push(26.0, None, Look::Group, label.into(), of_kind.len().to_string().into(), &mut y);
+            let limit = if picked || self.all[group] || of_kind.len() <= FIRST + 2 { of_kind.len() } else { FIRST };
             // The chosen one is listed even when its group is cut short.
             let listed = of_kind.iter().enumerate().filter(|(n, i)| *n < limit || self.chosen == Some(**i)).map(|(_, i)| *i);
             for i in listed {
@@ -228,6 +452,7 @@ impl Guide {
                 let inner = room - 22.0;
                 if self.flows.is_empty() {
                     let why = match e.kind {
+                        _ if picked => "No path from this function to files, the network, a database or another program could be followed.",
                         EntryKind::Library => "A library is entered wherever its callers choose, so there is no one path to follow from here.",
                         _ => "No path from here to files, the network, a database or another program could be followed.",
                     };
@@ -290,10 +515,10 @@ impl Guide {
     }
 
     fn row_at(&self, rail: &Rect, x: f32, y: f32) -> Option<usize> {
-        if !rail.contains(x, y) || y < rail.y + HEADER_H {
+        if !rail.contains(x, y) || y < rail.y + HEADER_H + FIND_H {
             return None;
         }
-        let at = y - rail.y - HEADER_H + self.scroll;
+        let at = y - rail.y - HEADER_H - FIND_H + self.scroll;
         self.rows.iter().position(|r| r.act.is_some() && at >= r.y && at < r.y + r.h)
     }
 
@@ -313,7 +538,7 @@ impl Guide {
     }
 
     pub fn scroll_by(&mut self, rail: &Rect, dy: f32) {
-        let most = (self.height - (rail.h - HEADER_H)).max(0.0);
+        let most = (self.height - (rail.h - HEADER_H - FIND_H)).max(0.0);
         self.scroll = (self.scroll - dy).clamp(0.0, most);
     }
 
@@ -333,7 +558,7 @@ impl Guide {
         if self.stale {
             self.build(pen, rail.w, window);
         }
-        let body = Rect { x: rail.x, y: rail.y + HEADER_H, w: rail.w, h: rail.h - HEADER_H };
+        let body = Rect { x: rail.x, y: rail.y + HEADER_H + FIND_H, w: rail.w, h: rail.h - HEADER_H - FIND_H };
         let most = (self.height - body.h).max(0.0);
         if std::mem::take(&mut self.follow)
             && let Some(row) = self.rows.iter().find(|r| matches!(r.look, Look::Step { current: true, .. }))
@@ -359,6 +584,26 @@ impl Guide {
             pen.text(&text, Face::Plain, rail.x + rail.w - PAD - w, rail.y + 39.0, 11.5, color, window, cx);
         }
         fill(window, &Rect { x: rail.x, y: rail.y + HEADER_H - 1.0, w: rail.w - 1.0, h: 1.0 }, col(BOX_BORDER, 0.8));
+        // The box to find an entry point or a function in.
+        let find = self.find_rect(rail);
+        round(window, &find, 6.0, col(if self.finding { ACCENT } else { BOX_BORDER }, if self.finding { 0.7 } else { 1.0 }));
+        round(window, &Rect { x: find.x + 1.0, y: find.y + 1.0, w: find.w - 2.0, h: find.h - 2.0 }, 5.0, col(PANEL, 1.0));
+        if self.find.text.is_empty() {
+            pen.text(&"Find a function or entry point".into(), Face::Plain, find.x + 10.0, find.y + 7.0, 12.0, col(TEXT_FAINT, 1.0), window, cx);
+            let key: SharedString = "\u{2318}F".into();
+            let w = pen.width(&key, Face::Plain, 11.0, window);
+            if !self.finding {
+                pen.text(&key, Face::Plain, find.x + find.w - w - 9.0, find.y + 8.0, 11.0, col(TEXT_FAINT, 0.9), window, cx);
+            }
+        } else {
+            let typed: SharedString = self.find.text.clone().into();
+            pen.text(&pen.fit(&typed, Face::Plain, 12.5, find.w - 20.0, window), Face::Plain, find.x + 10.0, find.y + 6.5, 12.5, col(TEXT, 0.95), window, cx);
+        }
+        if self.finding {
+            let before: SharedString = self.find.text[..self.find.cursor.min(self.find.text.len())].to_string().into();
+            let at = (find.x + 10.0 + pen.width(&before, Face::Plain, 12.5, window)).min(find.x + find.w - 8.0);
+            fill(window, &Rect { x: at, y: find.y + 7.0, w: 1.5, h: find.h - 14.0 }, col(ACCENT, 0.95));
+        }
 
         let mask = ContentMask { bounds: Bounds { origin: point(px(body.x), px(body.y)), size: size(px(body.w - 1.0), px(body.h)) } };
         window.with_content_mask(Some(mask), |window| {
@@ -375,6 +620,43 @@ impl Guide {
                 match row.look {
                     Look::Section => {
                         pen.text(&row.first, Face::Strong, x, top + 10.0, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+                        // Said of what the model wrote: it is not from the index.
+                        if !row.second.is_empty() {
+                            let w = pen.width(&row.second, Face::Plain, 10.5, window);
+                            pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 10.0, 10.5, col(TEXT_FAINT, 0.85), window, cx);
+                        }
+                    }
+                    Look::Link => {
+                        if hovered {
+                            band(0.0, 0.5, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 2.0, top + 5.0, 12.5, col(ACCENT, if hovered { 1.0 } else { 0.88 }), window, cx);
+                    }
+                    Look::Body { indent, faint } => {
+                        let color = if faint { col(TEXT_FAINT, 1.0) } else { col(TEXT_DIM, if hovered { 1.0 } else { 0.95 }) };
+                        pen.text(&row.first, Face::Plain, x + indent, top, if faint { 11.0 } else { 11.5 }, color, window, cx);
+                    }
+                    Look::Lead { current } => {
+                        if current || hovered {
+                            band(0.0, if current { 0.9 } else { 0.45 }, window);
+                        }
+                        pen.text(&row.second, Face::Plain, x + 4.0, top + 5.5, 11.0, col(ACCENT, if current { 1.0 } else { 0.8 }), window, cx);
+                        pen.text(&row.first, Face::Strong, x + 24.0, top + 4.0, 12.5, col(TEXT, if current { 1.0 } else { 0.92 }), window, cx);
+                    }
+                    Look::Domain { chosen, n } => {
+                        if chosen || hovered {
+                            band(0.0, if chosen { 0.95 } else { 0.5 }, window);
+                        }
+                        round(window, &Rect { x: x + 3.0, y: top + 10.0, w: 7.0, h: 7.0 }, 3.5, col(domain(n), 0.95));
+                        pen.text(&row.first, Face::Plain, x + 20.0, top + 5.0, 12.5, col(TEXT, if chosen { 1.0 } else { 0.9 }), window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.5, window);
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 7.0, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+                    }
+                    Look::Part => {
+                        if hovered {
+                            band(14.0, 0.45, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 20.0, top + 3.0, 11.5, col(TEXT, if hovered { 0.95 } else { 0.75 }), window, cx);
                     }
                     Look::Group => {
                         pen.text(&row.first, Face::Plain, x, top + 6.0, 11.5, col(TEXT_DIM, 1.0), window, cx);
@@ -436,7 +718,22 @@ impl Guide {
 
     /// The rail as text, for a script.
     pub fn describe(&self) -> Vec<String> {
-        let mut out = vec![format!("guide: {} entry points", self.entries.len())];
+        let mut out = vec![format!("guide: {} entry points", self.picks_from.min(self.entries.len()))];
+        if !self.picks().is_empty() {
+            out.push(format!("  picked: {}", self.picks().iter().map(|e| format!("{} {}:{}", e.name, e.path, e.line)).collect::<Vec<_>>().join(", ")));
+        }
+        if self.finding || !self.find.text.is_empty() {
+            let rows: Vec<String> = self.rows.iter().filter(|r| r.act.is_some()).map(|r| format!("{} ({})", r.first, r.second)).collect();
+            out.push(format!("  find {:?} typing={}: {}", self.find.text, self.finding, rows.join(" | ")));
+        }
+        if let Some(start) = &self.start {
+            out.push(format!("  start here: {} | {}", start.about, start.leads.iter().map(|l| format!("{}{}", if l.spot.entry { "" } else { "part " }, l.spot.path)).collect::<Vec<_>>().join(" > ")));
+        }
+        if !self.domains.is_empty() {
+            let named: Vec<String> =
+                self.domains.iter().enumerate().map(|(d, dom)| format!("{}{} ({})", if self.domain == Some(d) { ">" } else { "" }, dom.name, dom.parts.len())).collect();
+            out.push(format!("  domains: {}", named.join(", ")));
+        }
         let Some(chosen) = self.chosen else { return out };
         out.push(format!("  from {} ({} flows)", self.entries[chosen].name, self.flows.len()));
         for (f, flow) in self.flows.iter().enumerate() {

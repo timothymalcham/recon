@@ -15,7 +15,9 @@ mod pen;
 mod saved;
 mod scene;
 mod script;
+mod notes;
 mod settings;
+mod syntax;
 mod theme;
 
 use std::path::PathBuf;
@@ -25,13 +27,17 @@ use gpui::{App, AppContext as _, Bounds, Context, KeyBinding, Menu, MenuItem, Ta
 
 use crate::canvas::MapView;
 
-actions!(recon, [Quit, Hide, OpenFolder, CloseWindow, Minimize]);
+actions!(recon, [Quit, Hide, OpenFolder, CloseWindow, Minimize, ShowSettings]);
 
-/// Runs something on the window's view, if the window is there.
-fn with_view(cx: &mut App, run: impl FnOnce(&mut MapView, &mut Window, &mut Context<MapView>)) {
-    if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<MapView>()) {
-        let _ = window.update(cx, run);
-    }
+/// Runs something on the window's view, if the window is there. It runs
+/// once whatever is under way has finished: a shortcut arrives while the
+/// window is handling the key, and the window cannot be reached from inside that.
+fn with_view(cx: &mut App, run: impl FnOnce(&mut MapView, &mut Window, &mut Context<MapView>) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<MapView>()) {
+            let _ = window.update(cx, run);
+        }
+    });
 }
 
 fn main() {
@@ -70,14 +76,27 @@ fn main() {
             KeyBinding::new("cmd-o", OpenFolder, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("cmd-,", ShowSettings, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &OpenFolder, cx| with_view(cx, |view, window, cx| view.choose_folder(window, cx)));
         cx.on_action(|_: &CloseWindow, cx| with_view(cx, |_, window, _| window.remove_window()));
         cx.on_action(|_: &Minimize, cx| with_view(cx, |_, window, _| window.minimize_window()));
+        cx.on_action(|_: &ShowSettings, cx| {
+            with_view(cx, |view, _, cx| {
+                view.toggle_settings();
+                cx.notify();
+            })
+        });
         cx.set_menus([
-            Menu::new("Recon").items([MenuItem::action("Hide Recon", Hide), MenuItem::separator(), MenuItem::action("Quit Recon", Quit)]),
+            Menu::new("Recon").items([
+                MenuItem::action("Settings\u{2026}", ShowSettings),
+                MenuItem::separator(),
+                MenuItem::action("Hide Recon", Hide),
+                MenuItem::separator(),
+                MenuItem::action("Quit Recon", Quit),
+            ]),
             Menu::new("File").items([MenuItem::action("Open Folder\u{2026}", OpenFolder), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow)]),
             Menu::new("Window").items([MenuItem::action("Minimize", Minimize)]),
         ]);
@@ -98,6 +117,14 @@ fn main() {
             move |window, cx| {
                 cx.new(|cx| {
                     let mut view = MapView::new(script, window, cx);
+                    // The colours follow the system's light or dark appearance, now and when it changes.
+                    let light = |window: &Window| matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight);
+                    view.system_look(light(window));
+                    cx.observe_window_appearance(window, move |view: &mut MapView, window, cx| {
+                        view.system_look(light(window));
+                        cx.notify();
+                    })
+                    .detach();
                     view.asked_to_open = asked;
                     let waiting = view.asked_to_open.lock().map(|list| !list.is_empty()).unwrap_or(false);
                     match &folder {

@@ -522,7 +522,58 @@ Not done, and not checked:
 - The bundle identifier is a placeholder, `dev.recon.Recon`, and the version is 0.0.1. There is no update mechanism and no licence or credits screen.
 - A function longer than 400 lines, and what a walkthrough is worth to someone who does not know the code. That is the understanding test again.
 
-Owed besides: everything Phases 2 to 4 still owe; settings in the window instead of a file; several windows, one per folder; a walkthrough's notes drawn with names in the code face, as the chat draws them.
+Owed besides: everything Phases 2 to 4 still owe; several windows, one per folder; a walkthrough's notes drawn with names in the code face, as the chat draws them. (Settings in the window, and functions longer than 400 lines, were done in Phase 6.)
+
+**Phase 6. A guide that starts the reader off, and the finish.** **Built, and checked with scripts, stills and a small run against Codex 0.180.0. Nobody has used it by hand.** The plan's first promise was that the model might suggest where to begin; until now the rail only listed entry points.
+
+What the model now says about a repository as a whole. Both are one request with no tools at low effort, made only when asked for, and kept in `<index>.guide.json` beside the index so that they are there at the next launch with nothing sent:
+
+- **Start here.** Two sentences on what the repository is, then up to five places to begin, each with a reason. The model is given the map's largest parts (what each holds and uses) and the entry points (what each reaches outside the process), and answers by number, so it cannot name a place that is not there. A click on a lead opens and selects that part, or plays that entry point.
+- **Domains.** The map's parts grouped into areas of responsibility, each with a sentence. A click lights that domain's boxes in its colour and dims the rest; the card for a box says which domain it is in. Both sections are marked "suggested" and "inferred": they are the model's reading, and the only things on the map that are.
+
+| | Parts sent | Prompt | Reply | Result |
+|---|---|---|---|---|
+| ripgrep, start | 9 parts, 11 entries | 804 tokens | 135 | 5 leads: `rg`, core, ignore, searcher, printer |
+| ripgrep, domains | 9 | 601 | 96 | 5 domains covering 9 of 9 parts |
+| django, start | 20, 1 entry | 1,340 | 163 | 4 leads |
+| django, domains | 34 | 1,793 | 190 | 7 domains covering 34 of 34 parts |
+
+cal.com, vscode and zed were run with the stand-in only: their domain prompts are about 1,350, 1,060 and 1,580 tokens for 29, 23 and 40 parts. What counts as a part took three tries: a box is divided when its second-largest child holds a tenth of it or when it is four tenths of the repository, and scraps under 1/300 of the code are left out. Before that django was 4 parts and vscode 3.
+
+The smaller things:
+
+- **Code in colour.** A hand-written reader for Rust, Python and TypeScript/JavaScript colours comments, strings, numbers, keywords, types and calls in the drawer, carrying block comments, triple-quoted strings and template strings across lines. It is not a parser and will be wrong on unusual code; it adds no dependency.
+- **A path from any function.** "Paths from here" on a selected function, or the rail's new find box (⌘F), which searches entry points and every function by name. A function picked there joins the rail under "Picked functions" with its paths, and is found again after a re-index.
+- **Conversations kept.** The last 60 finished messages are written to `<index>.chat.json` and come back, drawn a little dimmer. A new session is told of them through the same recap a fresh thread gets, so a follow-up asked after a restart still knows what "that function" is.
+- **Cards on the boxes.** What "Explain this" returned is kept with the box: a small mark on it, and the text in its card whenever it is selected, with a line saying it is the model's reading. A kept card is looked up without starting Codex.
+- **Settings in the window.** ⌘, or the Recon menu: light, dark or the system's appearance; reduced or full motion, or the system's; the session's token limit. The model and the Codex path are shown but still set by hand. The panel writes only its own keys to `settings.json` and leaves the rest of the file alone.
+- **A light theme.** Every colour is named by its dark value and resolved through the palette in use, so nothing that draws knows which it is.
+- **Reduced motion.** Read from macOS (Accessibility, Display) at launch and when the panel opens. Boxes, the map, the drawer and the chat are then where they are going at once, and a path waits to be stepped instead of playing itself.
+- **Walking on.** At a walkthrough's last step → goes on: to the next 400 lines of a longer function (up to 2,400), and after that, on a path, to the function at the next stop. The caption says which before the key is pressed.
+
+Checked:
+
+- 55 tests pass, among them the readers of the model's replies, the code colourer, and saving settings into a file with other keys in it.
+- By script with the stand-in on all five repos: every feature above, in both themes, with stills read by eye. Resident memory with Start here and domains shown: zed 137 MB, cal.com 133 MB, vscode 168 MB, as before.
+- With Codex on ripgrep: Start here and domains came from the cache (nothing sent); a card cost 481 tokens in and 46 out; a question was answered; the app was closed and started again, the conversation and the card were back, and "And where is that function called from?" was answered about the right function (2,484 new tokens, 5,568 cached, 2 lookups).
+- A 640-line django function: the first part with the stand-in, the second (lines 1482 to 1721) with Codex, which returned 14 steps covering all 240 lines for 3,087 tokens in and 537 out.
+- The phase used 24,977 input tokens of Codex (10,466 of them cached) and 1,495 output.
+- `packaging/macos/bundle.sh` was run again: the app is 18 MB with these changes, ad hoc signed under the hardened runtime as before. The rebuilt bundle itself was not started.
+
+Found and fixed on the way:
+
+- **Shortcuts that act on the window did nothing when they arrived as keys.** ⌘O, ⌘W, ⌘M and the new ⌘, reached their handlers while the window was handling the key, and the window cannot be reached from inside that. They now run just after. The menu items were not affected, which is why Phase 5's check of ⌘Q, which needs no window, did not show it.
+- A domain written by the model as a bold list item kept its asterisks.
+- The stand-in dropped a second request made while it was writing out the first.
+
+Not done, and not checked:
+
+- Whether the leads and the domains are *good*. They were read by the person who built this, on two repositories. A domain is a guess about intent drawn from names and dependencies; on a repository laid out by layer and not by feature it may only restate the folders.
+- Following the system's appearance, and its reduce-motion setting, have not been seen to change anything: this machine stayed dark with full motion, and scripted runs ignore the system's appearance on purpose. The light palette was judged from four stills.
+- No real click has saved a setting: scripted runs do not write the file, so that path is covered by its test only.
+- Going on to the next function of a path asks the model about that function as soon as → is pressed. The caption warns of it, but a long path walked end to end is one request per function.
+- The find box does not search boxes: a crate behind zed's "+ 182 more" still cannot be found by name.
+- Colouring for anything but the three languages, and for JSX inside TypeScript.
 
 ## Left out on purpose
 
@@ -543,7 +594,7 @@ In rough order of when to revisit:
 - **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms, with a path playing too. Still not measured on a quiet machine or a ProMotion display.
 - **Paths that say little.** A path is only as long as the call graph is solid. Django's main entry has one path and it ends in a version check, because the real work is chosen by name at run time; vscode's `code` has one. The rail then looks thin on exactly the repos where a guide is most needed. Mitigation: the framework analyzers (routes and commands are entry points in their own right), and in Phase 4 letting the model propose where to start, marked as inferred.
 - **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
-- **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet.
+- **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet: the find box added in Phase 6 searches functions, not boxes.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
 - **Codex flagged as malware.** macOS removed a Codex binary on this machine during Phase 4, and the cause is not known. The standalone install is properly signed and ran without complaint once the user approved it, so the likeliest reading is a false alarm on an old npm install, but that is a guess. Recon must never be the thing that talks a user past such a warning. Mitigation: run only the install the user names, in `RECON_CODEX` or, for the app started from the Finder, in `settings.json`; find out which file it was before trusting the others; keep the stand-in so the window can be worked on without a model.
 - **Cheap but incomplete on weakly resolved code.** On cal.com Recon's first answers cost a tenth to a seventh of plain Codex's and missed the part the question was about, because the call graph thinned out exactly where the work is done. Three patterns were behind it and are fixed, and both answers are now complete. But they were found only because two questions happened to cross them. Every codebase has its own habits (decorators, dependency injection, wrappers that are imported) and the next will have gaps nobody has looked for. Plain Codex reads files and does not have this limit. Mitigation: ask the test questions on each new kind of repository and read where the answers hedge, since the model says when a trace ran dry; raise the budget when a trace comes back nearly empty.

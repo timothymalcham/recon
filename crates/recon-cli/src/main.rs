@@ -132,6 +132,24 @@ enum Cmd {
         path: PathBuf,
         /// A name, `Type::method`, a path, or `path:line`.
         what: String,
+        /// The line a later part goes on from: a walkthrough covers 400
+        /// lines at a time.
+        #[arg(long, default_value_t = 0)]
+        from: u32,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Have the model suggest where someone new to the repository should
+    /// start. One request with no tools; kept like `explain`.
+    Start {
+        path: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Have the model group the map's parts into domains. One request with
+    /// no tools; kept like `explain`.
+    Domains {
+        path: PathBuf,
         #[command(flatten)]
         model: ModelArgs,
     },
@@ -309,7 +327,9 @@ fn main() -> Result<()> {
         }
         Cmd::Ask { path, questions, at, model } => ask::ask(&path, &db_for(&cli.db, &path), &questions, &at, &model.common())?,
         Cmd::Explain { path, what, model } => ask::explain(&path, &db_for(&cli.db, &path), &what, &model.common())?,
-        Cmd::Walk { path, what, model } => ask::walk(&path, &db_for(&cli.db, &path), &what, &model.common())?,
+        Cmd::Walk { path, what, from, model } => ask::walk(&path, &db_for(&cli.db, &path), &what, from, &model.common())?,
+        Cmd::Start { path, model } => ask::start(&path, &db_for(&cli.db, &path), &model.common())?,
+        Cmd::Domains { path, model } => ask::domains(&path, &db_for(&cli.db, &path), &model.common())?,
         Cmd::Narrate { path, start, which, model } => ask::narrate(&path, &db_for(&cli.db, &path), &start, which, &model.common())?,
         Cmd::Entries { path } => {
             let store = Store::open(&db_for(&cli.db, &path))?;
