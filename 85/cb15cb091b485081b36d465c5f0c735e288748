@@ -1,0 +1,72 @@
+crates/recon-app/src/settings.rs
+  s_56f6d0e466a12a::t_5157299917016c 1-79,81-118
+  s_56f6d0e466a12a::t_948740ea416fb5 80
+crates/recon-app/examples/icon.rs
+  s_56f6d0e466a12a::t_57a737a20e508a 55-57,79-80
+  s_56f6d0e466a12a::t_10a6be8fe19e32 1-54,58-78,81-96
+crates/recon-app/src/canvas.rs
+  s_56f6d0e466a12a::t_948740ea416fb5 344-345
+  s_56f6d0e466a12a::t_69c20f7c1f8f5d 167-171,370-371,767-770,773-790,908-912,914-918,1546,1569,1582,2312-2314,2733-2736,2765-2781,2791-2797,2858-2866,2877-2890,3091
+  s_56f6d0e466a12a::t_5157299917016c 176-179,366,372-373,376-379,391-403,409-412,2210-2211,2651-2652,2678
+  s_56f6d0e466a12a::t_b9f90b7cf60c6a 28,340-341,2867-2876
+crates/recon-app/src/drawer.rs
+  s_56f6d0e466a12a::t_69c20f7c1f8f5d 172
+  s_56f6d0e466a12a::t_3970089da6eeb1 3-5,11-13,26-55,73-75,97-103,108,121-123,141-171,173-207,221-226,229,237-242,254-262,264-272,277-289,291,294-295,303-321,326-328,334-338,340,343,351-356,358-361,365-369,371,374,379-380,384-416,422,431-449
+  s_56f6d0e466a12a::t_47276f989ce70e 263
+crates/recon-ai/src/session.rs
+  s_56f6d0e466a12a::t_269cdadad5ea03 79-80,294-299,619-630
+packaging/macos/Info.plist
+  s_56f6d0e466a12a::t_ac1920f1a32a01 1-59
+crates/recon-ai/src/cards.rs
+  s_56f6d0e466a12a::t_269cdadad5ea03 18-21,139-219,326-337
+  s_56f6d0e466a12a::t_3f48f1e77b7c4f 338
+mvp-plan.md
+  s_56f6d0e466a12a::t_abf59688b632d2 155-162
+  s_56f6d0e466a12a::t_80abe7817396f3 170,475-496,498-504,506-514,516-523,525,548
+  s_56f6d0e466a12a::t_193fb783593711 497,505,515
+crates/recon-cli/src/main.rs
+  s_56f6d0e466a12a::t_269cdadad5ea03 129-137,312
+crates/recon-app/src/main.rs
+  s_56f6d0e466a12a::t_948740ea416fb5 3-4,18,22,24-35,47-48,53-83,87-89,100-102,104-105,107
+packaging/macos/bundle.sh
+  s_56f6d0e466a12a::t_ac1920f1a32a01 1-43,45-98
+  s_490e4a64191cd7::t_af0a78fb847622 44
+crates/recon-app/src/script.rs
+  s_56f6d0e466a12a::t_b7101899fb61fe 20-21,229-230
+  s_56f6d0e466a12a::t_ef27ceb3dad3b0 23-24,232-237
+  s_56f6d0e466a12a::t_e96b3c9e058edb 231
+crates/recon-app/Cargo.toml
+  s_56f6d0e466a12a::t_10a6be8fe19e32 12-15
+crates/recon-core/src/index.rs
+  s_56f6d0e466a12a::t_5157299917016c 825-830,836
+crates/recon-cli/src/ask.rs
+  s_56f6d0e466a12a::t_269cdadad5ea03 170-189
+.gitignore
+  s_56f6d0e466a12a::t_ac1920f1a32a01 6
+Cargo.toml
+  s_490e4a64191cd7::t_8da79ea4e4de0a 15-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "85cb15cb091b485081b36d465c5f0c735e288748",
+  "prompts": {},
+  "sessions": {
+    "s_490e4a64191cd7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8800f54f-5cd4-47f7-9b87-5fb7f45a4559",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    },
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "unknown"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
