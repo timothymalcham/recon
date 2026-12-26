@@ -6,7 +6,28 @@ use tree_sitter::Node;
 use super::{Ctx, Visitor, clean_doc, collapse, simple_qual};
 use crate::model::*;
 
-pub struct JsV;
+#[derive(Default)]
+pub struct JsV {
+    /// Locals made with `new`, `const x = new Thing()`: the function they are
+    /// in, their name and the class. A method called on one is recorded
+    /// against the class, so the resolver can look for it there.
+    made: Vec<(Option<u32>, String, String)>,
+}
+
+impl JsV {
+    /// Notes what a local now holds: an instance of a class, or something unknown.
+    fn assign(&mut self, cx: &Ctx, name: Node, value: Option<Node>) {
+        if name.kind() != "identifier" {
+            return;
+        }
+        let (scope, name) = (cx.enclosing_fn(), cx.text(name));
+        self.made.retain(|m| !(m.0 == scope && m.1 == name));
+        let class = value.filter(|v| v.kind() == "new_expression").and_then(|v| v.child_by_field_name("constructor"));
+        if let Some(class) = class.filter(|c| c.kind() == "identifier") {
+            self.made.push((scope, name.to_string(), format!("{}()", cx.text(class))));
+        }
+    }
+}
 
 impl Visitor for JsV {
     fn visit(&mut self, n: Node, cx: &mut Ctx) -> bool {
@@ -41,7 +62,17 @@ impl Visitor for JsV {
                     }
                 }
             }
-            "variable_declarator" => declarator(cx, n),
+            "variable_declarator" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    self.assign(cx, name, n.child_by_field_name("value"));
+                }
+                declarator(cx, n)
+            }
+            "assignment_expression" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    self.assign(cx, left, n.child_by_field_name("right"));
+                }
+            }
             "extends_clause" => {
                 if let Some(v) = n.child_by_field_name("value") {
                     heritage(cx, v, RefKind::Extends);
@@ -79,7 +110,13 @@ impl Visitor for JsV {
                         }
                     }
                     "member_expression" => {
-                        let qual = f.child_by_field_name("object").map(|o| member_qual(cx, o)).unwrap_or("");
+                        let obj = f.child_by_field_name("object");
+                        let scope = cx.enclosing_fn();
+                        let made = obj
+                            .filter(|o| o.kind() == "identifier")
+                            .and_then(|o| self.made.iter().find(|m| m.0 == scope && m.1 == cx.text(o)))
+                            .map(|m| m.2.as_str());
+                        let qual = made.or(obj.map(|o| member_qual(cx, o))).unwrap_or("");
                         cx.add_ref(RefKind::Method, cx.field_text(f, "property"), qual, n);
                     }
                     _ => {}

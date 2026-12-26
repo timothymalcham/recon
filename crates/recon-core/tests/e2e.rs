@@ -133,6 +133,37 @@ fn python_follows_imports_reexports_and_base_classes() {
     assert!(r.file_dep("app/views.py", "app/models.py"));
 }
 
+/// `x = Thing(); x.go()` is followed to `Thing.go`, but only when `Thing` is a
+/// class and only from the assignment nearest above the call.
+#[test]
+fn python_follows_a_local_made_from_a_class() {
+    let r = build(
+        "python-locals",
+        &[
+            (
+                "tool/runner.py",
+                "class Runner:\n    def execute(self):\n        pass\n\n\
+                 class Other:\n    def execute(self):\n        pass\n\n\
+                 def pick():\n    return Runner()\n",
+            ),
+            (
+                "tool/main.py",
+                "from tool.runner import Runner, pick\nfrom tool import runner\n\n\
+                 def direct():\n    r = Runner()\n    r.execute()\n\n\
+                 def dotted():\n    r = runner.Other()\n    r.execute()\n\n\
+                 def remade():\n    r = Runner()\n    r = pick()\n    r.execute()\n\n\
+                 def handed(r):\n    r.execute()\n",
+            ),
+        ],
+    );
+    assert_eq!(r.edge("direct", "Runner", "execute"), Some(SELF_TYPE));
+    assert_eq!(r.edge("direct", "Other", "execute"), None);
+    assert_eq!(r.edge("dotted", "Other", "execute"), Some(SELF_TYPE));
+    // `pick` is a function, so what it returns is not known: nothing is claimed as fact.
+    assert_ne!(r.edge("remade", "Runner", "execute"), Some(SELF_TYPE));
+    assert_ne!(r.edge("handed", "Runner", "execute"), Some(SELF_TYPE));
+}
+
 #[test]
 fn typescript_follows_aliases_reexports_and_jsx() {
     let r = build(
@@ -156,6 +187,28 @@ fn typescript_follows_aliases_reexports_and_jsx() {
     // JSX use of a default export re-exported under a name.
     assert_eq!(r.edge("App", "", "Button"), Some(RESOLVED));
     assert!(r.file_dep("src/app.tsx", "src/lib/math.ts"));
+}
+
+/// `const x = new Thing(); x.go()` is followed to `Thing.go`.
+#[test]
+fn typescript_follows_a_local_made_with_new() {
+    let r = build(
+        "ts-locals",
+        &[
+            ("src/queue.ts", "export class Queue {\n  push() {}\n}\n\nexport class Stack {\n  push() {}\n}\n"),
+            (
+                "src/main.ts",
+                "import { Queue, Stack } from './queue';\n\n\
+                 export function fill() {\n  const q = new Queue();\n  q.push();\n}\n\n\
+                 export function swap() {\n  let s = new Queue();\n  s = new Stack();\n  s.push();\n}\n\n\
+                 export function given(q) {\n  q.push();\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(r.edge("fill", "Queue", "push"), Some(SELF_TYPE));
+    assert_eq!(r.edge("fill", "Stack", "push"), None);
+    assert_eq!(r.edge("swap", "Stack", "push"), Some(SELF_TYPE));
+    assert_ne!(r.edge("given", "Queue", "push"), Some(SELF_TYPE));
 }
 
 #[test]
@@ -489,6 +542,15 @@ fn entry_points_flows_and_the_map() {
     assert_eq!(flows[0].boundaries[0].0.label(), "filesystem");
     assert_eq!(flows[0].boundaries[0].1, "std::fs");
     assert_eq!(flows[0].name_matched, 0);
+    // Each step knows the line it is called on, and the function's text can be read.
+    let lines: Vec<u32> = flows[0].hops.iter().map(|h| h.via_line).collect();
+    assert_eq!(lines, vec![0, 4, 8]);
+    let last = &flows[0].hops[2];
+    let file: i64 = store.conn.query_row("SELECT id FROM files WHERE path = ?1", [&last.path], |r| r.get(0)).unwrap();
+    let src = query::source(&store, &s.root, file, last.sym, 2).unwrap();
+    assert_eq!((src.path.as_str(), src.start, src.cut), ("src/load.rs", 3, 1));
+    assert_eq!(src.lines[0], "pub fn read_config() -> String {");
+    assert_eq!(flows[0].boundaries[0].2, 4);
 
     // A script starts at file level.
     let text = query::flows_text(&store, "scripts/fetch.py", 5).unwrap();

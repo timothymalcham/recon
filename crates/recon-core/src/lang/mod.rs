@@ -238,8 +238,8 @@ pub fn extract(lang: Lang, src: &[u8]) -> FileExtract {
         let root = tree.root_node();
         match lang {
             Lang::Rust => walk(root, &mut cx, &mut rust::RustV::default()),
-            Lang::Python => walk(root, &mut cx, &mut python::PyV),
-            _ => walk(root, &mut cx, &mut js::JsV),
+            Lang::Python => walk(root, &mut cx, &mut python::PyV::default()),
+            _ => walk(root, &mut cx, &mut js::JsV::default()),
         }
     }
     let mut out = cx.out;

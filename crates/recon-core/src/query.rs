@@ -382,6 +382,8 @@ pub struct Hop {
     pub line: u32,
     /// How the step into this function was derived (a `Prov` value); 0 for the start.
     pub prov: u8,
+    /// The line in the hop before where this one is called; 0 for the start.
+    pub via_line: u32,
 }
 
 /// A path through the call graph from a starting point to code that leaves
@@ -419,17 +421,17 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         Start::File(file) => -file,
     };
     let mut callees = c.prepare_cached(
-        "SELECT e.dst_sym, MIN(e.prov)
+        "SELECT e.dst_sym, MIN(e.prov), MIN(e.line)
          FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
          WHERE e.src_sym = ?1 AND e.kind IN (1, 2) AND d.kind IN (2, 3) AND f.flags & 2 = 0
          GROUP BY e.dst_sym",
     )?;
     let mut marks = c.prepare_cached("SELECT kind, lib, line FROM boundaries WHERE src_sym = ?1 ORDER BY kind")?;
 
-    // Cheapest-first walk. node → (cost, came from, provenance of that step).
-    let mut best: HashMap<i64, (u32, Option<i64>, u8)> = HashMap::new();
+    // Cheapest-first walk. node → (cost, came from, provenance and line of that step).
+    let mut best: HashMap<i64, (u32, Option<i64>, u8, u32)> = HashMap::new();
     let mut heap = BinaryHeap::new();
-    best.insert(origin, (0, None, 0));
+    best.insert(origin, (0, None, 0, 0));
     heap.push(Reverse((0u32, origin)));
     let mut ends: Vec<(u32, i64, Vec<(Boundary, String, u32)>)> = Vec::new();
     let mut visited = 0;
@@ -451,14 +453,14 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         if cost >= MAX_COST || visited >= MAX_VISITED {
             continue;
         }
-        let next: Vec<(i64, u8)> =
-            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (dst, prov) in next {
+        let next: Vec<(i64, u8, u32)> =
+            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (dst, prov, line) in next {
             let step = if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 };
             let total = cost + step;
-            let slot = best.entry(dst).or_insert((u32::MAX, None, 0));
+            let slot = best.entry(dst).or_insert((u32::MAX, None, 0, 0));
             if total < slot.0 {
-                *slot = (total, Some(node), prov);
+                *slot = (total, Some(node), prov, line);
                 heap.push(Reverse((total, dst)));
             }
         }
@@ -474,15 +476,15 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         let mut hops = Vec::new();
         let mut cur = Some(end);
         while let Some(node) = cur {
-            let (_, from, prov) = best[&node];
+            let (_, from, prov, via_line) = best[&node];
             let hop = if node < 0 {
                 let path: String = c.query_row("SELECT path FROM files WHERE id = ?1", [-node], |r| r.get(0))?;
-                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov }
+                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov, via_line }
             } else {
                 label.query_row([node], |r| {
                     let (owner, name): (String, String) = (r.get(0)?, r.get(1)?);
                     let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
-                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov })
+                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line })
                 })?
             };
             hops.push(hop);
@@ -525,6 +527,39 @@ pub fn flows_text(store: &Store, what: &str, limit: usize) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// The text of one function, or the top of a file, for showing beside the map.
+pub struct Source {
+    pub path: String,
+    /// The line number of the first line in `lines`.
+    pub start: u32,
+    pub lines: Vec<String>,
+    /// How many of the symbol's lines were left out to stay within the limit.
+    pub cut: u32,
+}
+
+/// Reads a symbol's lines from the file as it is on disk now, or the first
+/// `max_lines` of a file when no symbol is given. Only files the index knows
+/// can be read, which keeps the path inside the repository.
+pub fn source(store: &Store, root: &std::path::Path, file: i64, sym: Option<i64>, max_lines: usize) -> Result<Source> {
+    let c = &store.conn;
+    let path: String = c.query_row("SELECT path FROM files WHERE id = ?1", [file], |r| r.get(0))?;
+    let span: Option<(u32, u32)> = match sym {
+        Some(id) => Some(c.query_row(
+            "SELECT start_line, end_line FROM symbols WHERE id = ?1 AND file_id = ?2",
+            params![id, file],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?),
+        None => None,
+    };
+    let text = std::fs::read_to_string(root.join(&path))?;
+    let (start, end) = span.unwrap_or((1, text.lines().count() as u32));
+    let start = start.max(1);
+    let lines: Vec<String> =
+        text.lines().skip(start as usize - 1).take((end + 1).saturating_sub(start) as usize).take(max_lines).map(str::to_string).collect();
+    let cut = (end + 1).saturating_sub(start).saturating_sub(lines.len() as u32);
+    Ok(Source { path, start, lines, cut })
 }
 
 pub use crate::atlas::NodeKind;

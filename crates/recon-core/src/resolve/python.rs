@@ -276,6 +276,15 @@ impl<'a> PyWorld<'a> {
                     None => self.by_name(r),
                 }
             }
+            // A local made by calling something: `x = Thing(); x.go()`. If
+            // what was called is a class, the method is looked for on it.
+            made if made.ends_with("()") => match self.walk(r.file, &made[..made.len() - 2]) {
+                Some(Bind::Sym(id)) if self.w.sym(id).kind == SymKind::Class => match self.find_member(id, &r.name, 0) {
+                    Some(m) => Outcome::Edge(m, Prov::SelfType),
+                    None => Outcome::Edge(id, Prov::TypeLevel),
+                },
+                _ => self.by_name(r),
+            },
             qual => match self.walk(r.file, qual) {
                 Some(Bind::Module(f)) => match self.lookup(f, &r.name) {
                     Some(Bind::Sym(id)) => Outcome::Edge(id, Prov::Resolved),

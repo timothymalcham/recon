@@ -7,6 +7,11 @@
 //! `pan:<ms>`, `mark` and `stats:<name>` (frame times since the mark),
 //! `dump` (what is on the map, as text), `shot:<name>` (a PNG in
 //! `RECON_SHOTS`, in builds with the `shots` feature) and `quit`.
+//!
+//! For the guide: `entry:<name>` (click an entry point), `flow:<n>` (choose
+//! its nth flow), `step:<n>`, `play` (play or pause), `deepen`, `code` (open
+//! or close the drawer) and `closeflow`. `click:<x>,<y>`, `wheel:<x>,<y>,<dy>`
+//! and `key:<name>` go through the same handlers as the mouse and keyboard.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -134,6 +139,58 @@ impl Script {
                     view.flight = Some(Flight { from, to, start: now, dur: Duration::from_millis(ms), arc: 0.0 });
                     self.wait_until = pause(ms + 50);
                 }
+                "entry" => match view.guide.find_entry(arg) {
+                    Some(i) => {
+                        let started = Instant::now();
+                        view.act(crate::guide::Act::Entry(i));
+                        eprintln!("entry {arg}: {} flows in {:.1} ms", view.guide.flows.len(), started.elapsed().as_secs_f32() * 1000.0);
+                        self.wait_until = pause(100);
+                    }
+                    None => eprintln!("script: no entry point called {arg:?}"),
+                },
+                "flow" => {
+                    view.act(crate::guide::Act::Flow(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)));
+                    self.wait_until = pause(100);
+                }
+                "step" => {
+                    if let Some(play) = &mut view.play {
+                        play.pause();
+                    }
+                    view.go_step(arg.parse::<usize>().unwrap_or(1).saturating_sub(1));
+                    self.wait_until = pause(700);
+                }
+                "play" => {
+                    if let Some(play) = &mut view.play {
+                        play.toggle(now);
+                    }
+                }
+                "deepen" => {
+                    view.deepen();
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "code" => {
+                    view.toggle_code();
+                    self.wait_until = pause(500);
+                }
+                "closeflow" => {
+                    view.close_flow();
+                    self.wait_until = pause(400);
+                }
+                "click" | "wheel" => {
+                    let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                    match (verb, n.as_slice()) {
+                        ("click", [x, y]) => view.click_at(*x, *y),
+                        ("wheel", [x, y, dy]) => view.wheel_at(*x, *y, *dy),
+                        _ => eprintln!("script: {verb} needs numbers, got {arg:?}"),
+                    }
+                    self.wait_until = pause(300);
+                }
+                "key" => {
+                    if !view.press_key(arg) {
+                        eprintln!("script: the key {arg:?} did nothing");
+                    }
+                    self.wait_until = pause(300);
+                }
                 "mark" => {
                     view.stats.frames.clear();
                     view.stats.forced = 0;
@@ -205,7 +262,16 @@ pub fn dump(view: &MapView) {
             None => rows.push((p.depth, y, vec![(p.rect.x.round() as i64, name)])),
         }
     }
-    eprintln!("map: {} items placed, {} links ({} at rest)", view.placed.len().saturating_sub(1), scene.links.len(), scene.links.iter().filter(|l| l.strong).count());
+    for line in view.describe_guide() {
+        eprintln!("{line}");
+    }
+    eprintln!(
+        "map: {} items placed, {} links ({} at rest), installed {} times",
+        view.placed.len().saturating_sub(1),
+        scene.links.len(),
+        scene.links.iter().filter(|l| l.strong).count(),
+        view.stats.installs
+    );
     for (depth, _, mut row) in rows {
         row.sort();
         let names: Vec<String> = row.into_iter().map(|r| r.1).collect();

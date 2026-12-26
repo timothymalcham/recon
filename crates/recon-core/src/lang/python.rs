@@ -3,7 +3,13 @@ use tree_sitter::Node;
 use super::{Ctx, DOC_CAP, Visitor, collapse, simple_qual};
 use crate::model::*;
 
-pub struct PyV;
+#[derive(Default)]
+pub struct PyV {
+    /// Locals made by calling something, `x = Thing(...)`: the function they
+    /// are in, their name and what was called. A method called on one is
+    /// recorded against what was called, so the resolver can try it as a class.
+    made: Vec<(Option<u32>, String, String)>,
+}
 
 impl Visitor for PyV {
     fn visit(&mut self, n: Node, cx: &mut Ctx) -> bool {
@@ -86,9 +92,12 @@ impl Visitor for PyV {
                         "identifier" => cx.add_ref(RefKind::Call, cx.text(f), "", n),
                         "attribute" => {
                             let obj = f.child_by_field_name("object");
+                            let scope = cx.enclosing_fn();
+                            let made = |name: &str| self.made.iter().find(|m| m.0 == scope && m.1 == name).map(|m| m.2.as_str());
                             let qual = match obj {
                                 Some(o) if o.kind() == "call" && cx.field_text(o, "function") == "super" => "super()",
-                                Some(o) if matches!(o.kind(), "identifier" | "attribute") => simple_qual(cx.text(o)),
+                                Some(o) if o.kind() == "identifier" => made(cx.text(o)).unwrap_or(simple_qual(cx.text(o))),
+                                Some(o) if o.kind() == "attribute" => simple_qual(cx.text(o)),
                                 _ => "",
                             };
                             cx.add_ref(RefKind::Method, cx.field_text(f, "attribute"), qual, n);
@@ -98,6 +107,17 @@ impl Visitor for PyV {
                 }
             }
             "assignment" => {
+                // The latest thing a local was made from, for calls on it further down.
+                if let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                    && left.kind() == "identifier"
+                {
+                    let (scope, name) = (cx.enclosing_fn(), cx.text(left));
+                    self.made.retain(|m| !(m.0 == scope && m.1 == name));
+                    let called = if right.kind() == "call" { simple_qual(cx.field_text(right, "function")) } else { "" };
+                    if !called.is_empty() && called.len() <= 60 {
+                        self.made.push((scope, name.to_string(), format!("{called}()")));
+                    }
+                }
                 // Module-level names: `app = FastAPI()`, `DEFAULTS = {...}`.
                 let top = cx.cur().is_none()
                     && n.parent().and_then(|p| p.parent()).map(|g| g.kind()) == Some("module");

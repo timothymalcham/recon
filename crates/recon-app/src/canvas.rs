@@ -7,18 +7,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, FocusHandle, Font,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
+    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, FocusHandle,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels, Render,
-    ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, font, point, prelude::*, px, quad, relative,
+    ScrollEvent, SharedString, Style, TextAlign, TextRun, Window, div, point, prelude::*, px, quad, relative,
     rgb, size,
 };
 use recon_core::atlas::{self, Atlas};
 use recon_core::index::Stage;
+use recon_core::model::Prov;
+use recon_core::query::{self, Start};
+use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 
+use crate::drawer::{Drawer, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
+use crate::flow::{Play, curve_start, route_start};
 use crate::geom::{Camera, Flight, MAX_ZOOM, MIN_ZOOM, Rect, Tween, ease, lerp};
+use crate::guide::{Act, Guide, MAX_FLOWS, RAIL_W, touches};
+use crate::pen::{Face, Pen};
 use crate::saved::{self, Saved};
 use crate::scene::{Kind, Placed, SUB_SIZE, Scene, When, card, compact};
 use crate::script::{After, Script};
@@ -32,7 +39,6 @@ const LINE_HEIGHT: f32 = 1.25;
 const MIN_TEXT_PX: f32 = 3.5;
 const TEXT_LEFT: f32 = 14.0;
 const TEXT_RIGHT: f32 = 12.0;
-const UI_FONT: &str = ".SystemUIFont";
 
 /// A piece of text measured once, drawn at any size.
 struct Label {
@@ -77,6 +83,8 @@ pub struct Stats {
     pub items_drawn: usize,
     pub edges_drawn: usize,
     pub labels_drawn: usize,
+    /// How many times a map has been put in place: once at the start, then once for each change to the index.
+    pub installs: usize,
 }
 
 pub struct MapView {
@@ -93,13 +101,14 @@ pub struct MapView {
     pub indexed_once: bool,
     error: Option<SharedString>,
 
-    font: Font,
-    font_strong: Font,
+    pub pen: Pen,
 
     pub camera: Camera,
     pub flight: Option<Flight>,
     fitted: bool,
-    /// Canvas bounds on screen: x, y, width, height.
+    /// The window: x, y, width, height.
+    whole: (f32, f32, f32, f32),
+    /// The part of the window the map has, between the rail and the drawer.
     view: (f32, f32, f32, f32),
     now: Instant,
     pub placed: Vec<Placed>,
@@ -125,8 +134,28 @@ pub struct MapView {
     /// 0 = bars, 1 = text.
     settle: Tween,
 
+    pub guide: Guide,
+    /// The flow being shown on the map.
+    pub play: Option<Play>,
+    /// For each step of that flow, the deepest thing the map has for it.
+    targets: Vec<usize>,
+    /// For each step, whether it was reached by matching a name.
+    guesses: Vec<bool>,
+    /// Where the flow starts and what it reaches, as the map says it.
+    flow_title: SharedString,
+    flow_touch: SharedString,
+    pub drawer: Drawer,
+    /// Where the mouse button went down, when it was not on the map.
+    press: Option<Press>,
+
     pub stats: Stats,
     pub script: Option<Script>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Rail,
+    Drawer,
 }
 
 impl MapView {
@@ -172,8 +201,6 @@ impl MapView {
             async {}
         })
         .detach();
-        let mut strong = font(UI_FONT);
-        strong.weight = FontWeight::MEDIUM;
         Self {
             focus,
             engine: None,
@@ -186,11 +213,11 @@ impl MapView {
             totals: (0, 0),
             indexed_once: false,
             error: None,
-            font: font(UI_FONT),
-            font_strong: strong,
+            pen: Pen::new(),
             camera: Camera { cx: 0.0, cy: 0.0, zoom: 1.0 },
             flight: None,
             fitted: false,
+            whole: (0.0, 0.0, 1.0, 1.0),
             view: (0.0, 0.0, 1.0, 1.0),
             now,
             placed: Vec::new(),
@@ -209,6 +236,14 @@ impl MapView {
             last_scale_change: now - Duration::from_secs(1),
             moving: false,
             settle: Tween::fixed(1.0),
+            guide: Guide::default(),
+            play: None,
+            targets: Vec::new(),
+            guesses: Vec::new(),
+            flow_title: "".into(),
+            flow_touch: "".into(),
+            drawer: Drawer::default(),
+            press: None,
             stats: Stats::default(),
             script,
         }
@@ -224,6 +259,9 @@ impl MapView {
         self.indexed_once = false;
         self.selected = None;
         self.set_hover(None);
+        self.guide = Guide::default();
+        self.play = None;
+        self.drawer = Drawer::default();
         match Engine::start(root, db) {
             Ok(engine) => {
                 self.repo_name = engine.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
@@ -299,8 +337,11 @@ impl MapView {
     /// Replaces the map with a newer one, keeping what was open, where things
     /// were and what was selected.
     fn install(&mut self, atlas: Arc<Atlas>) {
+        self.stats.installs += 1;
         let key_of = |i: Option<usize>| i.and_then(|i| self.scene.as_ref().map(|s| s.items[i].key.clone()));
         let (selected, hover) = (key_of(self.selected), key_of(self.hover));
+        let reading = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| (e.name.clone(), e.path.clone()));
+        let (flow, step, playing) = (self.guide.flow, self.guide.step, self.play.as_ref().is_some_and(|p| !p.leaving));
         let saved = self.snapshot();
         self.totals = (atlas.root().files, atlas.root().loc);
         let scene = Scene::new(atlas, &saved);
@@ -316,8 +357,12 @@ impl MapView {
         self.lit = None;
         self.lit_mix = Tween::fixed(0.0);
         self.info = None;
+        self.load_guide(reading, flow.filter(|_| playing), step);
         self.relight();
         self.relayout();
+        if self.drawer.is_open() {
+            self.show_code();
+        }
     }
 
     /// Reads a file's symbols into the scene. False if they cannot be read.
@@ -455,6 +500,7 @@ impl MapView {
     /// and works out which resting lines would run behind a card.
     fn relayout(&mut self) {
         self.layout_dirty = true;
+        self.sync_flow();
         let Some(scene) = &mut self.scene else { return };
         let placed = scene.place(When::Settled);
         let mut slot = vec![u32::MAX; scene.items.len()];
@@ -508,8 +554,19 @@ impl MapView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.press_key(event.keystroke.key.as_str()) {
+            cx.notify();
+        }
+    }
+
+    /// A key, by its name. False if it means nothing here.
+    pub fn press_key(&mut self, key: &str) -> bool {
         self.now = Instant::now();
-        match event.keystroke.key.as_str() {
+        let playing = self.play.as_ref().is_some_and(|p| !p.leaving);
+        if playing && self.flow_key(key) {
+            return true;
+        }
+        match key {
             "0" => {
                 let to = self.fit_camera();
                 self.fly_to(to, MOTION);
@@ -525,22 +582,45 @@ impl MapView {
                     self.set_open(item, open);
                 }
             }
+            "c" => self.toggle_code(),
+            "escape" if self.drawer.is_open() => self.drawer.close(self.now),
             "escape" => {
                 self.selected = None;
                 self.relight();
             }
-            _ => return,
+            _ => return false,
         }
-        cx.notify();
+        true
+    }
+
+    /// A click at a point in the window, as the mouse would make it.
+    pub fn click_at(&mut self, x: f32, y: f32) {
+        let position = point(px(x), px(y));
+        self.mouse_down(&MouseDownEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1, first_mouse: false });
+        self.mouse_up(&MouseUpEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1 });
+    }
+
+    /// A turn of the wheel at a point in the window.
+    pub fn wheel_at(&mut self, x: f32, y: f32, dy: f32) {
+        self.scroll(&ScrollEvent {
+            position: point(px(x), px(y)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            ..Default::default()
+        });
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent) {
         if event.button != MouseButton::Left {
             return;
         }
+        let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
+        self.press = self.panel_at(pos);
+        if self.press.is_some() {
+            return;
+        }
         self.flight = None;
         self.anchor = None;
-        self.drag = Some(Drag { last: (event.position.x.into(), event.position.y.into()), moved: 0.0 });
+        self.drag = Some(Drag { last: pos, moved: 0.0 });
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent) {
@@ -559,7 +639,10 @@ impl MapView {
         }
         // A script points at things itself; the real pointer would undo it.
         if self.script.is_none() {
-            let hover = self.hit(pos.0, pos.1).map(|h| h.0);
+            let over = self.panel_at(pos);
+            let rail = self.rail_rect();
+            self.guide.point(&rail, pos.0, pos.1);
+            let hover = if over.is_some() { None } else { self.hit(pos.0, pos.1).map(|h| h.0) };
             self.set_hover(hover);
         }
     }
@@ -568,12 +651,33 @@ impl MapView {
         if event.button != MouseButton::Left {
             return;
         }
+        let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
+        if let Some(press) = self.press.take() {
+            if self.panel_at(pos) != Some(press) {
+                return;
+            }
+            self.now = Instant::now();
+            match press {
+                Press::Rail => {
+                    let rail = self.rail_rect();
+                    if let Some(act) = self.guide.click(&rail, pos.0, pos.1) {
+                        self.act(act);
+                    }
+                }
+                Press::Drawer => {
+                    if self.drawer.click(&self.drawer_rect().0, pos.0, pos.1) {
+                        self.drawer.close(self.now);
+                    }
+                }
+            }
+            return;
+        }
         let Some(drag) = self.drag.take() else { return };
         if drag.moved >= 4.0 {
             return;
         }
         self.now = Instant::now();
-        let hit = self.hit(event.position.x.into(), event.position.y.into());
+        let hit = self.hit(pos.0, pos.1);
         let Some(scene) = &mut self.scene else { return };
         match hit {
             None => self.selected = None,
@@ -596,11 +700,25 @@ impl MapView {
             }
         }
         self.relight();
+        if self.drawer.is_open() && self.play.is_none() && self.selected.is_some() {
+            self.show_code();
+        }
     }
 
     fn scroll(&mut self, event: &ScrollEvent) {
         let delta = event.delta.pixel_delta(px(16.0));
         let (dx, dy): (f32, f32) = (delta.x.into(), delta.y.into());
+        match self.panel_at((event.position.x.into(), event.position.y.into())) {
+            Some(Press::Rail) => {
+                let rail = self.rail_rect();
+                return self.guide.scroll_by(&rail, dy);
+            }
+            Some(Press::Drawer) => {
+                let rect = Rect { w: self.drawer_rect().1, ..self.drawer_rect().0 };
+                return self.drawer.scroll_by(&rect, dy, Instant::now());
+            }
+            None => {}
+        }
         let zooming = event.modifiers.platform || event.modifiers.control;
         if event.delta.precise() && !zooming {
             // Two fingers on a trackpad move the map.
@@ -624,6 +742,9 @@ impl MapView {
     }
 
     fn pinch(&mut self, event: &PinchEvent) {
+        if self.panel_at((event.position.x.into(), event.position.y.into())).is_some() {
+            return;
+        }
         self.zoom_at(1.0 + event.delta, event.position);
     }
 
@@ -706,11 +827,605 @@ impl MapView {
         Info { item, title: title.into(), lines }
     }
 
+    // ---- the guide ---------------------------------------------------------------
+
+    fn rail_rect(&self) -> Rect {
+        let w = if self.scene.is_some() { RAIL_W.min(self.whole.2 * 0.4) } else { 0.0 };
+        Rect { x: self.whole.0, y: self.whole.1, w, h: self.whole.3 }
+    }
+
+    /// Where the drawer is now, and how wide it is when it is fully out.
+    fn drawer_rect(&self) -> (Rect, f32) {
+        let (w, _) = self.drawer.width(self.whole.2, self.now);
+        let full = crate::drawer::DRAWER_W.min(self.whole.2 * 0.46);
+        (Rect { x: self.whole.0 + self.whole.2 - w, y: self.whole.1, w, h: self.whole.3 }, full)
+    }
+
+    fn view_with(&self, drawer: f32) -> (f32, f32, f32, f32) {
+        let rail = self.rail_rect().w;
+        (self.whole.0 + rail, self.whole.1, (self.whole.2 - rail - drawer).max(1.0), self.whole.3)
+    }
+
+    fn set_view(&mut self) {
+        self.view = self.view_with(self.drawer_rect().0.w);
+    }
+
+    /// The panel a point is over, if it is not over the map.
+    fn panel_at(&self, pos: (f32, f32)) -> Option<Press> {
+        let (drawer, _) = self.drawer_rect();
+        if drawer.w > 1.0 && pos.0 >= drawer.x {
+            Some(Press::Drawer)
+        } else if self.rail_rect().contains(pos.0, pos.1) && self.scene.is_some() {
+            Some(Press::Rail)
+        } else {
+            None
+        }
+    }
+
+    fn reader(&mut self) -> Option<&Store> {
+        if self.reader.is_none() {
+            self.reader = Store::open_reader(&self.engine.as_ref()?.db).ok();
+        }
+        self.reader.as_ref()
+    }
+
+    /// Reads the entry points again after the index has changed, and goes
+    /// back to the entry point, flow and step that were being read.
+    fn load_guide(&mut self, reading: Option<(String, String)>, flow: Option<usize>, step: usize) {
+        let entries = self.reader().and_then(|r| query::entries(r).ok()).unwrap_or_default();
+        let repo = self.repo_name.to_string();
+        self.guide.set_entries(entries, &repo);
+        self.play = None;
+        self.targets.clear();
+        let Some((name, path)) = reading else { return };
+        let Some(entry) = self.guide.entries.iter().position(|e| e.name == name && e.path == path) else { return };
+        let flows = self.flows_from(entry);
+        self.guide.choose(Some(entry), flows);
+        let Some(flow) = flow.filter(|&f| f < self.guide.flows.len()) else { return };
+        self.begin_flow(flow, false);
+        // `install` lays the map out next, which puts the path on it; the
+        // step is taken up again once it has.
+        self.guide.set_step(step);
+    }
+
+    fn flows_from(&mut self, entry: usize) -> Vec<query::Flow> {
+        let Some(e) = self.guide.entries.get(entry) else { return Vec::new() };
+        let start = match e.sym {
+            Some(sym) => Start::Function(sym),
+            None => Start::File(e.file),
+        };
+        let found = self.reader().and_then(|r| query::flows(r, start, MAX_FLOWS * 4).ok()).unwrap_or_default();
+        crate::guide::varied(found, MAX_FLOWS)
+    }
+
+    /// Does what a click in the rail asked for.
+    pub fn act(&mut self, act: Act) {
+        self.now = Instant::now();
+        match act {
+            Act::Entry(i) if self.guide.chosen == Some(i) => {
+                self.close_flow();
+                self.guide.choose(None, Vec::new());
+            }
+            Act::Entry(i) => {
+                let flows = self.flows_from(i);
+                let none = flows.is_empty();
+                self.close_flow();
+                self.guide.choose(Some(i), flows);
+                if none {
+                    self.show_entry(i);
+                } else {
+                    self.start_flow(0);
+                }
+            }
+            Act::Flow(f) => self.start_flow(f),
+            Act::Step(step) => {
+                if let Some(play) = &mut self.play {
+                    play.pause();
+                }
+                self.go_step(step);
+                self.show_code();
+            }
+            Act::Deeper => self.deepen(),
+            Act::All(_) => {}
+        }
+    }
+
+    /// An entry point with no path to follow: shows where it is.
+    fn show_entry(&mut self, entry: usize) {
+        let Some(path) = self.guide.entries.get(entry).map(|e| e.path.clone()) else { return };
+        let Some(scene) = &mut self.scene else { return };
+        let Some(file) = scene.file_item(&path) else { return };
+        let changed = scene.bring_out(file);
+        let at = scene.on_map(file);
+        if changed {
+            self.relayout();
+        }
+        self.select(Some(at));
+        if let Some(scene) = &mut self.scene
+            && let Some(r) = scene.place(When::Settled).iter().find(|p| p.item == at).map(|p| p.rect)
+        {
+            self.show_rect(&r, false);
+        }
+    }
+
+    /// Puts a flow on the map and plays it from its first step.
+    pub fn start_flow(&mut self, flow: usize) {
+        if flow >= self.guide.flows.len() {
+            return;
+        }
+        self.begin_flow(flow, true);
+        self.selected = None;
+        self.relayout();
+        self.frame_flow();
+        self.relight();
+        if self.drawer.is_open() {
+            self.show_code();
+        }
+    }
+
+    fn begin_flow(&mut self, flow: usize, play: bool) {
+        self.guide.set_flow(Some(flow));
+        let mut next = Play::new(self.now);
+        if self.play.as_ref().is_some_and(|p| !p.leaving) || !play {
+            next.mix = Tween::fixed(1.0);
+        }
+        next.auto = play;
+        self.play = Some(next);
+        let entry = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| e.name.clone()).unwrap_or_default();
+        self.flow_title = entry.into();
+        let Some(flow) = self.guide.current_flow() else { return };
+        self.flow_touch = touches(flow).into();
+        self.guesses = flow.hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
+    }
+
+    /// Takes the flow off the map.
+    pub fn close_flow(&mut self) {
+        if let Some(play) = &mut self.play {
+            play.leave(self.now);
+        }
+        self.guide.set_flow(None);
+        self.guide.set_deeper(false);
+    }
+
+    /// Works out which box on the map each step of the flow is in. Called
+    /// whenever the map changes, so the path follows what is on screen.
+    fn sync_flow(&mut self) {
+        let (Some(play), Some(scene)) = (&mut self.play, &mut self.scene) else { return };
+        if play.leaving {
+            return;
+        }
+        let Some(flow) = self.guide.current_flow() else { return };
+        let found: Vec<Option<usize>> = flow
+            .hops
+            .iter()
+            .map(|hop| {
+                let file = scene.file_item(&hop.path)?;
+                Some(hop.sym.and_then(|sym| scene.sym_item(file, sym)).unwrap_or(file))
+            })
+            .collect();
+        // A step in a file the map does not have stays with the step before it.
+        let Some(mut last) = found.iter().flatten().next().copied() else {
+            play.set_stops(&[], self.now);
+            self.targets.clear();
+            return;
+        };
+        let targets: Vec<usize> = found
+            .into_iter()
+            .map(|t| {
+                last = t.unwrap_or(last);
+                last
+            })
+            .collect();
+        // A stop is never the "+ N more" card: what it hides is brought out.
+        for &target in &targets {
+            scene.bring_out(target);
+        }
+        let items: Vec<usize> = targets.iter().map(|&t| scene.on_map(t)).collect();
+        play.set_stops(&items, self.now);
+        self.targets = targets;
+        let step = self.guide.step.min(play.steps().saturating_sub(1));
+        if step != play.step {
+            play.go(step, self.now);
+        }
+        let deeper = !self.deeper_stops().is_empty();
+        self.guide.set_deeper(deeper);
+    }
+
+    /// The stops that are closed boxes with the path's steps somewhere inside.
+    fn deeper_stops(&self) -> Vec<usize> {
+        let (Some(play), Some(scene), Some(flow)) = (&self.play, &self.scene, self.guide.current_flow()) else { return Vec::new() };
+        let mut out: Vec<usize> = Vec::new();
+        for stop in &play.stops {
+            let inside = (stop.first..=stop.last).any(|s| {
+                self.targets.get(s).is_some_and(|&t| t != stop.item)
+                    || (scene.needs_file(stop.item).is_some() && flow.hops.get(s).is_some_and(|h| h.sym.is_some()))
+            });
+            if inside && scene.openable(stop.item) && !scene.is_open(stop.item) && !out.contains(&stop.item) {
+                out.push(stop.item);
+            }
+        }
+        out
+    }
+
+    /// Opens the boxes the path stops at, so that it is drawn one level
+    /// further in: crates become files, files become functions.
+    pub fn deepen(&mut self) {
+        let stops = self.deeper_stops();
+        if stops.is_empty() {
+            return;
+        }
+        self.now = Instant::now();
+        for item in stops {
+            if !self.load_file(item) {
+                continue;
+            }
+            if let Some(scene) = &mut self.scene {
+                scene.set_open(item, true, self.now, MOTION);
+            }
+        }
+        self.restore_files();
+        self.anchor = None;
+        self.relayout();
+        self.frame_flow();
+        self.relight();
+        self.touch();
+    }
+
+    /// Moves the camera, if it has to, so that every stop of the flow can be seen.
+    fn frame_flow(&mut self) {
+        let (Some(play), Some(scene)) = (&self.play, &mut self.scene) else { return };
+        let settled = scene.place(When::Settled);
+        let mut span: Option<Rect> = None;
+        for stop in &play.stops {
+            let Some(r) = settled.iter().find(|p| p.item == stop.item).map(|p| p.rect) else { continue };
+            span = Some(match span {
+                None => r,
+                Some(s) => {
+                    let (x, y) = (s.x.min(r.x), s.y.min(r.y));
+                    Rect { x, y, w: (s.x + s.w).max(r.x + r.w) - x, h: (s.y + s.h).max(r.y + r.h) - y }
+                }
+            });
+        }
+        if let Some(span) = span {
+            self.show_rect(&span, true);
+        }
+    }
+
+    /// Moves the camera so that a part of the map is in view, as the view
+    /// will be once the drawer has finished moving. It zooms out if it has
+    /// to, and in only when asked to and the part is small on screen.
+    fn show_rect(&mut self, r: &Rect, closer: bool) {
+        let view = self.view_with(self.drawer.width(self.whole.2, self.now).1);
+        let (vcx, vcy) = (view.0 + view.2 / 2.0, view.1 + view.3 / 2.0);
+        let cam = self.flight.map(|f| f.to).unwrap_or(self.camera);
+        let (x, y) = cam.to_screen(r.x, r.y, vcx, vcy);
+        let (w, h) = (r.w * cam.zoom, r.h * cam.zoom);
+        // Room for the flow's caption above and what it reaches below.
+        let (left, top, right, bottom) = (view.0 + 36.0, view.1 + 84.0, view.0 + view.2 - 36.0, view.1 + view.3 - 84.0);
+        let small = closer && w < (right - left) * 0.3 && h < (bottom - top) * 0.3;
+        if x >= left && y >= top && x + w <= right && y + h <= bottom && !small {
+            return;
+        }
+        let most = if small { cam.zoom.max(0.9) } else { cam.zoom };
+        let zoom = ((right - left) / r.w.max(1.0)).min((bottom - top) / r.h.max(1.0)).min(most).clamp(MIN_ZOOM, MAX_ZOOM);
+        let (cx, cy) = r.center();
+        self.fly_to(Camera { cx, cy, zoom }, MOTION);
+    }
+
+    /// Moves the flow to one of its steps.
+    pub fn go_step(&mut self, step: usize) {
+        self.now = Instant::now();
+        let Some(play) = &mut self.play else { return };
+        play.go(step, self.now);
+        self.guide.set_step(play.step);
+        let stop = play.at.get(play.step).and_then(|&n| play.stops.get(n)).map(|s| s.item);
+        if self.drawer.is_open() {
+            self.show_code();
+        }
+        // A stop that has been moved out of sight is brought back.
+        if let (Some(stop), Some(scene)) = (stop, &mut self.scene)
+            && let Some(r) = scene.place(When::Settled).iter().find(|p| p.item == stop).map(|p| p.rect)
+        {
+            self.show_rect(&r, false);
+        }
+    }
+
+    /// A key pressed while a flow is on the map. False if it means nothing here.
+    fn flow_key(&mut self, key: &str) -> bool {
+        let Some(play) = &mut self.play else { return false };
+        let step = play.step;
+        match key {
+            "right" | "down" => {
+                play.pause();
+                self.go_step(step + 1);
+            }
+            "left" | "up" => {
+                play.pause();
+                self.go_step(step.saturating_sub(1));
+            }
+            "space" => {
+                if play.is_last() {
+                    play.restart(self.now);
+                    self.guide.set_step(0);
+                    if self.drawer.is_open() {
+                        self.show_code();
+                    }
+                } else {
+                    play.toggle(self.now);
+                }
+            }
+            "enter" => self.toggle_code(),
+            "d" => self.deepen(),
+            "escape" if self.drawer.is_open() => self.drawer.close(self.now),
+            "escape" => self.close_flow(),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn toggle_code(&mut self) {
+        if self.drawer.is_open() {
+            self.drawer.close(self.now);
+        } else {
+            self.show_code();
+        }
+    }
+
+    /// Opens the drawer on the step of the flow being read, or failing that
+    /// on what is selected on the map.
+    pub fn show_code(&mut self) {
+        let playing = self.play.as_ref().is_some_and(|p| !p.leaving);
+        let shown = if playing { self.step_code() } else { self.selected.and_then(|item| self.item_code(item)) };
+        if let Some(shown) = shown {
+            self.drawer.show(shown, Instant::now());
+            if let Some(stop) = self.play.as_ref().and_then(|p| p.at.get(p.step).and_then(|&n| p.stops.get(n))).map(|s| s.item)
+                && let Some(scene) = &mut self.scene
+                && let Some(r) = scene.place(When::Settled).iter().find(|p| p.item == stop).map(|p| p.rect)
+            {
+                self.show_rect(&r, false);
+            }
+        }
+    }
+
+    fn read_source(&mut self, file: i64, sym: Option<i64>) -> Option<query::Source> {
+        let root = self.engine.as_ref()?.root.clone();
+        query::source(self.reader()?, &root, file, sym, MAX_LINES).ok()
+    }
+
+    /// The function a step of the flow is in, with the line that calls the
+    /// next step marked, or on the last step the lines that leave the process.
+    fn step_code(&mut self) -> Option<Shown> {
+        let flow = self.guide.current_flow()?;
+        let step = self.guide.step.min(flow.hops.len().checked_sub(1)?);
+        let hop = &flow.hops[step];
+        let scene = self.scene.as_ref()?;
+        let file = scene.items[scene.file_item(&hop.path)?].file?;
+        let (sym, title, place) = (hop.sym, hop.name.clone(), format!("{}:{}", hop.path, hop.line));
+        let mut calls = Vec::new();
+        let mut exits = Vec::new();
+        let note = match flow.hops.get(step + 1) {
+            Some(next) => {
+                calls.extend((next.via_line > 0).then_some(next.via_line));
+                let line = if next.via_line > 0 { format!(" on line {}", next.via_line) } else { String::new() };
+                if next.prov >= Prov::Heuristic as u8 {
+                    format!("Step {} of {}  \u{b7}  seems to call {}{line}: matched by name only", step + 1, flow.hops.len(), next.name)
+                } else {
+                    format!("Step {} of {}  \u{b7}  calls {}{line}", step + 1, flow.hops.len(), next.name)
+                }
+            }
+            None => {
+                let mut said: Vec<String> = Vec::new();
+                for (kind, lib, line) in &flow.boundaries {
+                    exits.push(*line);
+                    let what = match kind {
+                        Boundary::Database => "a database",
+                        Boundary::Network => "the network",
+                        Boundary::Filesystem => "files",
+                        Boundary::Queue => "a queue",
+                        Boundary::Process => "another program",
+                    };
+                    said.push(format!("reaches {what} through {lib} on line {line}"));
+                }
+                format!("Step {} of {}  \u{b7}  {}", step + 1, flow.hops.len(), said.join(", "))
+            }
+        };
+        Some(self.shown(file, sym, title, place, note, calls, exits))
+    }
+
+    /// The code behind a card on the map: a function, or the top of a file.
+    fn item_code(&mut self, item: usize) -> Option<Shown> {
+        let scene = self.scene.as_ref()?;
+        let it = scene.items.get(item)?;
+        let mut holder = item;
+        while scene.items[holder].kind != Kind::File {
+            holder = scene.items[holder].parent?;
+        }
+        let file = scene.items[holder].file?;
+        let path = scene.items[holder].key.clone();
+        let (sym, title, place) = match it.kind {
+            Kind::Sym(_) => (it.sym, format!("{} {}", it.tag, it.title), format!("{path}:{}", it.line)),
+            _ => (None, it.title.clone(), path),
+        };
+        Some(self.shown(file, sym, title, place, String::new(), Vec::new(), Vec::new()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shown(&mut self, file: i64, sym: Option<i64>, title: String, place: String, note: String, calls: Vec<u32>, exits: Vec<u32>) -> Shown {
+        match self.read_source(file, sym) {
+            Some(src) => {
+                let note = match (note.is_empty(), src.lines.len()) {
+                    (true, 1) => "1 line".to_string(),
+                    (true, n) => format!("{n} lines"),
+                    _ => note,
+                };
+                Shown {
+                    title: title.into(),
+                    place: place.into(),
+                    note: note.into(),
+                    start: src.start,
+                    lines: {
+                        // A method is indented by the block it sits in; that is not shown.
+                        let lines: Vec<String> = src.lines.iter().map(|l| l.replace('\t', "    ")).collect();
+                        let inset = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+                        lines.iter().map(|l| Shown::tidy(l.get(inset..).unwrap_or(""))).collect()
+                    },
+                    cut: src.cut,
+                    calls,
+                    exits,
+                }
+            }
+            None => Shown {
+                title: title.into(),
+                place: place.into(),
+                note: "This file could not be read.".into(),
+                start: 1,
+                lines: Vec::new(),
+                cut: 0,
+                calls: Vec::new(),
+                exits: Vec::new(),
+            },
+        }
+    }
+
+    /// The flow's path: the whole way faintly, and brightly as far as it has been played.
+    fn paint_path(&self, cards: &[(usize, Rect)], window: &mut Window) {
+        let Some(play) = &self.play else { return };
+        let now = self.now;
+        let mix = play.mix.value(now);
+        if mix < 0.01 || play.stops.len() < 2 {
+            return;
+        }
+        let head = play.head.value(now);
+        let zoom = self.camera.zoom;
+        let rect = |item: usize| self.place_of(item).filter(|p| p.alpha > 0.05).map(|p| (self.screen_rect(&p.rect), p.scale * zoom));
+        for n in 0..play.stops.len() - 1 {
+            let (from, to) = (play.stops[n], play.stops[n + 1]);
+            let (Some((a, scale)), Some((b, _))) = (rect(from.item), rect(to.item)) else { continue };
+            let (way, heading, curved) = path_between(&a, &b, scale, cards, (from.item, to.item));
+            let guess = self.guesses.get(to.first).copied().unwrap_or(false);
+            stroke_line(window, &way, 1.2, col(EDGE, 0.34 * mix), guess, curved);
+            let done = (head - n as f32).clamp(0.0, 1.0);
+            if done <= 0.0 {
+                continue;
+            }
+            let color = col(ACCENT, 0.95 * mix);
+            let part = if done >= 1.0 {
+                way.clone()
+            } else if curved {
+                curve_start(&way, done)
+            } else {
+                route_start(&way, done)
+            };
+            if part.len() < 2 {
+                continue;
+            }
+            stroke_line(window, &part, 2.0, color, guess, curved);
+            let tip = part[part.len() - 1];
+            if done >= 1.0 {
+                arrow_head(window, tip, heading, (7.0 * zoom).clamp(5.0, 9.0), color);
+            } else {
+                plain(window, tip.0 - 3.5, tip.1 - 3.5, 7.0, 7.0, color);
+            }
+        }
+    }
+
+    /// What is written on the flow's path: the number of each stop, and at
+    /// the last one what the flow reaches there.
+    fn paint_flow(&self, _cards: &[(usize, Rect)], window: &mut Window, cx: &mut App) {
+        let Some(play) = &self.play else { return };
+        let now = self.now;
+        let mix = play.mix.value(now);
+        if mix < 0.01 {
+            return;
+        }
+        let head = play.head.value(now);
+        for (n, stop) in play.stops.iter().enumerate() {
+            let Some(r) = self.place_of(stop.item).filter(|p| p.alpha > 0.05).map(|p| self.screen_rect(&p.rect)) else { continue };
+            let lit = ((head - n as f32 + 0.2) * 5.0).clamp(0.0, 1.0);
+            if r.h < 12.0 {
+                plain(window, r.x + r.w - 3.0, r.y - 3.0, 6.0, 6.0, col(blend(TEXT_FAINT, ACCENT, lit), mix));
+                continue;
+            }
+            let label: SharedString = if stop.first == stop.last {
+                (stop.first + 1).to_string().into()
+            } else {
+                format!("{}\u{2013}{}", stop.first + 1, stop.last + 1).into()
+            };
+            let w = self.ui_width(&label, true, 10.5, window) + 12.0;
+            // On the corner, half outside the card, so that it covers little of the name.
+            let (x, y) = (r.x + r.w - w * 0.6, r.y - 10.0);
+            window.paint_quad(quad(
+                Bounds { origin: point(px(x), px(y)), size: size_of(w, 17.0) },
+                px(8.5),
+                col(blend(PANEL, ACCENT, lit), mix),
+                px(1.0),
+                col(blend(CARD_BORDER, ACCENT, lit), mix),
+                BorderStyle::Solid,
+            ));
+            let ink = if lit > 0.5 { col(PANEL, mix) } else { col(TEXT_DIM, mix) };
+            self.ui_text(&label, true, x + 6.0, y + 1.5, 10.5, ink, window, cx);
+        }
+        // Where the flow leaves the process.
+        let arrived = play.arrived.value(now) * mix;
+        if arrived > 0.01
+            && let Some(last) = play.stops.last()
+            && let Some(r) = self.place_of(last.item).filter(|p| p.alpha > 0.05).map(|p| self.screen_rect(&p.rect))
+        {
+            let w = self.ui_width(&self.flow_touch, false, 11.5, window) + 22.0;
+            // On the side away from where the path comes in, if there is room there.
+            let from_below = play.stops.len() >= 2
+                && self.place_of(play.stops[play.stops.len() - 2].item).is_some_and(|p| self.screen_rect(&p.rect).center().1 > r.center().1);
+            let room_below = r.y + r.h + 12.0 + 24.0 < self.view.1 + self.view.3 - 40.0;
+            let room_above = r.y - 12.0 - 24.0 > self.view.1 + 70.0;
+            let below = if from_below { !room_above } else { room_below };
+            let y = if below { r.y + r.h + 12.0 } else { r.y - 12.0 - 24.0 };
+            let x = (r.x + r.w / 2.0 - w / 2.0).clamp(self.view.0 + 8.0, (self.view.0 + self.view.2 - w - 8.0).max(self.view.0 + 8.0));
+            let stem = if below { (r.y + r.h, 12.0) } else { (r.y - 12.0, 12.0) };
+            plain(window, (r.x + r.w / 2.0).clamp(x + 10.0, x + w - 10.0) - 0.75, stem.0, 1.5, stem.1, col(INCOMING, 0.8 * arrived));
+            window.paint_quad(quad(
+                Bounds { origin: point(px(x), px(y)), size: size_of(w, 24.0) },
+                px(12.0),
+                col(PANEL, 0.96 * arrived),
+                px(1.0),
+                col(INCOMING, 0.85 * arrived),
+                BorderStyle::Solid,
+            ));
+            self.ui_text(&self.flow_touch, false, x + 11.0, y + 4.0, 11.5, col(INCOMING, arrived), window, cx);
+        }
+    }
+
+    /// The guide, the flow and the drawer as text, for a script.
+    pub fn describe_guide(&self) -> Vec<String> {
+        let mut out = self.guide.describe();
+        if let Some(play) = &self.play {
+            let names: Vec<String> = play
+                .stops
+                .iter()
+                .map(|s| {
+                    let title = self.scene.as_ref().map(|sc| sc.items[s.item].title.clone()).unwrap_or_default();
+                    if s.first == s.last { format!("{} {title}", s.first + 1) } else { format!("{}-{} {title}", s.first + 1, s.last + 1) }
+                })
+                .collect();
+            out.push(format!("flow: step {} of {}, playing={} | stops: {}", play.step + 1, play.steps(), play.auto, names.join(" > ")));
+        }
+        out.extend(self.drawer.describe());
+        out
+    }
+
     // ---- per-frame update --------------------------------------------------------
 
     /// Advances every animation to `now`. Returns whether another frame is needed.
     fn tick(&mut self, now: Instant) -> bool {
         self.now = now;
+        self.set_view();
+        if let Some(step) = self.play.as_mut().and_then(|p| p.due(now)) {
+            self.go_step(step);
+            self.now = now;
+        }
+        if self.play.as_ref().is_some_and(|p| p.gone(now)) {
+            self.play = None;
+            self.targets.clear();
+        }
         let mut scripted = false;
         if let Some(mut script) = self.script.take() {
             scripted = script.drive(self, now);
@@ -770,6 +1485,8 @@ impl MapView {
             || moving
             || self.settle.active(now)
             || self.lit_mix.active(now)
+            || self.play.as_ref().is_some_and(|p| p.animating(now))
+            || self.drawer.animating(now)
             || scripted
     }
 
@@ -798,14 +1515,7 @@ impl MapView {
     }
 
     fn run(&self, len: usize, strong: bool, color: Hsla) -> TextRun {
-        TextRun {
-            len,
-            font: if strong { self.font_strong.clone() } else { self.font.clone() },
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }
+        self.pen.run(len, if strong { Face::Strong } else { Face::Plain }, color)
     }
 
     fn ensure_labels(&mut self, item: usize, window: &mut Window) {
@@ -869,17 +1579,13 @@ impl MapView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ui_text(&self, text: &SharedString, strong: bool, x: f32, y: f32, size: f32, color: Hsla, window: &mut Window, cx: &mut App) -> f32 {
-        let run = self.run(text.len(), strong, color);
-        let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
-        let width: f32 = line.width.into();
-        let _ = line.paint(point(px(x), px(y)), px(size * 1.4), TextAlign::Left, None, window, cx);
-        width
+        self.pen.text(text, if strong { Face::Strong } else { Face::Plain }, x, y, size, color, window, cx)
     }
 
     fn ui_width(&self, text: &SharedString, strong: bool, size: f32, window: &mut Window) -> f32 {
-        let run = self.run(text.len(), strong, gpui::black());
-        window.text_system().shape_line(text.clone(), px(size), &[run], None).width.into()
+        self.pen.width(text, if strong { Face::Strong } else { Face::Plain }, size, window)
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -887,7 +1593,8 @@ impl MapView {
         let interval = self.stats.last_start.map(|last| started.duration_since(last).as_secs_f32() * 1000.0);
         self.stats.last_start = Some(started);
 
-        self.view = (bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into());
+        self.whole = (bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into());
+        self.set_view();
         window.paint_quad(gpui::fill(bounds, rgb(BG)));
         if self.scene.is_none() {
             self.paint_waiting(window, cx);
@@ -902,7 +1609,9 @@ impl MapView {
         let cam = self.camera;
         let screen = Rect { x: self.view.0, y: self.view.1, w: self.view.2, h: self.view.3 };
         let mix = self.settle.value(now);
-        let lit_mix = self.lit_mix.value(now);
+        // A flow on the map has the stage to itself: what is lit steps back for it.
+        let flow_mix = self.play.as_ref().map(|p| p.mix.value(now)).unwrap_or(0.0);
+        let lit_mix = self.lit_mix.value(now) * (1.0 - flow_mix);
         let lit = self.lit.filter(|_| lit_mix > 0.001);
 
         // What to draw: every placed item that is on screen, parents first.
@@ -960,10 +1669,30 @@ impl MapView {
                 near[d.item] |= inside.is_some();
             }
         }
+        // With a flow on the map, what it does not pass through steps back,
+        // and each box it stops at lights up as the path gets there.
+        let mut reach: Vec<Option<f32>> = Vec::new();
+        let mut current = None;
+        if let Some(play) = self.play.as_ref().filter(|_| flow_mix > 0.001) {
+            reach.resize(scene.items.len(), None);
+            let head = play.head.value(now);
+            for (n, stop) in play.stops.iter().enumerate() {
+                let lit = ((head - n as f32 + 0.2) * 5.0).clamp(0.0, 1.0);
+                if let Some(slot) = reach.get_mut(stop.item) {
+                    *slot = Some(slot.unwrap_or(0.0).max(lit));
+                }
+            }
+            current = play.at.get(play.step).and_then(|&n| play.stops.get(n)).map(|s| s.item);
+        }
         let fade = |item: usize| -> f32 {
             let tests = if scene.items[item].tests { 0.62 } else { 1.0 };
             let dim = if lit.is_none() || near[item] { 1.0 } else { lerp(1.0, 0.32, lit_mix) };
-            tests * dim
+            let aside = if reach.get(item).is_some_and(|r| r.is_some()) { 1.0 } else { lerp(1.0, 0.36, flow_mix) };
+            tests * dim * aside
+        };
+        let cards: Vec<(usize, Rect)> = match &self.play {
+            Some(_) => draws.iter().filter(|d| d.open <= 0.0).map(|d| (d.item, d.r)).collect(),
+            None => Vec::new(),
         };
 
         self.stats.items_drawn = draws.len();
@@ -971,7 +1700,7 @@ impl MapView {
         self.stats.labels_drawn = 0;
         let mut labels_drawn = 0;
         let mut edges_drawn = 0;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask { bounds: bounds_of(&screen) }), |window| {
             // Open boxes, outermost first. Everything in one `paint_layer`
             // shares a draw order; without it GPUI gives each primitive its own.
             window.paint_layer(|window| {
@@ -1053,7 +1782,7 @@ impl MapView {
                 // A line that would run behind a card seems to stop at it,
                 // which says something untrue. It waits for its item to be lit.
                 for line in quiet.iter().filter(|q| !q.blocked) {
-                    let color = col(EDGE, 0.26 * line.alpha * lerp(1.0, 0.3, lit_mix));
+                    let color = col(EDGE, 0.26 * line.alpha * lerp(1.0, 0.3, lit_mix) * lerp(1.0, 0.3, flow_mix));
                     stroke_route(window, &line.curve, line.width, color, false);
                     arrow_head(window, line.curve[3], line.heading, head, color);
                 }
@@ -1064,8 +1793,11 @@ impl MapView {
                     let it = &scene.items[d.item];
                     let alpha = d.alpha * fade(d.item);
                     let selected = self.selected == Some(d.item);
+                    let on_path = reach.get(d.item).copied().flatten();
                     let border = if selected {
                         col(ACCENT, alpha)
+                    } else if let Some(lit) = on_path {
+                        col(blend(CARD_BORDER, ACCENT, (0.25 + 0.75 * lit) * flow_mix), alpha)
                     } else if self.hover == Some(d.item) {
                         col(TEXT_DIM, alpha)
                     } else if let Some(Some(tint)) = role.get(d.item) {
@@ -1078,7 +1810,7 @@ impl MapView {
                         bounds_of(&d.r),
                         px((7.0 * d.s).min(d.r.h / 2.0)),
                         col(CARD, alpha * if quiet_kind { 0.45 } else { 1.0 }),
-                        px(if selected { 1.5 } else { 1.0 }),
+                        px(if selected || (current == Some(d.item) && flow_mix > 0.5) { 1.5 } else { 1.0 }),
                         border,
                         BorderStyle::Solid,
                     ));
@@ -1113,6 +1845,7 @@ impl MapView {
                     arrow_head(window, line.route[line.route.len() - 1], line.heading, head, color);
                 }
             });
+            window.paint_layer(|window| self.paint_path(&cards, window));
             window.paint_layer(|window| {
                 for d in draws.iter().filter(|d| d.r.h >= 6.0) {
                     let it = &scene.items[d.item];
@@ -1131,8 +1864,18 @@ impl MapView {
                     }
                 }
             });
+            window.paint_layer(|window| self.paint_flow(&cards, window, cx));
             window.paint_layer(|window| self.paint_chrome(window, cx));
         });
+        // The rail and the drawer, either side of the map.
+        let rail = self.rail_rect();
+        let (state, busy) = self.state_text();
+        let counts: SharedString =
+            format!("{} files  \u{b7}  {} lines", compact(self.totals.0 as u64), compact(self.totals.1)).into();
+        let title = self.repo_name.clone();
+        window.paint_layer(|window| self.guide.paint(&self.pen, &rail, &title, &counts, (&state, busy), window, cx));
+        let (drawer, full) = self.drawer_rect();
+        window.paint_layer(|window| self.drawer.paint(&self.pen, &drawer, full, now, window, cx));
         self.stats.edges_drawn = edges_drawn;
         self.stats.labels_drawn = labels_drawn;
 
@@ -1176,48 +1919,58 @@ impl MapView {
         plain(window, vcx - w / 2.0, vcy + 26.0, w * share.clamp(0.0, 1.0), h, col(ACCENT, 0.9));
     }
 
-    /// What sits over the map: the repository's name and state, and what the
+    /// What the index is doing, in a few words, and whether it is busy.
+    fn state_text(&self) -> (SharedString, bool) {
+        if let Some(error) = &self.error {
+            return (error.clone(), true);
+        }
+        let engine = self.engine.as_ref();
+        let count = |f: fn(&recon_core::index::Progress) -> usize| engine.map(|e| f(&e.progress)).unwrap_or(0);
+        let text: SharedString = match self.stage() {
+            Stage::Scanning => "Checking for changes".into(),
+            Stage::Parsing => format!(
+                "Reading {} of {}",
+                compact(count(|p| p.done.load(std::sync::atomic::Ordering::Relaxed)) as u64),
+                compact(count(|p| p.total.load(std::sync::atomic::Ordering::Relaxed)) as u64)
+            )
+            .into(),
+            Stage::Resolving => "Working out what uses what".into(),
+            Stage::Finishing => "Finishing".into(),
+            Stage::Idle if self.indexed_once => "Up to date".into(),
+            Stage::Idle => "".into(),
+        };
+        (text, self.stage() != Stage::Idle)
+    }
+
+    /// What sits over the map: the flow being read, how to move, and what the
     /// pointer is on.
     fn paint_chrome(&self, window: &mut Window, cx: &mut App) {
-        let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
-        let state: SharedString = if let Some(error) = &self.error {
-            error.clone()
-        } else {
-            let engine = self.engine.as_ref();
-            let count = |f: fn(&recon_core::index::Progress) -> usize| engine.map(|e| f(&e.progress)).unwrap_or(0);
-            match self.stage() {
-                Stage::Scanning => "Checking for changes".into(),
-                Stage::Parsing => format!(
-                    "Reading {} of {} files",
-                    compact(count(|p| p.done.load(std::sync::atomic::Ordering::Relaxed)) as u64),
-                    compact(count(|p| p.total.load(std::sync::atomic::Ordering::Relaxed)) as u64)
-                )
-                .into(),
-                Stage::Resolving => "Working out what uses what".into(),
-                Stage::Finishing => "Finishing".into(),
-                Stage::Idle if self.indexed_once => "Up to date".into(),
-                Stage::Idle => "".into(),
-            }
-        };
-        let counts: SharedString =
-            format!("{} files  \u{b7}  {} lines", compact(self.totals.0 as u64), compact(self.totals.1)).into();
-        let name_w = self.ui_width(&self.repo_name, true, 14.0, window);
-        let counts_w = self.ui_width(&counts, false, 12.0, window);
-        let state_w = if state.is_empty() { 0.0 } else { self.ui_width(&state, false, 12.0, window) + 22.0 };
-        panel(window, x - 10.0, y - 6.0, name_w + counts_w + state_w + 34.0, 32.0);
-        self.ui_text(&self.repo_name, true, x, y, 14.0, col(TEXT, 0.95), window, cx);
-        self.ui_text(&counts, false, x + name_w + 14.0, y + 1.5, 12.0, col(TEXT_DIM, 1.0), window, cx);
-        if !state.is_empty() {
-            let busy = self.stage() != Stage::Idle || self.error.is_some();
-            let color = if busy { col(ACCENT, 0.95) } else { col(TEXT_FAINT, 1.0) };
-            self.ui_text(&state, false, x + name_w + counts_w + 36.0, y + 1.5, 12.0, color, window, cx);
+        let playing = self.play.as_ref().filter(|p| !p.leaving);
+        if let (Some(play), Some(flow)) = (playing, self.guide.current_flow())
+            && let Some(hop) = flow.hops.get(play.step)
+        {
+            let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
+            let room = self.view.2 - 56.0;
+            let title = self.pen.fit(&format!("{}  \u{2192}  {}", self.flow_title, self.flow_touch), Face::Strong, 13.0, room, window);
+            let step = format!("Step {} of {}  \u{b7}  {}  \u{b7}  {}:{}", play.step + 1, flow.hops.len(), hop.name, hop.path, hop.line);
+            let step = self.pen.fit(&step, Face::Plain, 12.0, room, window);
+            let w = self.ui_width(&title, true, 13.0, window).max(self.ui_width(&step, false, 12.0, window));
+            panel(window, x - 10.0, y - 7.0, w + 22.0, 50.0);
+            self.ui_text(&title, true, x, y, 13.0, col(TEXT, 0.95), window, cx);
+            self.ui_text(&step, false, x, y + 21.0, 12.0, col(TEXT_DIM, 1.0), window, cx);
         }
 
-        let hint: SharedString = "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  pinch to zoom  \u{b7}  0 shows everything".into();
+        let hint: SharedString = if playing.is_some() {
+            "\u{2190} \u{2192} step  \u{b7}  space plays or pauses  \u{b7}  enter shows the code  \u{b7}  esc puts the path away".into()
+        } else {
+            "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  pinch to zoom  \u{b7}  c shows code  \u{b7}  0 shows everything".into()
+        };
         let hint_w = self.ui_width(&hint, false, 11.0, window);
-        let (hx, hy) = (self.view.0 + self.view.2 - hint_w - 18.0, self.view.1 + self.view.3 - 30.0);
-        panel(window, hx - 10.0, hy - 6.0, hint_w + 20.0, 27.0);
-        self.ui_text(&hint, false, hx, hy, 11.0, col(TEXT_FAINT, 1.0), window, cx);
+        if hint_w + 40.0 < self.view.2 {
+            let (hx, hy) = (self.view.0 + self.view.2 - hint_w - 18.0, self.view.1 + self.view.3 - 30.0);
+            panel(window, hx - 10.0, hy - 6.0, hint_w + 20.0, 27.0);
+            self.ui_text(&hint, false, hx, hy, 11.0, col(TEXT_FAINT, 1.0), window, cx);
+        }
 
         let Some(info) = &self.info else { return };
         let mut widest = self.ui_width(&info.title, true, 13.0, window);
@@ -1371,16 +2124,106 @@ fn detour(a: &Rect, b: &Rect, scale: f32) -> (Vec<(f32, f32)>, (f32, f32)) {
     }
 }
 
+/// How many cards a line runs over, not counting the two it joins.
+fn crossings(way: &[(f32, f32)], curved: bool, cards: &[(usize, Rect)], ends: (usize, usize)) -> usize {
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    if curved && way.len() == 4 {
+        let c = [way[0], way[1], way[2], way[3]];
+        points.extend((1..16).map(|k| bezier(&c, k as f32 / 16.0)));
+    } else {
+        for w in way.windows(2) {
+            let steps = (((w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) / 6.0).ceil() as usize).max(1);
+            points.extend((0..=steps).map(|k| {
+                let t = k as f32 / steps as f32;
+                (lerp(w[0].0, w[1].0, t), lerp(w[0].1, w[1].1, t))
+            }));
+        }
+    }
+    cards.iter().filter(|(item, r)| *item != ends.0 && *item != ends.1 && points.iter().any(|p| r.contains(p.0, p.1))).count()
+}
+
+/// The way a flow's path takes from one stop to the next: straight across
+/// if nothing is in the way, otherwise whichever way round runs over the
+/// fewest cards. Returns the line, the direction it arrives in, and whether
+/// its points are a curve's control points rather than corners.
+fn path_between(a: &Rect, b: &Rect, scale: f32, cards: &[(usize, Rect)], ends: (usize, usize)) -> (Vec<(f32, f32)>, (f32, f32), bool) {
+    let (curve, heading) = edge_curve(a, b);
+    let direct = (curve.to_vec(), heading, true);
+    if crossings(&direct.0, true, cards, ends) == 0 {
+        return direct;
+    }
+    let (mut round, heading) = detour(a, b, scale);
+    clear_lane(&mut round, a, b, cards, ends, 7.0 * scale);
+    let mut ways = vec![(round.clone(), heading, round.len() == 4)];
+    if round.len() == 6 {
+        // Two shorter ways: across in the gap beside `a`, or in the gap before `b`.
+        let (start, end) = (round[0], round[5]);
+        let inset = |r: &Rect, x: f32| x.clamp(r.x + (14.0 * scale).min(r.w / 2.0), r.x + r.w - (14.0 * scale).min(r.w / 2.0));
+        let (near, far) = (round[1].1, round[4].1);
+        let over = inset(b, start.0);
+        ways.push((vec![start, (start.0, near), (over, near), (over, end.1)], heading, false));
+        let under = inset(a, end.0);
+        ways.push((vec![(under, start.1), (under, far), (end.0, far), end], heading, false));
+        ways.push((vec![start, (start.0, near), (end.0, near), end], heading, false));
+        ways.push((vec![start, (start.0, far), (end.0, far), end], heading, false));
+    }
+    ways.push(direct);
+    // The first of those that crosses the fewest cards.
+    let mut best = 0;
+    let mut least = usize::MAX;
+    for (n, way) in ways.iter().enumerate() {
+        let count = crossings(&way.0, way.2, cards, ends);
+        if count < least {
+            (best, least) = (n, count);
+        }
+    }
+    ways.swap_remove(best)
+}
+
+/// Moves the upright part of a six-cornered route sideways, to the nearest
+/// place where it runs past the cards instead of over them. A flow's path
+/// joins boxes at different depths, where the gap beside one is not a gap
+/// further down.
+fn clear_lane(way: &mut [(f32, f32)], a: &Rect, b: &Rect, cards: &[(usize, Rect)], ends: (usize, usize), gap: f32) {
+    if way.len() != 6 {
+        return;
+    }
+    let (top, bottom) = (way[2].1.min(way[3].1), way[2].1.max(way[3].1));
+    let beside: Vec<&Rect> =
+        cards.iter().filter(|(item, r)| *item != ends.0 && *item != ends.1 && r.y < bottom && r.y + r.h > top).map(|(_, r)| r).collect();
+    let clear = |x: f32| !beside.iter().any(|r| x > r.x - gap * 0.5 && x < r.x + r.w + gap * 0.5);
+    let wanted = way[2].0;
+    if clear(wanted) {
+        return;
+    }
+    let lane = beside
+        .iter()
+        .flat_map(|r| [r.x - gap, r.x + r.w + gap])
+        .filter(|&x| clear(x))
+        .min_by(|p, q| (p - wanted).abs().total_cmp(&(q - wanted).abs()));
+    let Some(lane) = lane else { return };
+    let side = |r: &Rect| lane.clamp(r.x + (gap * 2.0).min(r.w / 2.0), r.x + r.w - (gap * 2.0).min(r.w / 2.0));
+    (way[0].0, way[1].0) = (side(a), side(a));
+    (way[2].0, way[3].0) = (lane, lane);
+    (way[4].0, way[5].0) = (side(b), side(b));
+}
+
 /// Strokes a curve given as its four control points, or a route given as its
 /// corners, which are rounded off.
 fn stroke_route(window: &mut Window, points: &[(f32, f32)], width: f32, color: Hsla, dashed: bool) {
+    stroke_line(window, points, width, color, dashed, points.len() == 4);
+}
+
+/// Strokes four control points as one curve, or any number of corners as a
+/// route with the corners rounded off.
+fn stroke_line(window: &mut Window, points: &[(f32, f32)], width: f32, color: Hsla, dashed: bool, curved: bool) {
     let at = |p: (f32, f32)| point(px(p.0), px(p.1));
     let mut path = PathBuilder::stroke(px(width));
     if dashed {
         path = path.dash_array(&[px(4.0), px(4.0)]);
     }
     path.move_to(at(points[0]));
-    if points.len() == 4 {
+    if curved && points.len() == 4 {
         path.cubic_bezier_to(at(points[3]), at(points[1]), at(points[2]));
     } else {
         for i in 1..points.len() - 1 {

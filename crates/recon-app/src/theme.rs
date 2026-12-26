@@ -16,6 +16,8 @@ pub const ACCENT: u32 = 0x6ea8fe;
 pub const INCOMING: u32 = 0xd9a86c;
 pub const EDGE: u32 = 0x9aa4b5;
 pub const PANEL: u32 = 0x0d0f12;
+/// The guide rail and the code drawer.
+pub const RAIL: u32 = 0x0f1115;
 
 pub fn col(hex: u32, alpha: f32) -> Hsla {
     let mut color: Hsla = rgb(hex).into();

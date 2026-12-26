@@ -173,7 +173,8 @@ impl RefKind {
 pub enum Prov {
     /// Followed through the language's own scoping rules to one definition.
     Resolved = 1,
-    /// `self.x()` / `this.x()` found on the enclosing type or its bases.
+    /// `self.x()` / `this.x()` found on the enclosing type or its bases, or a
+    /// method found on the class a local was made from (`x = Thing(); x.go()`).
     SelfType = 2,
     /// The type resolved but the member did not; the edge points at the type.
     TypeLevel = 3,

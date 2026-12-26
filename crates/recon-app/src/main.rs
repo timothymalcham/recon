@@ -3,9 +3,13 @@
 //! `recon-app [folder] [--db <index file>]`. With no folder it asks for one.
 
 mod canvas;
+mod drawer;
 mod engine;
+mod flow;
 mod geom;
+mod guide;
 mod layout;
+mod pen;
 mod saved;
 mod scene;
 mod script;

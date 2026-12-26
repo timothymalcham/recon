@@ -78,6 +78,8 @@ pub struct Item {
     pub file: Option<i64>,
     /// A symbol's first line.
     pub line: u32,
+    /// A symbol's id in the index.
+    pub sym: Option<i64>,
     /// A file whose symbols have been read.
     loaded: bool,
     has_symbols: bool,
@@ -135,6 +137,8 @@ struct Geo {
 /// The symbols of a loaded file: which item stands for each, and the
 /// references between them.
 struct FileSyms {
+    /// The id of the file's first symbol; the rest follow in order.
+    base: i64,
     item_of: Vec<Option<usize>>,
     /// From, to, how many times, and whether matched by name alone.
     links: Vec<(usize, usize, u32, bool)>,
@@ -201,6 +205,7 @@ impl Scene {
                     tests: n.tests,
                     file: n.file,
                     line: 0,
+                    sym: None,
                     loaded: n.kind != NodeKind::File,
                     has_symbols: n.symbols > 0,
                     expand: Tween::fixed(if n.kind == NodeKind::Root { 1.0 } else { 0.0 }),
@@ -286,6 +291,7 @@ impl Scene {
             tests: false,
             file: None,
             line: 0,
+            sym: None,
             loaded: true,
             has_symbols: false,
             expand: Tween::fixed(0.0),
@@ -348,6 +354,93 @@ impl Scene {
         self.items.iter().position(|i| i.key == key)
     }
 
+    /// The item for a file, by its path.
+    pub fn file_item(&self, path: &str) -> Option<usize> {
+        self.atlas.find(path).map(|n| n as usize)
+    }
+
+    /// The card that stands for a symbol, if its file's symbols have been read.
+    pub fn sym_item(&self, file_item: usize, sym: i64) -> Option<usize> {
+        let syms = self.file_syms.get(&file_item)?;
+        *syms.item_of.get(usize::try_from(sym - syms.base).ok()?)?
+    }
+
+    /// What is on the map in an item's place: the item if every box above it
+    /// is open, otherwise the outermost closed box that holds it. An item its
+    /// box is not showing is stood for by the box's "more" card.
+    pub fn on_map(&self, item: usize) -> usize {
+        let mut chain = vec![item];
+        while let Some(p) = self.items[*chain.last().expect("starts with one")].parent {
+            chain.push(p);
+        }
+        // From just under the root, down while the boxes are open.
+        let mut at = chain.len().saturating_sub(2);
+        loop {
+            let here = chain[at];
+            if self.items[here].hidden {
+                return self.items[here].parent.and_then(|p| self.items[p].more).unwrap_or(here);
+            }
+            if at == 0 || !self.is_open(here) {
+                return here;
+            }
+            at -= 1;
+        }
+    }
+
+    /// Brings an item out from behind its box's "more" card, and whatever
+    /// boxes above it are hidden the same way. True if the map changed.
+    pub fn bring_out(&mut self, item: usize) -> bool {
+        let mut chain = vec![item];
+        while let Some(p) = self.items[*chain.last().expect("starts with one")].parent {
+            chain.push(p);
+        }
+        let mut changed = false;
+        for &here in chain.iter().rev() {
+            changed |= self.promote(here);
+            if !self.is_open(here) {
+                break;
+            }
+        }
+        if changed {
+            self.refresh_links();
+            self.dirty = true;
+        }
+        changed
+    }
+
+    fn promote(&mut self, item: usize) -> bool {
+        if !self.items[item].hidden {
+            return false;
+        }
+        let Some(parent) = self.items[item].parent else { return false };
+        let Some(more) = self.items[parent].more else { return false };
+        self.items[item].hidden = false;
+        let p = &mut self.items[parent];
+        let at = p.shown.iter().position(|&c| c == more).unwrap_or(p.shown.len());
+        p.shown.insert(at, item);
+        if p.arranged {
+            match p.rows.iter_mut().find(|row| row.contains(&more)) {
+                Some(row) => {
+                    let at = row.iter().position(|&c| c == more).unwrap_or(row.len());
+                    row.insert(at, item);
+                }
+                None => p.rows.push(vec![item]),
+            }
+        }
+        let rest = p.children.len() + 1 - p.shown.len();
+        if rest == 0 {
+            p.shown.retain(|&c| c != more);
+            for row in &mut p.rows {
+                row.retain(|&c| c != more);
+            }
+            p.rows.retain(|row| !row.is_empty());
+            p.more = None;
+        } else {
+            self.items[more].title = format!("+ {} more", compact(rest as u64));
+        }
+        true
+    }
+
     /// Adds a file's symbols as its children.
     pub fn set_file(&mut self, file_item: usize, view: &FileView) {
         if self.items[file_item].loaded {
@@ -404,6 +497,7 @@ impl Scene {
                 tests: self.items[file_item].tests,
                 file: self.items[file_item].file,
                 line: sym.line,
+                sym: Some(sym.id),
                 loaded: true,
                 has_symbols: false,
                 expand: Tween::fixed(0.0),
@@ -422,7 +516,8 @@ impl Scene {
             Self::limit_children(&mut self.items, owner);
         }
         let links = view.links.iter().map(|l| (l.from, l.to, l.count, l.prov >= Prov::Heuristic as u8)).collect();
-        self.file_syms.insert(file_item, FileSyms { item_of, links });
+        let base = view.syms.first().map(|s| s.id).unwrap_or(0);
+        self.file_syms.insert(file_item, FileSyms { base, item_of, links });
         // Types the saved state had open.
         for &c in &created {
             if self.want_open.contains(&self.items[c].key) && self.openable(c) {
@@ -708,5 +803,71 @@ impl Scene {
             rows.insert(item.key.clone(), named);
         }
         (open, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use recon_core::index::{self, IndexOptions};
+    use recon_core::store::Store;
+
+    use super::*;
+
+    /// A scene of one folder of seventy files, which is more than a box shows
+    /// at once, and the index it was read from.
+    fn crowded(name: &str) -> (Scene, Store, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("recon-app-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        for n in 0..70 {
+            // Bigger files are listed first, so `f00.py` is the last of them.
+            let body = format!("def work_{n}():\n    pass\n{}", "# more\n".repeat(n));
+            std::fs::write(root.join(format!("lib/f{n:02}.py")), body).unwrap();
+        }
+        std::fs::write(root.join("main.py"), "from lib.f00 import work_0\n\nwork_0()\n").unwrap();
+        let db = root.join("index.db");
+        index::index(&root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
+        let store = Store::open(&db).unwrap();
+        let atlas = Arc::new(Atlas::load(&store).unwrap());
+        (Scene::new(atlas, &Saved::default()), store, root)
+    }
+
+    #[test]
+    fn what_a_box_hides_is_stood_for_and_can_be_brought_out() {
+        let (mut scene, store, root) = crowded("hidden");
+        let file = scene.file_item("lib/f00.py").expect("the file is on the map");
+        let dir = scene.items[file].parent.unwrap();
+        assert!(scene.items[file].hidden, "seventy files do not fit in one box");
+        let now = Instant::now();
+        if dir != 0 {
+            scene.set_open(dir, false, now, Duration::ZERO);
+            assert_eq!(scene.on_map(file), dir, "inside a closed box, the box stands for it");
+            scene.set_open(dir, true, now, Duration::ZERO);
+        }
+        let more = scene.items[dir].more.expect("a card for the rest");
+        assert_eq!(scene.on_map(file), more);
+        assert_eq!(scene.items[more].title, "+ 11 more");
+
+        assert!(scene.bring_out(file));
+        assert!(!scene.bring_out(file), "nothing to do the second time");
+        assert_eq!(scene.on_map(file), file);
+        assert_eq!(scene.items[more].title, "+ 10 more");
+        assert_eq!(scene.items[dir].shown.iter().filter(|&&c| c == file).count(), 1);
+        // The card for the rest stays last.
+        assert_eq!(scene.items[dir].shown.last(), Some(&more));
+
+        // A function is stood for by its file until the file is open.
+        let id = scene.items[file].file.unwrap();
+        let view = recon_core::atlas::file_view(&store, id).unwrap();
+        let work = view.syms.iter().find(|s| s.name == "work_0").unwrap().id;
+        assert_eq!(scene.sym_item(file, work), None, "the file has not been read yet");
+        scene.set_file(file, &view);
+        let card = scene.sym_item(file, work).expect("a card for the function");
+        assert_eq!(scene.items[card].title, "work_0");
+        assert_eq!(scene.on_map(card), file);
+        scene.set_open(file, true, now, Duration::ZERO);
+        assert_eq!(scene.on_map(card), card);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

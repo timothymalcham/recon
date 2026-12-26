@@ -466,6 +466,14 @@ impl<'a> JsWorld<'a> {
                     None => self.by_name(r),
                 }
             }
+            // A local made with `new`: `const x = new Thing(); x.go()`.
+            made if made.ends_with("()") => match self.in_scope(r.from, r.file, &made[..made.len() - 2]) {
+                Some(Bind::Sym(id)) if w.sym(id).kind == SymKind::Class => match self.find_member(id, &r.name, 0) {
+                    Some(m) => Outcome::Edge(m, Prov::SelfType),
+                    None => Outcome::Edge(id, Prov::TypeLevel),
+                },
+                _ => self.by_name(r),
+            },
             q if !q.contains('.') => match self.in_scope(r.from, r.file, q) {
                 Some(Bind::Namespace(f)) => match self.resolve_export(f, &r.name) {
                     Some(id) => Outcome::Edge(id, Prov::Resolved),

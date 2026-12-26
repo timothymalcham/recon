@@ -78,7 +78,7 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 3; an index with another version is rebuilt on open):
+As built (schema version 4; an index with another version is rebuilt on open). Version 4 changed no table: the Python and TypeScript extractors record more (see "Guide"), so an index made by an older build has to be made again:
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
@@ -110,7 +110,11 @@ Both lists are computed without a model:
 - **Entry points.** Rust: `src/main.rs`, `[[bin]]` targets, `src/bin`, library roots. Python: `if __name__ == "__main__"`, `__main__.py`, `[project.scripts]` and `console_scripts`. JS: `bin` and `main` in `package.json`, and files with a `#!` line. Not yet read: `scripts` in `package.json`.
 - **Flows.** From an entry point, or from any function the user picks, a cheapest-first walk along call edges that stops at a boundary: a database client, an outbound network call, a queue, the filesystem, or starting another program. Boundaries are recognised from the import a call goes through (about 150 known libraries across the three languages, plus built-ins such as `open` and `fetch`), never from a method name alone. A name-matched hop costs three resolved ones and stays dashed, so a flow never claims more than the index knows. Test code is never entered.
 
-How good the flows are follows the call graph. From ripgrep's `main` they reach the directory walk, the ignore-file reads and the file search in four to seven hops, in 2 ms. Where calls go through values whose type is never written, they stop short: Django's `django` command reaches nothing, because it dispatches on a command name at run time and calls methods on a local variable (`utility.execute()`). The most useful next step for Python and TypeScript flows is typing a local from its constructor (`u = User()`, `const s = new Store()`), which Rust already does for `let` bindings.
+How good the flows are follows the call graph. From ripgrep's `main` they reach the directory walk, the ignore-file reads and the file search in four to nine hops, in 2 to 6 ms. Where calls go through values whose type is never written, they stop short. Django's `django` command used to reach nothing, because it calls a method on a local variable (`utility = ManagementUtility(argv)`, then `utility.execute()`).
+
+Phase 3 added the rule Rust already had for `let` bindings. In Python a local assigned from a call to a class (`u = User()`), and in TypeScript and JavaScript a local assigned from `new Store()`, is taken to be of that class for the method calls made on it later in the same function, until it is assigned something else. These edges are in the same tier as calls through `self`. The `django` command now has one flow, through `ManagementUtility.execute` and `get_version` to `subprocess`. The commands themselves are still not reached, because which one runs is decided from a name at run time and no rule of this kind follows that. What the rule did to the call graph is in "How much of the call graph is solid".
+
+Each step of a flow also carries the line in the step before it where the call is made, and each boundary the line where the code leaves. The code drawer marks those lines.
 
 **Routes are deferred** with the framework analyzers (axum and actix, FastAPI, Flask and Django, Next.js and Express). The guide rail gets its Routes section when those land.
 
@@ -132,7 +136,15 @@ What Phase 2 built of this, and where it differs:
 - **Lines at rest.** Each box draws its two strongest established dependencies, 140 at most, and a line that would pass behind another card is left out, because it reads as stopping there. Name-only links are never drawn at rest.
 - **Lit.** Hovering or selecting a card dims everything it has no link to and tints the border of the rest: blue for what it uses, warm for what uses it. Its lines are drawn over the cards, routed through the gaps when a straight line would cross a card, and dashed grey for name-only links. A card with more than ten such routed lines draws none: on zed's `editor`, with 40 connections, the tinted borders say it and the lines only filled the gaps. A card at the bottom left names what the lit item uses, what uses it and what it only shares names with.
 - **Opening.** A click opens or closes a box in place and the rest moves aside over 400 ms. The camera moves only when the opened box would not fit, and never below a readable size. Double-click opens and flies to fit.
-- **Not built yet.** Reduced-motion settings are not read. There is no light theme. The guide rail, chat and code drawer are later phases.
+- **Not built yet.** Reduced-motion settings are not read. There is no light theme. Chat is Phase 4.
+
+What Phase 3 built of this:
+
+- **Guide rail.** A 276-point column on the left, painted by hand like the map. It lists where the code starts, in groups: programs, commands and libraries. The entry named after the repository comes first and helper scripts, benches and examples last, so zed's `zed` and django's `django` head their lists. A group of more than ten shows eight and a "Show all" row. A library says in a line that it is entered wherever its callers choose.
+- **Paths.** Choosing an entry lists up to twelve paths from it to the outside. Each is named by the function it ends in, over what it reaches and how long it is ("Files · std::fs · 6 steps, 1 by name"). The twelve are chosen so that every kind of boundary appears once before any appears twice. Without that, zed's list was twelve two-step file reads; with it the list covers file reads, a listening socket, a child process, an HTTP client and a database.
+- **Playing a path.** The path is drawn on whatever the map is showing. Each step is stood for by the innermost thing visible that holds it, and neighbouring steps in one box become one numbered stop ("1–3 crates/core, 4 walk.rs"). A box hidden behind "+ N more" is brought out; nothing is opened without being asked. "Open the boxes on this path" opens every stop one level, down to the functions themselves. The line draws itself from stop to stop (about half a second of travel and a second of rest), everything off the path dims, a step matched only by name is dashed and marked "by name" in the rail, and the last stop carries a chip naming what the code reaches. Between two stops the line takes whichever of several ways round crosses the fewest cards. Arrow keys step, space plays or pauses, escape puts the path away.
+- **Code drawer.** Slides in from the right (560 points, or 46% of a narrow window). It shows the function of the current step, with line numbers, the line that calls the next step tinted, and the line where the code leaves tinted warm. With no path playing it shows the selected function or file. It reads at most 600 lines, only from files the index knows, and involves no model.
+- **Not built.** "Start here" and Domains in the rail need the model, and routes need the framework analyzers. A path can only start from an entry point, not yet from a function picked on the map. The code has no syntax colouring. Chat will have to share the right side with the drawer.
 
 The chat drives the canvas. Answers cite entities as chips that highlight on hover, and the model has one presentation tool (`show`) so that "how does checkout work?" moves the camera along the real path while it explains.
 
@@ -283,10 +295,12 @@ Against the earlier targets:
 | Memory while indexing | Under 250 MB | 31 to 188 MB, down from 33 to 568 MB | Met. vscode peaks at 186 to 188 MB |
 | Watcher memory | Not set | Idle, then while symbols are held: django 17 and 29 MB, zed 21 and 55 MB, vscode 60 and 86 to 106 MB (was 50, 93 and 331 MB held) | Fine at vscode's size |
 | App bundle | Under 30 MB | `recon-app` with the engine and all three grammars: 21.5 MB, 17.3 MB stripped. No chat, code view or icon yet | On track |
-| Idle memory | Under 250 MB | `recon-app` with a map open and the index up to date, a minute after launch: 86 to 142 MB as Activity Monitor counts it (36 to 76 MB resident) across the five repos | Met for the map alone. Chat and code view are still to come |
+| Idle memory | Under 250 MB | `recon-app` with a map open and the index up to date, a minute after launch: 86 to 142 MB as Activity Monitor counts it (36 to 76 MB resident) across the five repos. Re-measured in Phase 3 with a path playing and the drawer open: ripgrep 88 MB resident, zed 100 MB, vscode 159 MB, against 84, 75 and 149 MB with neither | Met, but see the note on memory below. Chat is still to come |
 | Memory while the app indexes from nothing | Under 250 MB | Peak resident: ripgrep 99 MB, cal.com 122 MB, django 133 MB, zed 248 MB, vscode 273 to 282 MB. The window and GPU add about 70 to 80 MB to the indexer's own peak (202 MB for vscode in the CLI the same hour) | Missed on vscode, at the line on zed. Parsing on two threads instead of four inside the app is the first thing to try |
 
 What changed the numbers, and what is still open:
+
+- **Idle memory, re-measured (2026-12-26).** The guide and drawer add 4 to 25 MB resident. But the Phase 2 figures for the map alone did not reproduce: the last commit, whose highest figure across the five repos was 76 MB resident, measures 160 to 163 MB on vscode today, the same as the current build. About 75 MB of that is the app's own heap and 40 to 60 MB is the window's drawing surfaces, which grow with the window, not the repository (ripgrep's heap is 13 MB). The figure Activity Monitor shows swung between 126 and 254 MB across runs on vscode, all of the swing in graphics memory. So the earlier range was too low, the cause of the difference is not established, and what the 75 MB of heap on vscode holds once the index is up to date is the next thing to find out. It is still under the 250 MB target as resident size.
 
 - **Index size.** References, imports, signatures and doc comments are packed into one zstd-compressed blob per file. Three indexes went: names are found through the full-text index, and a file's symbols are a contiguous id range. The file is compacted after the first build. The largest tables are now the symbol rows and the edges with their reverse index.
 - **Update after an edit.** Only files a change can reach are resolved again (see "Index"). A whole-repo resolve also got more than ten times faster on vscode (28 s to 2.1 s) by fixing a quadratic lookup of methods by name. What remains is a fixed cost of about 0.1 s per update on zed for rebuilding the Rust module tables, and the cost of the full resolve itself in the worst case above.
@@ -305,12 +319,14 @@ Share of in-repo references that are resolved by a rule rather than matched by n
 |---|---|---|---|---|
 | ripgrep | Rust | 85% | 496 | 470 |
 | vscode's Rust code | Rust | 82% | 542 | 206 |
-| zed | Rust | 58% | 51,005 | 46,231 |
-| django | Python | 72% | 12,557 | 9,520 |
-| cal.com | TS/JS | 81% | 2,787 | 2,394 |
-| vscode | TS/JS | 65% | 118,272 | 146,120 |
+| zed | Rust | 54% | 50,863 | 51,191 |
+| django | Python | 77% | 10,488 | 8,127 |
+| cal.com | TS/JS | 84% | 1,996 | 2,290 |
+| vscode | TS/JS | 67% | 107,177 | 142,994 |
 
 Reading declared types and return types took Rust from 50% to 84% on ripgrep and from 43% to 56% on zed. The chat spike then exposed two gaps, both fixed, which brought ripgrep to 85%: `extern crate a as b` was not followed, which cut every flow at ripgrep's crate boundary, and name-only matches from shipping code into test files were being drawn. All six rows were re-measured at the end of Phase 1. The small shifts since the spike come from two rule changes: in Python and TypeScript a call on something imported from outside the repository is now external whatever same-named methods the repository has, and two Rust crates with one name are no longer merged (in zed that merge had been sending calls on the real `gpui` to a lint test fixture). Zed is a hard case: heavy generics, closures and handle types whose inner type is never written at the call site.
+
+The table was measured again on 2026-12-26, during Phase 3. Three rows moved because of the rule that types a local from the class it was made from: django from 72% to 77%, cal.com from 81% to 84% and vscode's TypeScript from 65% to 67%, with 2,069, 791 and 11,095 fewer name matches. The zed row moved for a different reason: it is now measured on today's checkout with the Phase 2 fix for crate names, where the old 58% was flattered by about 11,000 false edges. The two Rust rows above it did not change.
 
 Two limits on these numbers. They measure how an edge was derived, not whether it is right. I checked 16 sampled Rust edges against their call sites and all 16 matched, which is a small sample from one repo. Name-matched edges have not been checked at all.
 
@@ -322,7 +338,7 @@ Two limits on these numbers. They measure how an edge was derived, not whether i
 - *Canvas.* **Done.** GPUI holds 60 fps on a map of 180 text-bearing nodes, with labels shown as bars during zoom. Still owed: a look at it in motion by a person, real pinch input, and a 120 Hz display.
 - *Chat.* **Done.** An isolated Codex thread starts at 530 tokens against 16,820 for a default one, and answered the test question as well as plain Codex for 36% of the input tokens. Still owed: more questions, more repos, follow-ups.
 
-**Phase 1. Engine hardening.** **Done**, with one target met only in part. Packed references, change-scoped resolving, the file watcher, packages and the map query, entry points, boundaries and flows. The bar was a single edit updating in under a second on zed and an index under half the source size. The index is 33% to 48% of source on the five repos. On zed an edit inside a function body updates in 0.14 to 0.37 s and adding a function to the most depended-upon file in 0.9 s, but an edit that makes the whole repo resolve again takes 1.0 to 1.1 s. Sixteen tests pass, including two that replay eleven edits and compare the updated index with a fresh one after each. Memory at vscode's size was missed at first (568 MB) and fixed the next day (under 190 MB, see "Resource budget"). Owed: typing locals from constructors in Python and TypeScript, `scripts` in `package.json`, and a check of name-matched edges by hand.
+**Phase 1. Engine hardening.** **Done**, with one target met only in part. Packed references, change-scoped resolving, the file watcher, packages and the map query, entry points, boundaries and flows. The bar was a single edit updating in under a second on zed and an index under half the source size. The index is 33% to 48% of source on the five repos. On zed an edit inside a function body updates in 0.14 to 0.37 s and adding a function to the most depended-upon file in 0.9 s, but an edit that makes the whole repo resolve again takes 1.0 to 1.1 s. Sixteen tests pass, including two that replay eleven edits and compare the updated index with a fresh one after each. Memory at vscode's size was missed at first (568 MB) and fixed the next day (under 190 MB, see "Resource budget"). Owed: `scripts` in `package.json`, and a check of name-matched edges by hand. (Typing locals from constructors in Python and TypeScript was owed here and was done in Phase 3.)
 
 **Phase 2. Map.** **Built; the bar itself is not yet tested on a person.** The spike's canvas rebuilt on real index data: projection, three zoom levels, saved layout, the motion language. Done when a stranger can open a repo and name its main parts with no model call.
 
@@ -338,7 +354,22 @@ A fault in the engine turned up on the map and is fixed. Zed now takes `gpui` fr
 
 Owed before this phase can be called done: a person who does not know the repository naming its parts from the first screen; a person watching it move; real mouse, trackpad and pinch input, since every interaction so far was driven by a script calling the same code the input handlers call, and the handlers themselves and the folder picker have not been exercised; a 120 Hz display; frame pacing on a quiet machine; memory while indexing vscode inside the app.
 
-**Phase 3. Guide.** Entry points, flows, flow playback, code drawer. Done when clicking an entry point plays its path to a boundary.
+**Phase 3. Guide.** **Built, and the bar is met as far as a script can show it.** Entry points, flows, flow playback, code drawer. Done when clicking an entry point plays its path to a boundary.
+
+What was built is under "Interface" (the rail, playing a path, the code drawer) and "Guide" (the rule for locals). What was checked, on the same five repos, on 2026-12-26:
+
+- *The bar.* On ripgrep and django a click on the first entry in the rail, sent through the app's own mouse handler, lists the paths and plays the first to its boundary: `rg` goes `main`, `run`, `search`, `WalkBuilder::build` to "Files · walkdir", and `django` goes `execute_from_command_line`, `ManagementUtility.execute`, `get_version`, `get_git_changeset` to "Another program · subprocess". On zed, cal.com and vscode the entry was chosen by name through the same code the click runs. Every repo's main entry has at least one path: ripgrep 11, zed the 12 the rail lists, django 1, cal.com's CLI 1, vscode's `code` 1.
+- *The drawer.* On each of those the last step's drawer shows the right function with the right line marked: ripgrep's `search` at `crates/core/main.rs:107` with line 110 as the call into the walk, django's `get_git_changeset` with line 234 (`subprocess.run`), zed's `os_version` with line 199 (`std::fs`).
+- *Listing paths.* 2 to 6 ms on ripgrep, under 1 ms on vscode's `code`, 28 to 45 ms on zed. That query runs on the thread that draws, so on zed a click is two or three frames late.
+- *Paint cost.* 0.7 to 1.5 ms a frame on average while a path plays, 2.4 ms at the 95th percentile, 7.9 ms at worst, with 36 to 88 cards on screen. Frame pacing was not measured: nothing asks for frames while a path rests at a stop, so the intervals say nothing.
+- *Staying current.* A file was edited and restored while a path stood at step 4 of 6 with the drawer open. The map was put in place again twice and the path, the step and the drawer's contents were unchanged.
+- *Input.* Clicks on rail rows, the wheel over the rail and over the drawer, the drawer's close mark and the keys were all sent through the handlers the window calls. No hand has touched it.
+- *Engine.* The rule for locals moved references out of the name-matched and ambiguous tiers and left the count of fully resolved edges exactly as it was (18,815 on cal.com, 400,825 on vscode). `recon verify` finds no difference between the index the app had been keeping and a fresh one on all five repos.
+- *Tests.* 31 pass: 16 end to end and 4 unit tests in the engine, 11 in the app. New ones cover the rule for locals in Python and TypeScript, the call line of each step, reading a symbol's source, the playback clock, bringing a hidden box out, and the choice of which paths to list.
+
+Faults found on the way and fixed: zed's `zed` was hidden behind "Show all 37" because entries were listed by path; zed's twelve paths were all the same two-step file read; django's main entry had no path at all (the rule for locals); and a path between boxes at different depths ran over cards, which is why the line now picks among several ways round.
+
+Owed: everything Phase 2 still owes, since this phase was also judged from stills; the path query moved off the drawing thread before a repo larger than zed makes it noticeable; a path starting from any function on the map; a way to find one of zed's 37 programs other than scrolling; syntax colouring in the drawer; and a look at what a path through name-matched steps should say when most of its steps are guesses, which the paths looked at did not show (on ripgrep the most was two steps of six).
 
 **Phase 4. AI.** The spike's Codex client made long-lived and streaming, the six tools, context broker, cards, tours, meter and inspector. Done when the two MVP tests pass.
 
@@ -359,8 +390,9 @@ In rough order of when to revisit:
 
 ## Risks
 
-- **Canvas feel.** GPUI is fast enough, but every judgement of the map so far comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, and nobody has yet opened boxes with a real trackpad. Mitigation: use the app by hand before building Phase 3 on it; exact-size text is the fallback. A webview for the canvas is no longer expected to be needed.
-- **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms. Mitigation: measure frame pacing on a quiet machine and a ProMotion display before Phase 3.
+- **Canvas feel.** GPUI is fast enough, but every judgement of the map, and now of a path playing on it, comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, nobody has yet opened boxes with a real trackpad, and whether half a second of travel and a second of rest per stop feels guided or slow is a guess. The mitigation named here before, using the app by hand before building Phase 3 on it, did not happen. Mitigation: use it by hand before Phase 4; the timings are three constants and exact-size text is the fallback.
+- **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms, with a path playing too. Still not measured on a quiet machine or a ProMotion display.
+- **Paths that say little.** A path is only as long as the call graph is solid. Django's main entry has one path and it ends in a version check, because the real work is chosen by name at run time; vscode's `code` has one. The rail then looks thin on exactly the repos where a guide is most needed. Mitigation: the framework analyzers (routes and commands are entry points in their own right), and in Phase 4 letting the model propose where to start, marked as inferred.
 - **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
 - **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.
