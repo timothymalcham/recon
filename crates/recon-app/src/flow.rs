@@ -78,6 +78,15 @@ impl Play {
         if self.head.target() != here || !self.head.active(now) {
             self.head = Tween::fixed(here);
         }
+        self.arrive_if_there(now);
+    }
+
+    /// A path of one step is at its end from the start: there is no move to
+    /// the last step to show where it leaves.
+    fn arrive_if_there(&mut self, now: Instant) {
+        if self.steps() > 0 && self.last_step() && self.arrived.target() != 1.0 {
+            self.arrived.retarget(1.0, LEAD_IN + Duration::from_millis(240), now);
+        }
     }
 
     pub fn steps(&self) -> usize {
@@ -128,6 +137,7 @@ impl Play {
         self.arrived = Tween::fixed(0.0);
         self.auto = true;
         self.next_at = now + LEAD_IN;
+        self.arrive_if_there(now);
     }
 
     pub fn is_last(&self) -> bool {
@@ -224,6 +234,18 @@ mod tests {
         assert_eq!(play.due(later + Duration::from_secs(5)), None);
         assert!(!play.auto);
         assert_eq!(play.arrived.target(), 1.0);
+    }
+
+    #[test]
+    fn a_path_of_one_step_shows_where_it_leaves() {
+        let now = Instant::now();
+        let mut play = Play::new(now);
+        play.set_stops(&[4], now);
+        assert_eq!(play.arrived.target(), 1.0);
+        // A longer one does not, until it gets there.
+        let mut play = Play::new(now);
+        play.set_stops(&[4, 5], now);
+        assert_eq!(play.arrived.target(), 0.0);
     }
 
     #[test]

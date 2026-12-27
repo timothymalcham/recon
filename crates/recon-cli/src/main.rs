@@ -45,7 +45,8 @@ enum Cmd {
     /// Check the index against a fresh one built from the same files. They
     /// must agree; a difference means an update missed something.
     Verify { path: PathBuf },
-    /// List where execution starts: programs, declared commands, library roots.
+    /// List where execution starts: programs, declared commands, library roots,
+    /// and the routes of a web application.
     Entries { path: PathBuf },
     /// Show the paths from an entry point or function to code that leaves the
     /// process (database, network, filesystem, queue, process).

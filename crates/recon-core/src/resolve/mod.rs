@@ -13,6 +13,8 @@ mod world;
 
 pub use world::{FileInfo, ImportRow, SymInfo, World};
 
+use boundary::{Boundary, Door, Origin};
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -388,6 +390,7 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
                 }
             }
             let solid = matches!(outcome, Outcome::Edge(_, Prov::Resolved | Prov::SelfType | Prov::TypeLevel));
+            let mut marked = false;
             if !solid && !matches!(outcome, Outcome::Skip) {
                 let (head, rest) = boundary::split_ref(&rf);
                 let bound = outside.get(head);
@@ -403,6 +406,24 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
                 if bound.is_some() || matches!(outcome, Outcome::External) {
                     if let Some((kind, lib)) = boundary::classify(fam, &path) {
                         bounds.entry((rf.from.unwrap_or(-file), kind as u8)).or_insert((lib, rf.line));
+                        marked = true;
+                    }
+                }
+            }
+            // The call did not go through an import. It may still go through
+            // something made from one: a model class, a shared object, a
+            // typed parameter, a handler's reply.
+            if !marked && !matches!(outcome, Outcome::Skip | Outcome::Edge(_, Prov::Resolved | Prov::SelfType)) {
+                let matched = matches!(outcome, Outcome::Edge(_, Prov::Heuristic));
+                let door = match fam {
+                    Family::Rust => None,
+                    Family::Python => py.door(&rf),
+                    Family::Js => js.door(&rf, matched),
+                };
+                if let Some(d) = door {
+                    bounds.entry((rf.from.unwrap_or(-file), d.kind as u8)).or_insert((d.lib, rf.line));
+                    if d.outside && !matches!(outcome, Outcome::Edge(_, Prov::TypeLevel)) {
+                        outcome = Outcome::External;
                     }
                 }
             }

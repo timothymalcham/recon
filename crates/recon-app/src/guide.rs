@@ -83,9 +83,9 @@ pub struct Guide {
     pub flow: Option<usize>,
     /// The step of the chosen flow that is being read.
     pub step: usize,
-    all: [bool; 3],
+    all: [bool; 4],
     /// The order the kinds are listed in, as indices into `KINDS`.
-    order: [usize; 3],
+    order: [usize; 4],
     scroll: f32,
     height: f32,
     hover: Option<usize>,
@@ -115,8 +115,8 @@ pub struct Guide {
     picks_from: usize,
 }
 
-const KINDS: [(EntryKind, &str); 3] =
-    [(EntryKind::Binary, "Programs"), (EntryKind::Script, "Commands"), (EntryKind::Library, "Libraries")];
+const KINDS: [(EntryKind, &str); 4] =
+    [(EntryKind::Binary, "Programs"), (EntryKind::Route, "Routes"), (EntryKind::Script, "Commands"), (EntryKind::Library, "Libraries")];
 
 /// What a flow reaches, in a few words: "Files · std::fs".
 pub fn touches(flow: &Flow) -> String {
@@ -130,6 +130,7 @@ pub fn touches(flow: &Flow) -> String {
                 Boundary::Filesystem => "Files",
                 Boundary::Queue => "Queue",
                 Boundary::Process => "Another program",
+                Boundary::Response => "Reply",
             };
             format!("{what} \u{b7} {lib}")
         })
@@ -172,13 +173,16 @@ impl Guide {
     /// benchmark or example.
     pub fn set_entries(&mut self, mut entries: Vec<EntryPoint>, repo: &str) {
         let aside = ["script", "bench", "example", "tool", "doc", "fuzz", "test", "xtask"];
-        let named = |e: &EntryPoint| e.name.eq_ignore_ascii_case(repo) || e.name.rsplit(['/', '-', '_']).next().is_some_and(|n| n.eq_ignore_ascii_case(repo));
+        // A route is a URL, which is not named after anything.
+        let named = |e: &EntryPoint| {
+            e.kind != EntryKind::Route && (e.name.eq_ignore_ascii_case(repo) || e.name.rsplit(['/', '-', '_']).next().is_some_and(|n| n.eq_ignore_ascii_case(repo)))
+        };
         entries.sort_by_key(|e| {
             let path = e.path.to_ascii_lowercase();
             (!named(e), aside.iter().any(|a| path.contains(a)))
         });
         // The kind that holds the entry point named after the repository is listed first.
-        self.order = [0, 1, 2];
+        self.order = [0, 1, 2, 3];
         self.order.sort_by_key(|&g| !entries.iter().any(|e| e.kind == KINDS[g].0 && e.kind != EntryKind::Library && named(e)));
         self.picks_from = entries.len();
         self.entries = entries;
@@ -335,7 +339,7 @@ impl Guide {
             for &i in entries.iter().take(12) {
                 let e = &self.entries[i];
                 let place = if e.line > 1 { format!("{}:{}", e.path, e.line) } else { e.path.clone() };
-                push(42.0, Some(Act::Entry(i)), Look::Entry { chosen: false }, pen.fit(&e.name, Face::Strong, 13.0, room - 8.0, window), pen.fit(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
+                push(42.0, Some(Act::Entry(i)), Look::Entry { chosen: false }, pen.fit(&e.name, Face::Strong, 13.0, room - 8.0, window), pen.fit_end(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
             }
             if !self.found.is_empty() {
                 y += 6.0;
@@ -343,7 +347,7 @@ impl Guide {
             }
             for (n, hit) in self.found.iter().enumerate() {
                 let place = format!("{}:{}", hit.path, hit.line);
-                push(42.0, Some(Act::Pick(n)), Look::Entry { chosen: false }, pen.fit(&hit.name, Face::Strong, 13.0, room - 8.0, window), pen.fit(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
+                push(42.0, Some(Act::Pick(n)), Look::Entry { chosen: false }, pen.fit(&hit.name, Face::Strong, 13.0, room - 8.0, window), pen.fit_end(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
             }
             if entries.is_empty() && self.found.is_empty() {
                 y += 6.0;
@@ -414,7 +418,7 @@ impl Guide {
         y += 8.0;
         push(30.0, None, Look::Section, "ENTRY POINTS".into(), "".into(), &mut y);
         if self.entries.is_empty() {
-            for line in pen.wrap("No program, command or library root was found in this folder.", Face::Plain, 11.5, room, window) {
+            for line in pen.wrap("No program, route, command or library root was found in this folder.", Face::Plain, 11.5, room, window) {
                 push(17.0, None, Look::Note, line, "".into(), &mut y);
             }
         }
@@ -443,7 +447,7 @@ impl Guide {
                     Some(Act::Entry(i)),
                     Look::Entry { chosen },
                     pen.fit(&e.name, Face::Strong, 13.0, room - 8.0, window),
-                    pen.fit(&place, Face::Plain, 11.0, room - 8.0, window),
+                    pen.fit_end(&place, Face::Plain, 11.0, room - 8.0, window),
                     &mut y,
                 );
                 if !chosen {

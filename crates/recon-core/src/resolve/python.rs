@@ -21,6 +21,8 @@ pub struct PyWorld<'a> {
     local_dirs: HashSet<String>,
     module_cache: RefCell<HashMap<(String, String), Option<i64>>>,
     names: Memo<(i64, String), Bind>,
+    /// What a dotted name leads to outside the repository, per file.
+    origins: Memo<(i64, String), Origin>,
     visible_cache: RefCell<HashMap<i64, Rc<HashSet<i64>>>>,
     owners: OwnerCache,
 }
@@ -49,6 +51,7 @@ impl<'a> PyWorld<'a> {
             local_dirs,
             module_cache: RefCell::new(HashMap::new()),
             names: Memo::new(),
+            origins: Memo::new(),
             visible_cache: RefCell::new(HashMap::new()),
             owners: RefCell::new(HashMap::new()),
         }
@@ -70,6 +73,7 @@ impl<'a> PyWorld<'a> {
         super::trim(&self.module_cache, super::PATH_CAP);
         super::trim(&self.visible_cache, super::VISIBLE_CAP);
         self.names.trim(super::MEMO_CAP);
+        self.origins.trim(super::MEMO_CAP);
     }
 
     fn resolve_module_uncached(&self, dir: &str, dotted: &str) -> Option<i64> {
@@ -225,6 +229,119 @@ impl<'a> PyWorld<'a> {
         self.w.child(class, name).or_else(|| self.bases(class).into_iter().find_map(|b| self.find_member(b, name, depth + 1)))
     }
 
+    /// The class a name stands for: the class itself, or a module-level name
+    /// that holds one (`service = Service()`, `Db = Annotated[Session, ...]`).
+    fn class_of(&self, file: i64, dotted: &str, depth: u8) -> Option<i64> {
+        let Bind::Sym(id) = self.walk(file, dotted)? else { return None };
+        let s = self.w.sym(id);
+        match s.kind {
+            SymKind::Class => Some(id),
+            SymKind::Variable if !s.extra.is_empty() && depth < 4 => self.class_of(s.file, s.extra, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// The outside path a name imported into `file` stands for.
+    fn outside_path(&self, file: i64, alias: &str) -> Option<String> {
+        self.w
+            .imports_of(file)
+            .filter(|i| i.alias == alias)
+            .find(|i| self.import_file(file, i).is_none() && self.is_outside(file, i))
+            .map(|i| boundary::import_path(Family::Python, &i))
+    }
+
+    /// The library class a class of the repository descends from.
+    fn class_origin(&self, class: i64) -> Option<String> {
+        let file = self.w.sym(class).file;
+        self.w.extends.get(&class)?.iter().find_map(|(qual, name)| {
+            let path = if qual.is_empty() { name.clone() } else { format!("{qual}.{name}") };
+            match self.origin(file, &path)? {
+                Origin::Lib(p) | Origin::Model(p) => Some(p),
+            }
+        })
+    }
+
+    /// What a dotted name in `file` leads to outside the repository.
+    fn origin(&self, file: i64, dotted: &str) -> Option<Origin> {
+        self.origins.get((file, dotted.to_string()), || self.origin_uncached(file, dotted))
+    }
+
+    fn origin_uncached(&self, file: i64, dotted: &str) -> Option<Origin> {
+        match self.walk(file, dotted) {
+            Some(Bind::Sym(id)) => {
+                let s = self.w.sym(id);
+                return match s.kind {
+                    SymKind::Class => self.class_origin(id).map(Origin::Model),
+                    SymKind::Variable if !s.extra.is_empty() => self.origin(s.file, s.extra),
+                    _ => None,
+                };
+            }
+            Some(Bind::Module(_)) => return None,
+            None => {}
+        }
+        let (head, rest) = dotted.split_once('.').unwrap_or((dotted, ""));
+        // `db.Model`, where `db = SQLAlchemy()` is the repository's own name
+        // for something of the library's.
+        let held = match self.lookup(file, head) {
+            Some(Bind::Sym(id)) if !rest.is_empty() => {
+                let s = self.w.sym(id);
+                if s.kind != SymKind::Variable || s.extra.is_empty() {
+                    return None;
+                }
+                match self.origin(s.file, s.extra)? {
+                    Origin::Lib(p) => Some(p),
+                    Origin::Model(_) => return None,
+                }
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        let base = held.or_else(|| self.outside_path(file, head))?;
+        Some(Origin::Lib(if rest.is_empty() { base } else { format!("{base}.{rest}") }))
+    }
+
+    /// A boundary reached through something made from a library elsewhere:
+    /// a model class, a shared object, a typed parameter.
+    pub fn door(&self, r: &RefRow) -> Option<Door> {
+        if !matches!(r.kind, RefKind::Call | RefKind::Method) || r.qual.is_empty() {
+            return None;
+        }
+        let verb = boundary::PY_MODEL_VERBS.contains(&r.name.as_str());
+        let found = |path: &str, outside: bool| {
+            boundary::classify(Family::Python, path).map(|(kind, lib)| Door { kind, lib, outside })
+        };
+        if matches!(r.qual.as_str(), "self" | "cls" | "super()") {
+            // Inside a model or one of its managers: `self.filter(...)`.
+            let class = self.w.enclosing(r.from, |k| k == SymKind::Class)?;
+            return if verb { found(&self.class_origin(class)?, false) } else { None };
+        }
+        // (name, whether it was called): `Feed.objects.get()` is three.
+        let toks: Vec<(&str, bool)> =
+            r.qual.split('.').map(|t| t.strip_suffix("()").map(|b| (b, true)).unwrap_or((t, false))).collect();
+        for i in (1..=toks.len()).rev() {
+            if toks[..i - 1].iter().any(|t| t.1) {
+                continue;
+            }
+            let name = toks[..i].iter().map(|t| t.0).collect::<Vec<_>>().join(".");
+            let Some(origin) = self.origin(r.file, &name) else { continue };
+            let mid = &toks[i..];
+            return match origin {
+                Origin::Lib(mut path) => {
+                    for m in mid.iter().map(|t| t.0).chain([r.name.as_str()]) {
+                        path.push('.');
+                        path.push_str(m);
+                    }
+                    found(&path, true)
+                }
+                // Through a manager (`Entry.objects.filter`), or the model
+                // asked directly (`entry.save()`).
+                Origin::Model(path) if verb || mid.iter().any(|t| !t.1) => found(&path, false),
+                Origin::Model(_) => None,
+            };
+        }
+        None
+    }
+
     fn visible(&self, file: i64) -> Rc<HashSet<i64>> {
         if let Some(hit) = self.visible_cache.borrow().get(&file) {
             return hit.clone();
@@ -278,12 +395,12 @@ impl<'a> PyWorld<'a> {
             }
             // A local made by calling something: `x = Thing(); x.go()`. If
             // what was called is a class, the method is looked for on it.
-            made if made.ends_with("()") => match self.walk(r.file, &made[..made.len() - 2]) {
-                Some(Bind::Sym(id)) if self.w.sym(id).kind == SymKind::Class => match self.find_member(id, &r.name, 0) {
+            made if made.ends_with("()") => match self.class_of(r.file, &made[..made.len() - 2], 0) {
+                Some(id) => match self.find_member(id, &r.name, 0) {
                     Some(m) => Outcome::Edge(m, Prov::SelfType),
                     None => Outcome::Edge(id, Prov::TypeLevel),
                 },
-                _ => self.by_name(r),
+                None => self.by_name(r),
             },
             qual => match self.walk(r.file, qual) {
                 Some(Bind::Module(f)) => match self.lookup(f, &r.name) {
@@ -294,6 +411,16 @@ impl<'a> PyWorld<'a> {
                     match self.find_member(id, &r.name, 0) {
                         Some(m) => Outcome::Edge(m, Prov::Resolved),
                         None => Outcome::Edge(id, Prov::TypeLevel),
+                    }
+                }
+                // A module-level name that holds an instance: `service =
+                // Service()`, then `service.run()` anywhere that imports it.
+                Some(Bind::Sym(id)) if self.w.sym(id).kind == SymKind::Variable => {
+                    let s = self.w.sym(id);
+                    let class = (!s.extra.is_empty()).then(|| self.class_of(s.file, s.extra, 0)).flatten();
+                    match class.and_then(|c| self.find_member(c, &r.name, 0)) {
+                        Some(m) => Outcome::Edge(m, Prov::SelfType),
+                        None => self.by_name(r),
                     }
                 }
                 _ => self.by_name(r),

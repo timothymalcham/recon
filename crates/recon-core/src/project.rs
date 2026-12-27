@@ -76,6 +76,8 @@ pub enum EntryKind {
     Library = 2,
     /// A command a manifest declares (`[project.scripts]`, npm `scripts`).
     Script = 3,
+    /// A URL the program answers, and the function that answers it.
+    Route = 4,
 }
 
 impl EntryKind {
@@ -83,6 +85,7 @@ impl EntryKind {
         match v {
             1 => EntryKind::Binary,
             2 => EntryKind::Library,
+            4 => EntryKind::Route,
             _ => EntryKind::Script,
         }
     }
@@ -92,6 +95,7 @@ impl EntryKind {
             EntryKind::Binary => "program",
             EntryKind::Library => "library",
             EntryKind::Script => "command",
+            EntryKind::Route => "route",
         }
     }
 }
@@ -104,27 +108,27 @@ struct Entry {
     detail: String,
 }
 
-struct Files {
-    by_path: HashMap<String, (i64, u8, Lang)>,
+pub(crate) struct Files {
+    pub(crate) by_path: HashMap<String, (i64, u8, Lang)>,
 }
 
-fn dir_of(path: &str) -> &str {
+pub(crate) fn dir_of(path: &str) -> &str {
     path.rfind('/').map(|i| &path[..i]).unwrap_or("")
 }
 
-fn join(dir: &str, rest: &str) -> String {
+pub(crate) fn join(dir: &str, rest: &str) -> String {
     let rest = rest.trim_start_matches("./");
     if dir.is_empty() { rest.to_string() } else { format!("{dir}/{rest}") }
 }
 
 impl Files {
-    fn id(&self, path: &str) -> Option<i64> {
+    pub(crate) fn id(&self, path: &str) -> Option<i64> {
         self.by_path.get(path).map(|f| f.0)
     }
 
     /// A JavaScript path as a manifest writes it → the source file behind it.
     /// Manifests point at build output; the source usually sits beside it.
-    fn js(&self, dir: &str, p: &str) -> Option<i64> {
+    pub(crate) fn js(&self, dir: &str, p: &str) -> Option<i64> {
         const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
         let p = p.trim_start_matches("./");
         let mut bases = vec![p.to_string()];
@@ -193,6 +197,8 @@ pub fn refresh(store: &Store, root: &Path) -> Result<()> {
 
     let mut packages: HashMap<String, (String, PackageKind)> = HashMap::new();
     let mut entries: Vec<Entry> = Vec::new();
+    // Folders whose `package.json` depends on Next.js: their routes are their files.
+    let mut next_roots: Vec<String> = Vec::new();
     let listed = store.meta("manifest_paths").unwrap_or_default();
     for path in listed.lines() {
         let dir = dir_of(path);
@@ -202,7 +208,12 @@ pub fn refresh(store: &Store, root: &Path) -> Result<()> {
         let Ok(text) = std::fs::read_to_string(root.join(path)) else { continue };
         match path.rsplit('/').next().unwrap_or(path) {
             "Cargo.toml" => cargo(store, &files, dir, &text, &mut packages, &mut entries),
-            "package.json" => npm(&files, dir, &text, &mut packages, &mut entries),
+            "package.json" => {
+                if crate::routes::uses_next(&text) {
+                    next_roots.push(dir.to_string());
+                }
+                npm(&files, dir, &text, &mut packages, &mut entries)
+            }
             "pyproject.toml" => pyproject(store, &files, dir, &text, &mut packages, &mut entries),
             "setup.py" | "setup.cfg" => {
                 let name = dir.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("python package");
@@ -241,6 +252,12 @@ pub fn refresh(store: &Store, root: &Path) -> Result<()> {
         });
     }
 
+    // The URLs the program answers: those its code declares, and those a
+    // Next.js app has by where its files are.
+    for found in crate::routes::declared(store, &files)?.into_iter().chain(crate::routes::next(store, &files, &next_roots)?) {
+        entries.push(Entry { kind: EntryKind::Route, name: found.name, file: found.file, sym: found.sym, detail: found.detail });
+    }
+
     let c = &store.conn;
     let tx = c.unchecked_transaction()?;
     c.execute_batch("DELETE FROM packages; DELETE FROM entrypoints;")?;
@@ -250,11 +267,12 @@ pub fn refresh(store: &Store, root: &Path) -> Result<()> {
             ins.execute(params![dir, name, *kind as u8])?;
         }
         let mut ins = c.prepare("INSERT INTO entrypoints(kind, name, file_id, sym_id, detail) VALUES(?1,?2,?3,?4,?5)")?;
-        let mut seen: HashSet<(i64, Option<i64>)> = HashSet::new();
+        let mut seen: HashSet<(i64, Option<i64>, &str)> = HashSet::new();
         entries.sort_by(|a, b| (a.kind as u8, &a.name).cmp(&(b.kind as u8, &b.name)));
         for e in &entries {
-            // One file can be named by several manifests; keep the first.
-            if seen.insert((e.file, e.sym)) {
+            // One file can be named by several manifests; keep the first. One
+            // function can answer several routes, and each of those is kept.
+            if seen.insert((e.file, e.sym, if e.kind == EntryKind::Route { e.name.as_str() } else { "" })) {
                 ins.execute(params![e.kind as u8, e.name, e.file, e.sym, e.detail])?;
             }
         }

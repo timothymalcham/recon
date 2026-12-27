@@ -84,6 +84,25 @@ impl Pen {
         }
     }
 
+    /// As `fit`, but what is left out is the start: the end of a long file
+    /// path, the file's own name and the line, is the part that tells two apart.
+    pub fn fit_end(&self, text: &str, face: Face, size: f32, room: f32, window: &mut Window) -> SharedString {
+        let whole: SharedString = text.to_string().into();
+        let width = self.width(&whole, face, size, window);
+        if width <= room {
+            return whole;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut keep = ((chars.len() as f32 * room / width) as usize).min(chars.len().saturating_sub(1));
+        loop {
+            let cut: SharedString = ("\u{2026}".to_string() + &chars[chars.len() - keep..].iter().collect::<String>()).into();
+            if keep <= 1 || self.width(&cut, face, size, window) <= room {
+                return cut;
+            }
+            keep -= 1;
+        }
+    }
+
     /// Breaks text into lines no wider than `room`, at spaces.
     pub fn wrap(&self, text: &str, face: Face, size: f32, room: f32, window: &mut Window) -> Vec<SharedString> {
         let mut lines: Vec<SharedString> = Vec::new();

@@ -20,7 +20,7 @@ use crate::pack;
 /// SQLite's page cache, as it takes it: negative means kilobytes.
 const CACHE_KB: i64 = -32_000;
 
-pub const SCHEMA_VERSION: &str = "5";
+pub const SCHEMA_VERSION: &str = "7";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS file_deps(
 CREATE TABLE IF NOT EXISTS boundaries(
   src_sym INTEGER NOT NULL, kind INTEGER NOT NULL, lib TEXT NOT NULL, line INTEGER NOT NULL,
   PRIMARY KEY(src_sym, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS routes(
+  file_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind INTEGER NOT NULL,
+  method TEXT NOT NULL, path TEXT NOT NULL, target TEXT NOT NULL, owner TEXT NOT NULL,
+  sym INTEGER, line INTEGER NOT NULL,
+  PRIMARY KEY(file_id, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS packages(
   dir TEXT PRIMARY KEY, name TEXT NOT NULL, kind INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS entrypoints(
@@ -246,6 +251,7 @@ impl Store {
             "DELETE FROM file_refs WHERE file_id = ?1",
             "DELETE FROM file_text WHERE file_id = ?1",
             "DELETE FROM file_deps WHERE src_file = ?1",
+            "DELETE FROM routes WHERE file_id = ?1",
             "DELETE FROM files WHERE id = ?1",
         ] {
             c.prepare_cached(sql)?.execute([row.id])?;
@@ -347,7 +353,28 @@ impl Store {
             .execute(params![file_id, packed.refs])?;
         c.prepare_cached("INSERT OR REPLACE INTO file_text(file_id, data) VALUES(?1,?2)")?
             .execute(params![file_id, packed.text])?;
+        if existing.is_some() {
+            c.prepare_cached("DELETE FROM routes WHERE file_id = ?1")?.execute([file_id])?;
+        }
+        if !ex.routes.is_empty() {
+            let mut ins = c.prepare_cached(
+                "INSERT INTO routes(file_id, seq, kind, method, path, target, owner, sym, line) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )?;
+            for (seq, r) in ex.routes.iter().enumerate() {
+                ins.execute(params![file_id, seq as i64, r.kind as u8, r.method, r.path, r.target, r.owner, r.sym, r.line])?;
+            }
+        }
         Ok(Written { file_id, sym_base: base })
+    }
+
+    /// Whether any route is listed among the entry points.
+    pub fn has_route_entries(&self) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM entrypoints WHERE kind = 4)")?.query_row([], |r| r.get(0))?)
+    }
+
+    /// Whether a file says anything about the URLs the program answers.
+    pub fn has_routes(&self, file_id: i64) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM routes WHERE file_id = ?1)")?.query_row([file_id], |r| r.get(0))?)
     }
 
     pub fn head(&self, file_id: i64) -> Result<pack::Head> {

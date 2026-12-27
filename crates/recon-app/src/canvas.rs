@@ -2211,6 +2211,10 @@ impl MapView {
                         Boundary::Filesystem => "files",
                         Boundary::Queue => "a queue",
                         Boundary::Process => "another program",
+                        Boundary::Response => {
+                            said.push(format!("sends the reply on line {line}"));
+                            continue;
+                        }
                     };
                     said.push(format!("reaches {what} through {lib} on line {line}"));
                 }
@@ -3553,8 +3557,12 @@ impl MapView {
     fn suggestions(&self) -> Vec<SharedString> {
         let repo = &self.repo_name;
         let mut out: Vec<SharedString> = vec![format!("What are the main parts of {repo} and how do they fit together?").into()];
-        if let Some(e) = self.guide.entries.iter().find(|e| e.kind != recon_core::project::EntryKind::Library) {
+        use recon_core::project::EntryKind;
+        let entries = &self.guide.entries;
+        if let Some(e) = entries.iter().find(|e| !matches!(e.kind, EntryKind::Library | EntryKind::Route)) {
             out.push(format!("What happens when {} starts?", e.name).into());
+        } else if let Some(e) = entries.iter().find(|e| e.kind == EntryKind::Route && e.sym.is_some()) {
+            out.push(format!("What happens on a request to {}?", e.name).into());
         }
         out.push(format!("Where does {repo} touch files, the network or a database?").into());
         out

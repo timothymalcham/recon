@@ -1,10 +1,18 @@
 //! Where code leaves the process: a call into a known database, network,
-//! filesystem, queue or process library. A flow stops at these.
+//! filesystem, queue or process library, or the reply a request handler
+//! sends. A flow stops at these (a reply alone does not stop it).
 //!
 //! Recognised from the import a call goes through, never from a method name
 //! alone, so `cache.get()` is not mistaken for an HTTP request. The lists are
 //! deliberately short and conservative; a missing library means a flow runs on
 //! past it, not that it is drawn wrong.
+//!
+//! A call seldom goes through the import itself. Web code reaches its
+//! database through things made from the library somewhere else: a model
+//! class (`Entry.objects.filter(...)`), an object every file shares
+//! (`prisma.user.findMany()`), a parameter of the library's type
+//! (`session: Session`). Each family's resolver follows those back to the
+//! import (`door`), and the lists here then decide as before.
 
 use super::{ImportRow, RefRow};
 use crate::model::Family;
@@ -18,7 +26,52 @@ pub enum Boundary {
     Filesystem = 3,
     Queue = 4,
     Process = 5,
+    /// The reply to whoever made the request: a rendered page, JSON, a redirect.
+    Response = 6,
 }
+
+/// What a name stands for when that leads outside the repository.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    /// Something of the library's own: the import, or a value made from it.
+    Lib(String),
+    /// A class of the repository that extends one of the library's.
+    Model(String),
+}
+
+/// A boundary found by following a name back to a library.
+pub struct Door {
+    pub kind: Boundary,
+    pub lib: &'static str,
+    /// The call is the library's own code, so a method of the repository that
+    /// happens to share its name is not what is being called.
+    pub outside: bool,
+}
+
+/// What an ORM's model class or one of its instances is asked to do. A model
+/// class is also plain data (`Item.model_validate(...)`), so only these count
+/// when the call is on the class or an instance itself.
+pub const PY_MODEL_VERBS: &[&str] = &[
+    "save", "delete", "create", "get", "get_or_create", "update_or_create", "get_or_none", "get_by_id", "filter", "exclude",
+    "all", "first", "select", "insert", "insert_many", "update", "bulk_create", "bulk_update", "refresh_from_db", "count",
+    "exists", "asave", "adelete", "acreate", "aget", "find", "find_one", "fetch",
+];
+
+pub const JS_MODEL_VERBS: &[&str] = &[
+    "find", "findOne", "findAll", "findByPk", "findById", "findOneBy", "findBy", "findAndCountAll", "create", "bulkCreate",
+    "update", "destroy", "save", "remove", "count", "upsert", "query", "insert", "delete",
+];
+
+/// Prisma's own names for a query, and those it shares with everything else.
+pub const PRISMA_ONLY: &[&str] = &[
+    "findMany", "findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "createMany", "createManyAndReturn",
+    "updateMany", "updateManyAndReturn", "deleteMany",
+];
+pub const PRISMA_SHARED: &[&str] = &["create", "update", "delete", "upsert", "count", "aggregate", "groupBy", "$transaction"];
+
+/// What sends the reply in a Node handler, `(req, res) => res.json(...)`.
+pub const REPLIES: &[&str] =
+    &["send", "json", "jsonp", "render", "redirect", "end", "sendFile", "sendStatus", "download", "write", "view", "html"];
 
 impl Boundary {
     pub fn from_u8(v: u8) -> Boundary {
@@ -27,6 +80,7 @@ impl Boundary {
             2 => Boundary::Network,
             3 => Boundary::Filesystem,
             4 => Boundary::Queue,
+            6 => Boundary::Response,
             _ => Boundary::Process,
         }
     }
@@ -38,6 +92,7 @@ impl Boundary {
             Boundary::Filesystem => "filesystem",
             Boundary::Queue => "queue",
             Boundary::Process => "process",
+            Boundary::Response => "response",
         }
     }
 }
@@ -134,6 +189,42 @@ const PYTHON: &[(&str, Boundary)] = &[
     ("oracledb", Database),
     ("peewee", Database),
     ("django.db", Database),
+    ("django.shortcuts.get_object_or_404", Database),
+    ("django.shortcuts.get_list_or_404", Database),
+    ("sqlmodel", Database),
+    ("flask_sqlalchemy", Database),
+    ("mongoengine", Database),
+    ("tortoise", Database),
+    ("django.shortcuts.render", Response),
+    ("django.shortcuts.redirect", Response),
+    ("django.http.HttpResponse", Response),
+    ("django.http.JsonResponse", Response),
+    ("django.http.HttpResponseRedirect", Response),
+    ("django.http.HttpResponsePermanentRedirect", Response),
+    ("django.http.FileResponse", Response),
+    ("django.http.StreamingHttpResponse", Response),
+    ("django.template.response", Response),
+    // A class-based view answers through the class it extends.
+    ("django.views.generic", Response),
+    ("django.views.View", Response),
+    ("django.views.static.serve", Filesystem),
+    ("rest_framework.views", Response),
+    ("rest_framework.generics", Response),
+    ("rest_framework.viewsets", Response),
+    ("flask.views", Response),
+    ("rest_framework.response", Response),
+    ("flask.render_template", Response),
+    ("flask.render_template_string", Response),
+    ("flask.jsonify", Response),
+    ("flask.redirect", Response),
+    ("flask.send_file", Response),
+    ("flask.send_from_directory", Response),
+    ("flask.make_response", Response),
+    ("flask.Response", Response),
+    ("fastapi.responses", Response),
+    ("fastapi.templating", Response),
+    ("starlette.responses", Response),
+    ("starlette.templating", Response),
     ("celery", Queue),
     ("kafka", Queue),
     ("pika", Queue),
@@ -189,6 +280,13 @@ const JS: &[(&str, Boundary)] = &[
     ("better-sqlite3", Database),
     ("sqlite3", Database),
     ("@supabase/supabase-js", Database),
+    ("postgres", Database),
+    ("@vercel/postgres", Database),
+    ("@neondatabase/serverless", Database),
+    ("@libsql/client", Database),
+    ("@planetscale/database", Database),
+    ("next/server", Response),
+    ("global:Response", Response),
     ("global:indexedDB", Database),
     ("bullmq", Queue),
     ("bull", Queue),
@@ -255,9 +353,11 @@ pub fn free_path(fam: Family, head: &str, rest: &[&str]) -> String {
 
 /// The boundary a path crosses, with the library that marks it.
 pub fn classify(fam: Family, path: &str) -> Option<(Boundary, &'static str)> {
+    // Django's reply classes are imported from either of two modules.
+    let short = path.strip_prefix("django.http.response.").map(|rest| format!("django.http.{rest}"));
     let (table, path) = match fam {
         Family::Rust => (RUST, path),
-        Family::Python => (PYTHON, path),
+        Family::Python => (PYTHON, short.as_deref().unwrap_or(path)),
         Family::Js => (JS, path.strip_prefix("node:").unwrap_or(path)),
     };
     let s = sep(fam);
@@ -283,5 +383,9 @@ mod tests {
         assert_eq!(classify(Family::Js, "node:fs/promises").map(|x| x.0), Some(Filesystem));
         assert_eq!(classify(Family::Js, "fsevents"), None);
         assert_eq!(classify(Family::Js, "global:fetch").map(|x| x.0), Some(Network));
+        assert_eq!(classify(Family::Python, "django.http.HttpResponse").map(|x| x.0), Some(Response));
+        assert_eq!(classify(Family::Python, "django.http.HttpResponseNotAllowed"), None);
+        assert_eq!(classify(Family::Python, "django.http.response.JsonResponse").map(|x| x.0), Some(Response));
+        assert_eq!(classify(Family::Python, "sqlmodel.Session.add").map(|x| x.0), Some(Database));
     }
 }

@@ -222,11 +222,55 @@ pub struct Ref {
     pub count: u32,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteKind {
+    /// A URL and what answers it.
+    Route = 1,
+    /// Another file's routes, or another router's, placed under a prefix:
+    /// Django's `include`, `app.use('/api', router)`, `include_router`.
+    Mount = 2,
+    /// A prefix a router was made with: `APIRouter(prefix="/users")`.
+    Prefix = 3,
+}
+
+impl RouteKind {
+    pub fn from_u8(v: u8) -> RouteKind {
+        match v {
+            1 => RouteKind::Route,
+            2 => RouteKind::Mount,
+            _ => RouteKind::Prefix,
+        }
+    }
+}
+
+/// Something a file says about the URLs the program answers. Each file is
+/// read on its own; the facts are joined into whole paths afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteFact {
+    pub kind: RouteKind,
+    /// `GET`, `POST`, several joined with commas, or empty when the
+    /// framework does not say (Django).
+    pub method: String,
+    /// The path as written, or for a mount or prefix the prefix.
+    pub path: String,
+    /// A route's handler as written (`views.index`) when it is not a symbol
+    /// of this file. A mount's target: a name in this file, or a module
+    /// named in a string, written with a leading `=` (`=blog.urls`, `=./api`).
+    pub target: String,
+    /// What the route was registered on (`app`, `router`), or what a prefix belongs to.
+    pub owner: String,
+    /// The handler, when it is a symbol of this file: its index.
+    pub sym: Option<u32>,
+    pub line: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct FileExtract {
     pub syms: Vec<Sym>,
     pub imports: Vec<Import>,
     pub refs: Vec<Ref>,
+    pub routes: Vec<RouteFact>,
     pub loc: u32,
     /// File-level flags found while parsing (`F_ENTRY`).
     pub flags: u8,

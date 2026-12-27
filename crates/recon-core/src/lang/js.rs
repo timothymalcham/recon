@@ -27,6 +27,92 @@ impl JsV {
             self.made.push((scope, name.to_string(), format!("{}()", cx.text(class))));
         }
     }
+
+    /// Notes what a function's parameters hold. `(req, res)` is how every
+    /// Node server hands a handler the reply it must send; a parameter with a
+    /// class for its type is an instance of it; any other parameter hides
+    /// whatever its name meant outside.
+    fn params(&mut self, cx: &Ctx, list: &[(Node, Option<Node>)]) {
+        let scope = cx.enclosing_fn();
+        for (name, _) in list {
+            let name = cx.text(*name);
+            self.made.retain(|m| !(m.0 == scope && m.1 == name));
+        }
+        let named = |i: usize| list.get(i).map(|p| cx.text(p.0)).unwrap_or("");
+        let replies = matches!(named(0), "req" | "request" | "_req" | "_request" | "_")
+            && matches!(named(1), "res" | "response" | "reply" | "resp");
+        for (i, (name, ty)) in list.iter().enumerate() {
+            if replies && i == 1 {
+                self.made.push((scope, cx.text(*name).to_string(), REPLY.to_string()));
+            } else if let Some(ty) = ty.and_then(|t| t.named_child(0)).filter(|t| t.kind() == "type_identifier") {
+                self.made.push((scope, cx.text(*name).to_string(), format!("{}()", cx.text(ty))));
+            }
+        }
+    }
+}
+
+/// Records that a class keeps an instance of `ty` in `this.<name>`: a typed
+/// field, or a constructor parameter that is also a field, which is how
+/// NestJS and Angular hand a class what it depends on.
+fn class_field(cx: &mut Ctx, name: &str, ty: Option<Node>) {
+    let Some(ty) = ty.and_then(|t| t.named_child(0)).filter(|t| t.kind() == "type_identifier") else { return };
+    let ty = cx.text(ty);
+    if let Some(class) = cx.enclosing_class() {
+        let extra = &mut cx.out.syms[class as usize].extra;
+        if extra.len() < 1500 && is_plain_name(name) {
+            extra.push_str(&format!("{name}:{ty};"));
+        }
+    }
+}
+
+/// What a handler's reply parameter is recorded as holding.
+const REPLY: &str = "$reply()";
+
+/// The name a chain of calls starts from: `res` in `res.status(404).json(x)`.
+fn chain_root(mut n: Node) -> Option<Node> {
+    for _ in 0..6 {
+        n = match n.kind() {
+            "call_expression" => n.child_by_field_name("function")?,
+            "member_expression" => n.child_by_field_name("object")?,
+            "identifier" => return Some(n),
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// What a module-level name holds, for the files that use it: the type
+/// written for it, else the class or function called to make it.
+fn holds<'a>(cx: &Ctx<'a>, declarator: Node, value: Option<Node>) -> &'a str {
+    let named = |t: Node| match t.kind() {
+        "type_identifier" | "nested_type_identifier" => simple_qual(cx.text(t)),
+        "generic_type" => t.child_by_field_name("name").map(|n| simple_qual(cx.text(n))).unwrap_or(""),
+        _ => "",
+    };
+    if let Some(t) = declarator.child_by_field_name("type").and_then(|t| t.named_child(0)) {
+        let t = named(t);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let mut v = value;
+    for _ in 0..4 {
+        let Some(n) = v else { return "" };
+        match n.kind() {
+            "await_expression" | "parenthesized_expression" | "non_null_expression" => v = n.named_child(0),
+            "as_expression" | "satisfies_expression" => {
+                let t = n.named_child(1).map(named).unwrap_or("");
+                if !t.is_empty() {
+                    return t;
+                }
+                v = n.named_child(0);
+            }
+            "new_expression" => return simple_qual(cx.field_text(n, "constructor")),
+            "call_expression" => return simple_qual(cx.field_text(n, "function")),
+            _ => return "",
+        }
+    }
+    ""
 }
 
 impl Visitor for JsV {
@@ -48,7 +134,8 @@ impl Visitor for JsV {
                     let sig = cx.sig(n, n.child_by_field_name("body"));
                     let doc = doc_before(cx, n);
                     let flags = if name.starts_with('#') || cx.text(n).starts_with("private") { 0 } else { F_EXPORTED };
-                    cx.add_sym(n, SymKind::Method, name, sig, doc, flags, true);
+                    let idx = cx.add_sym(n, SymKind::Method, name, sig, doc, flags, true);
+                    controller_routes(cx, n, idx);
                 }
             }
             "public_field_definition" | "field_definition" => {
@@ -56,6 +143,9 @@ impl Visitor for JsV {
                 let name = cx.field_text(n, "name").to_string();
                 let name = if name.is_empty() { cx.field_text(n, "property").to_string() } else { name };
                 let value = n.child_by_field_name("value");
+                if value.is_none_or(|v| !is_fn(v.kind())) {
+                    class_field(cx, &name, n.child_by_field_name("type"));
+                }
                 if let Some(v) = value.filter(|v| is_fn(v.kind())) {
                     if is_plain_name(&name) {
                         let sig = cx.sig(n, v.child_by_field_name("body"));
@@ -70,15 +160,67 @@ impl Visitor for JsV {
                     }
                 }
             }
+            "formal_parameters" => {
+                let mut c = n.walk();
+                let list: Vec<(Node, Option<Node>)> = n
+                    .named_children(&mut c)
+                    .filter_map(|p| match p.kind() {
+                        "identifier" => Some((p, None)),
+                        "required_parameter" | "optional_parameter" => {
+                            let name = p.child_by_field_name("pattern").filter(|x| x.kind() == "identifier")?;
+                            Some((name, p.child_by_field_name("type")))
+                        }
+                        "assignment_pattern" => p.child_by_field_name("left").filter(|x| x.kind() == "identifier").map(|x| (x, None)),
+                        _ => None,
+                    })
+                    .collect();
+                self.params(cx, &list);
+                // `constructor(private readonly users: UsersService)`.
+                let mut c = n.walk();
+                let fields: Vec<Node> = n
+                    .named_children(&mut c)
+                    .filter(|p| p.kind() == "required_parameter")
+                    .filter(|p| {
+                        let mut c = p.walk();
+                        p.children(&mut c).any(|k| matches!(k.kind(), "accessibility_modifier" | "readonly"))
+                    })
+                    .collect();
+                for p in fields {
+                    if let Some(name) = p.child_by_field_name("pattern").filter(|x| x.kind() == "identifier") {
+                        class_field(cx, cx.text(name), p.child_by_field_name("type"));
+                    }
+                }
+            }
+            "arrow_function" => {
+                // `res => res.json()`: one parameter, written without brackets.
+                if let Some(p) = n.child_by_field_name("parameter").filter(|p| p.kind() == "identifier") {
+                    self.params(cx, &[(p, None)]);
+                }
+            }
             "variable_declarator" => {
                 if let Some(name) = n.child_by_field_name("name") {
                     self.assign(cx, name, n.child_by_field_name("value"));
+                    router_prefix(cx, n, name);
                 }
                 declarator(cx, n)
             }
             "assignment_expression" => {
                 if let Some(left) = n.child_by_field_name("left") {
-                    self.assign(cx, left, n.child_by_field_name("right"));
+                    let right = n.child_by_field_name("right");
+                    self.assign(cx, left, right);
+                    // CommonJS: `exports.list = function (req, res) {}`.
+                    if left.kind() == "member_expression"
+                        && matches!(cx.field_text(left, "object"), "exports" | "module.exports")
+                        && cx.at_module_level()
+                        && let Some(f) = right.filter(|r| is_fn(r.kind()))
+                    {
+                        let name = cx.field_text(left, "property");
+                        if is_plain_name(name) {
+                            let sig = cx.sig(n, f.child_by_field_name("body"));
+                            let doc = doc_before(cx, n.parent().unwrap_or(n));
+                            cx.add_sym(n, SymKind::Function, name, sig.trim_end_matches("=>").trim_end().to_string(), doc, F_EXPORTED, true);
+                        }
+                    }
                 }
             }
             "extends_clause" => {
@@ -136,12 +278,18 @@ impl Visitor for JsV {
                             return true;
                         }
                         let scope = cx.enclosing_fn();
-                        let made = obj
-                            .filter(|o| o.kind() == "identifier")
-                            .and_then(|o| self.made.iter().find(|m| m.0 == scope && m.1 == cx.text(o)))
-                            .map(|m| m.2.as_str());
+                        let held = |o: Node| self.made.iter().find(|m| m.0 == scope && m.1 == cx.text(o)).map(|m| m.2.as_str());
+                        let made = match obj {
+                            Some(o) if o.kind() == "identifier" => held(o),
+                            // `res.status(200).json(x)` is still the reply.
+                            Some(o) if o.kind() == "call_expression" => chain_root(o).and_then(held).filter(|h| *h == REPLY),
+                            _ => None,
+                        };
                         let qual = made.or(obj.map(|o| member_qual(cx, o))).unwrap_or("");
                         cx.add_ref(RefKind::Method, cx.field_text(f, "property"), qual, n);
+                        // After the call is recorded, so that it belongs to
+                        // the code around it and not to the handler it registers.
+                        route_call(cx, n, f);
                     }
                     _ => {}
                 }
@@ -178,6 +326,246 @@ impl Visitor for JsV {
             _ => {}
         }
         true
+    }
+}
+
+/// Methods that register a handler at a path on an Express-style router.
+const VERBS: &[&str] = &["get", "post", "put", "delete", "patch", "all", "head", "options"];
+/// Things with a `get(path, ...)` that make requests instead of answering them.
+const CLIENTS: &[&str] = &["axios", "http", "https", "$", "jQuery", "superagent", "got", "ky", "cy", "nock", "request", "agent", "supertest"];
+/// What a server is usually called when it is handed to a file that imports no framework.
+const SERVERS: &[&str] = &["app", "router", "server", "fastify", "routes"];
+
+fn is_framework(module: &str) -> bool {
+    matches!(
+        module,
+        "express" | "koa" | "@koa/router" | "koa-router" | "fastify" | "hono" | "restify" | "polka" | "itty-router" | "@hapi/hapi" | "router" | "express-promise-router" | "elysia"
+    ) || module.starts_with("hono/")
+        || module.starts_with("@hono/")
+        || module.starts_with("@fastify/")
+}
+
+/// Whether `owner.get('/x', ...)` in this file registers a route: the file
+/// uses a server framework, or the owner has a server's usual name.
+fn serves(cx: &Ctx, owner: &str) -> bool {
+    let last = owner.rsplit('.').next().unwrap_or("");
+    if last.is_empty() || CLIENTS.contains(&last) {
+        return false;
+    }
+    SERVERS.contains(&last) || cx.out.imports.iter().any(|i| is_framework(&i.module))
+}
+
+/// A string literal's text: quoted, or a template with nothing substituted.
+fn js_str(cx: &Ctx, n: Node) -> Option<String> {
+    match n.kind() {
+        "string" => Some(unquote(cx.text(n)).to_string()),
+        "template_string" => {
+            let mut c = n.walk();
+            let plain = !n.named_children(&mut c).any(|k| k.kind() == "template_substitution");
+            plain.then(|| unquote(cx.text(n)).to_string())
+        }
+        _ => None,
+    }
+    .filter(|s| s.len() <= 200 && !s.contains('\n'))
+}
+
+fn call_args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
+    let Some(args) = call.child_by_field_name("arguments") else { return Vec::new() };
+    let mut c = args.walk();
+    args.named_children(&mut c).filter(|k| k.kind() != "comment").collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_route(cx: &mut Ctx, kind: RouteKind, method: &str, path: &str, target: &str, owner: &str, sym: Option<u32>, at: Node) {
+    cx.out.routes.push(RouteFact {
+        kind,
+        method: method.to_string(),
+        path: path.to_string(),
+        target: target.to_string(),
+        owner: owner.to_string(),
+        sym,
+        line: at.start_position().row as u32 + 1,
+    });
+}
+
+/// Decorators that make a controller's method answer a request, as NestJS has them.
+const DECORATED: &[&str] = &["Get", "Post", "Put", "Delete", "Patch", "All", "Head", "Options"];
+
+/// What a decorator calls, and with what: `@Get(':id')` is `Get` and its arguments.
+fn decorator_call<'t, 'a>(cx: &Ctx<'a>, d: Node<'t>) -> Option<(&'a str, Vec<Node<'t>>)> {
+    let call = d.named_child(0).filter(|c| c.kind() == "call_expression")?;
+    let f = call.child_by_field_name("function").filter(|f| f.kind() == "identifier")?;
+    Some((cx.text(f), call_args(call)))
+}
+
+/// The path a route decorator is given: none, a string, the first of a
+/// list, or the `path` of an options object. None when it is not written out.
+fn decorator_path(cx: &Ctx, args: &[Node]) -> Option<String> {
+    let Some(first) = args.first() else { return Some(String::new()) };
+    let one = |n: Node| if n.kind() == "array" { n.named_child(0).and_then(|s| js_str(cx, s)) } else { js_str(cx, n) };
+    if first.kind() != "object" {
+        return one(*first);
+    }
+    let mut c = first.walk();
+    let path = first.named_children(&mut c).find(|p| p.kind() == "pair" && unquote(cx.field_text(*p, "key")) == "path");
+    match path {
+        Some(pair) => pair.child_by_field_name("value").and_then(one),
+        None => Some(String::new()),
+    }
+}
+
+/// `@Get(':id')` over a method of a class marked `@Controller('users')`.
+fn controller_routes(cx: &mut Ctx, method: Node, sym: u32) {
+    let mut found: Vec<(&str, Option<String>, Node)> = Vec::new();
+    let mut prev = method.prev_named_sibling();
+    while let Some(p) = prev {
+        match p.kind() {
+            "decorator" => {
+                if let Some((name, args)) = decorator_call(cx, p).filter(|d| DECORATED.contains(&d.0)) {
+                    found.push((name, decorator_path(cx, &args), p));
+                }
+            }
+            "comment" => {}
+            _ => break,
+        }
+        prev = p.prev_named_sibling();
+    }
+    if found.is_empty() {
+        return;
+    }
+    // The class's own decorators sit on it, or on the `export` in front of it.
+    let Some(class) = method.parent().and_then(|body| body.parent()) else { return };
+    let mut prefix: Option<String> = None;
+    for holder in [Some(class), class.parent().filter(|p| p.kind() == "export_statement")].into_iter().flatten() {
+        let mut c = holder.walk();
+        let decorators: Vec<Node> = holder.children(&mut c).filter(|d| d.kind() == "decorator").collect();
+        for d in decorators {
+            if let Some((_, args)) = decorator_call(cx, d).filter(|d| d.0 == "Controller") {
+                prefix = decorator_path(cx, &args);
+            }
+        }
+    }
+    let Some(prefix) = prefix else { return };
+    for (verb, path, at) in found {
+        let Some(path) = path else { continue };
+        let segs: Vec<&str> = prefix.split('/').chain(path.split('/')).filter(|s| !s.is_empty()).collect();
+        let method = if verb == "All" { "ANY".to_string() } else { verb.to_ascii_uppercase() };
+        add_route(cx, RouteKind::Route, &method, &format!("/{}", segs.join("/")), "", "", Some(sym), at);
+    }
+}
+
+/// The `prefix` an options object gives: `{ prefix: '/v1' }`.
+fn prefix_option(cx: &Ctx, obj: Node) -> Option<String> {
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut c = obj.walk();
+    obj.named_children(&mut c)
+        .filter(|p| p.kind() == "pair" && unquote(cx.field_text(*p, "key")) == "prefix")
+        .find_map(|p| p.child_by_field_name("value").and_then(|v| js_str(cx, v)))
+        .filter(|p| p.starts_with('/'))
+}
+
+/// `const router = new Router({ prefix: '/users' })`.
+fn router_prefix(cx: &mut Ctx, n: Node, name: Node) {
+    let Some(value) = n.child_by_field_name("value").filter(|v| matches!(v.kind(), "new_expression" | "call_expression")) else { return };
+    if name.kind() != "identifier" {
+        return;
+    }
+    if let Some(prefix) = call_args(value).first().and_then(|a| prefix_option(cx, *a)) {
+        add_route(cx, RouteKind::Prefix, "", &prefix, "", cx.text(name), None, n);
+    }
+}
+
+/// Routes declared by a call on a router: `app.get('/x', handler)`,
+/// `router.route('/x').get(a).post(b)`, `app.use('/api', router)`,
+/// `fastify.register(routes, { prefix: '/v1' })`.
+fn route_call(cx: &mut Ctx, n: Node, f: Node) {
+    let prop = cx.field_text(f, "property");
+    let Some(obj) = f.child_by_field_name("object") else { return };
+    let args = call_args(n);
+    if VERBS.contains(&prop) {
+        let (path, owner, handlers) = match obj.kind() {
+            "identifier" | "member_expression" => {
+                let Some(path) = args.first().and_then(|a| js_str(cx, *a)) else { return };
+                (path, obj, &args[1..])
+            }
+            "call_expression" => {
+                // Down a chain of verbs to the `.route('/x')` it began with.
+                let mut cur = obj;
+                let mut found = None;
+                for _ in 0..8 {
+                    let Some(cf) = cur.child_by_field_name("function").filter(|cf| cf.kind() == "member_expression") else { break };
+                    let Some(below) = cf.child_by_field_name("object") else { break };
+                    let cprop = cx.field_text(cf, "property");
+                    if cprop == "route" {
+                        found = call_args(cur).first().and_then(|a| js_str(cx, *a)).map(|p| (p, below));
+                        break;
+                    }
+                    if !VERBS.contains(&cprop) || below.kind() != "call_expression" {
+                        break;
+                    }
+                    cur = below;
+                }
+                let Some((path, owner)) = found else { return };
+                (path, owner, &args[..])
+            }
+            _ => return,
+        };
+        let owner = member_qual(cx, owner);
+        let Some(last) = handlers.last().copied() else { return };
+        if !path.starts_with('/') || !serves(cx, owner) {
+            return;
+        }
+        let method = if prop == "all" { "ANY".to_string() } else { prop.to_ascii_uppercase() };
+        // A wrapper around the handler: what it was given is the handler.
+        let inner = if last.kind() == "call_expression" {
+            let given = call_args(last);
+            given.iter().rev().find(|a| is_fn(a.kind())).or(given.first().filter(|_| given.len() == 1)).copied()
+        } else {
+            Some(last)
+        };
+        match inner {
+            Some(h) if is_fn(h.kind()) => {
+                // The handler has no name of its own, so it takes the route's:
+                // what it calls is then its own, and it can be walked from.
+                let name: String = format!("{method} {path}").chars().take(80).collect();
+                let sig = cx.sig(n, h.child_by_field_name("body"));
+                let sym = cx.add_sym(h, SymKind::Function, &name, sig.trim_end_matches("=>").trim_end().to_string(), String::new(), 0, true);
+                add_route(cx, RouteKind::Route, &method, &path, "", owner, Some(sym), n);
+            }
+            Some(h) if matches!(h.kind(), "identifier" | "member_expression") => {
+                let target = simple_qual(cx.text(h));
+                if !target.is_empty() {
+                    add_route(cx, RouteKind::Route, &method, &path, target, owner, None, n);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    let owner = member_qual(cx, obj);
+    // What a mount names: a router by its name, or a module required in place.
+    let mounted = |cx: &Ctx, a: Node| -> Option<String> {
+        match a.kind() {
+            "identifier" | "member_expression" => Some(simple_qual(cx.text(a)).to_string()).filter(|t| !t.is_empty()),
+            "call_expression" if cx.field_text(a, "function") == "require" => string_arg(cx, a).map(|m| format!("={m}")),
+            _ => None,
+        }
+    };
+    match prop {
+        "use" | "route" if args.len() >= 2 => {
+            let (Some(path), Some(last)) = (js_str(cx, args[0]), args.last()) else { return };
+            if path.starts_with('/') && serves(cx, owner) && let Some(target) = mounted(cx, *last) {
+                add_route(cx, RouteKind::Mount, "", &path, &target, owner, None, n);
+            }
+        }
+        "register" if args.len() >= 2 => {
+            if serves(cx, owner) && let (Some(target), Some(prefix)) = (mounted(cx, args[0]), prefix_option(cx, args[1])) {
+                add_route(cx, RouteKind::Mount, "", &prefix, &target, owner, None, n);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -318,7 +706,8 @@ fn declarator(cx: &mut Ctx, n: Node) {
                 return;
             }
             let raw = cx.text(stmt).split('=').next().unwrap_or("");
-            cx.add_sym(n, SymKind::Variable, &name, collapse(raw, 100), doc, flags, true);
+            let idx = cx.add_sym(n, SymKind::Variable, &name, collapse(raw, 100), doc, flags, true);
+            cx.out.syms[idx as usize].extra = holds(cx, n, value).to_string();
         }
     }
 }

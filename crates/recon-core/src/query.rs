@@ -428,12 +428,14 @@ pub struct EntryPoint {
     pub detail: String,
 }
 
-/// Entry points, programs first. Test files never appear here.
+/// Entry points, programs first, and routes in the order of their URLs.
+/// Test files never appear here.
 pub fn entries(store: &Store) -> Result<Vec<EntryPoint>> {
     let mut stmt = store.conn.prepare_cached(
         "SELECT e.kind, e.name, f.path, e.file_id, e.sym_id, COALESCE(s.start_line, 1), e.detail
          FROM entrypoints e JOIN files f ON f.id = e.file_id LEFT JOIN symbols s ON s.id = e.sym_id
-         WHERE f.flags & 2 = 0 ORDER BY e.kind, f.path, e.name",
+         WHERE f.flags & 2 = 0
+         ORDER BY e.kind, CASE WHEN e.kind = 4 THEN substr(e.name, instr(e.name, '/')) ELSE f.path END, f.path, e.name",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(EntryPoint {
@@ -505,6 +507,24 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
          GROUP BY e.dst_sym",
     )?;
     let mut marks = c.prepare_cached("SELECT kind, lib, line FROM boundaries WHERE src_sym = ?1 ORDER BY kind")?;
+    // A class has no calls of its own. A walk that starts at one, as a
+    // route answered by a class-based view does, goes on through its methods
+    // and through the classes it extends. The last column says which of the
+    // two a row is.
+    let mut members = c.prepare_cached(
+        "SELECT s.id, 2, s.start_line, 0 FROM symbols k JOIN files f ON f.id = k.file_id
+         JOIN symbols s ON s.id BETWEEN f.sym_base AND f.sym_base + f.sym_count - 1
+         WHERE k.id = ?1 AND s.parent_id = k.id AND s.kind = 3 AND f.flags & 2 = 0
+         UNION ALL
+         SELECT e.dst_sym, MIN(e.prov), MIN(e.line), 1
+         FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
+         WHERE e.src_sym = ?1 AND e.kind = 5 AND d.kind = 8 AND f.flags & 2 = 0
+         GROUP BY e.dst_sym",
+    )?;
+    let mut classes: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    if origin > 0 && c.query_row("SELECT kind FROM symbols WHERE id = ?1", [origin], |r| r.get::<_, u8>(0)).ok() == Some(SymKind::Class as u8) {
+        classes.insert(origin);
+    }
 
     // Cheapest-first walk. node → (cost, came from, provenance and line of that step).
     let mut best: HashMap<i64, (u32, Option<i64>, u8, u32)> = HashMap::new();
@@ -522,19 +542,29 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
             .query_map([node], |r| Ok((Boundary::from_u8(r.get(0)?), r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if !found.is_empty() {
+            // A flow stops where it leaves the process. Sending the reply is
+            // not that: what a handler read to build it is further on.
+            let leaves = found.iter().any(|b| b.0 != Boundary::Response);
             ends.push((cost, node, found));
-            // A flow stops where it leaves the process.
-            if cost > 0 {
+            if cost > 0 && leaves {
                 continue;
             }
         }
         if cost >= MAX_COST || visited >= MAX_VISITED {
             continue;
         }
-        let next: Vec<(i64, u8, u32)> =
-            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let next: Vec<(i64, u8, u32)> = if classes.contains(&node) {
+            let found: Vec<(i64, u8, u32, bool)> =
+                members.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+            classes.extend(found.iter().filter(|f| f.3).map(|f| f.0));
+            found.into_iter().map(|f| (f.0, f.1, f.2)).collect()
+        } else {
+            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
         for (dst, prov, line) in next {
-            let step = if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 };
+            // A step up to a base class costs one more, so that a class's own
+            // method is the path taken when both lead to the same place.
+            let step = if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 } + classes.contains(&dst) as u32;
             let total = cost + step;
             let slot = best.entry(dst).or_insert((u32::MAX, None, 0, 0));
             if total < slot.0 {
@@ -548,7 +578,9 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         "SELECT COALESCE(p.name, ''), s.name, f.path, s.start_line
          FROM symbols s JOIN files f ON f.id = s.file_id LEFT JOIN symbols p ON p.id = s.parent_id WHERE s.id = ?1",
     )?;
-    ends.sort_by_key(|(cost, node, _)| (*cost, *node));
+    // Nearest first, but a path that only sends the reply comes after every
+    // path that reaches something.
+    ends.sort_by_key(|(cost, node, found)| (found.iter().all(|b| b.0 == Boundary::Response), *cost, *node));
     let mut out = Vec::new();
     for (_, end, boundaries) in ends.into_iter().take(limit) {
         let mut hops = Vec::new();

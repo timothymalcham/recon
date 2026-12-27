@@ -572,12 +572,18 @@ fn note_written(
         ch.stale.push((row.sym_base, row.sym_count));
         ch.structure = true;
     }
-    // A file that starts or stops being runnable changes the entry points.
-    if (row.flags ^ ex.flags) & F_ENTRY != 0 {
+    // A file that starts or stops being runnable changes the entry points,
+    // and so does one that declares routes, now or before.
+    if (row.flags ^ ex.flags) & F_ENTRY != 0 || !ex.routes.is_empty() || store.has_routes(row.id)? {
         ch.structure = true;
     }
     if row.surface == packed.surface {
         return Ok(());
+    }
+    // What a file brings in and passes on is how a route's handler is found
+    // in another file, so the routes are worked out again.
+    if !ch.structure && store.has_route_entries()? {
+        ch.structure = true;
     }
     ch.surfaced.push(row.id);
     let names = ch.names.entry(fam).or_default();

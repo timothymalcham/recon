@@ -78,13 +78,14 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 5; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again:
+As built (schema version 7; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8):
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
 - `file_refs`, `file_head`: every reference, and the imports and base classes, as one compressed blob per file. `file_head` also holds the filter of mentioned names.
 - `edges`, `file_deps`, `boundaries`: what the resolver derives. Edges are keyed by the symbol they start in. Since version 3 a file dependency carries two counts: uses the resolver established (imports and resolved references) and uses that rest on a matching name alone. The map is laid out by the first kind only; the second appears only as dashed lines on the item under the pointer.
-- `packages`, `entrypoints`: rebuilt from the manifests whenever files or manifests are added or removed.
+- `routes`: what each file says about the URLs the program answers, a few rows per file that says anything: a route (method, path, handler as written), a mount of another file or router under a prefix, or the prefix a router was made with. Written and removed with the file.
+- `packages`, `entrypoints`: rebuilt from the manifests and from `routes` whenever files or manifests are added or removed, a file's routes change, or, in a repository that has routes, a file's imports or exports change.
 - `symbols_fts`, `meta`.
 
 Groups and flows are not stored: the map (`query::map`) and flows (`query::flows`) are computed on demand in a few milliseconds. Still to add for the app: model-proposed domains and `summaries` (keyed by input fingerprint, model and prompt version). The saved layout did not become a table: the app keeps it in a small JSON file beside the index (`<index>.map.json`: camera, which boxes are open, and the order of each open box's children), so rebuilding an index does not lose it.
@@ -108,7 +109,7 @@ As built for the app (Phase 2): the three levels are not three separate views. `
 Both lists are computed without a model:
 
 - **Entry points.** Rust: `src/main.rs`, `[[bin]]` targets, `src/bin`, library roots. Python: `if __name__ == "__main__"`, `__main__.py`, `[project.scripts]` and `console_scripts`. JS: `bin` and `main` in `package.json`, and files with a `#!` line. Not yet read: `scripts` in `package.json`.
-- **Flows.** From an entry point, or from any function the user picks, a cheapest-first walk along call edges that stops at a boundary: a database client, an outbound network call, a queue, the filesystem, or starting another program. Boundaries are recognised from the import a call goes through (about 150 known libraries across the three languages, plus built-ins such as `open` and `fetch`), never from a method name alone. A name-matched hop costs three resolved ones and stays dashed, so a flow never claims more than the index knows. Test code is never entered.
+- **Flows.** From an entry point, or from any function the user picks, a cheapest-first walk along call edges that stops at a boundary: a database client, an outbound network call, a queue, the filesystem, or starting another program. Boundaries are recognised from the import a call goes through (about 190 known libraries and library functions across the three languages, plus built-ins such as `open` and `fetch`), never from a method name alone. Since Phase 8 the call need not go through the import itself: it may go through a model class, a shared object or a typed parameter that leads back to one, and the reply a handler sends is an ending of its own kind. A name-matched hop costs three resolved ones and stays dashed, so a flow never claims more than the index knows. Test code is never entered.
 
 How good the flows are follows the call graph. From ripgrep's `main` they reach the directory walk, the ignore-file reads and the file search in four to nine hops, in 2 to 6 ms. Where calls go through values whose type is never written, they stop short. Django's `django` command used to reach nothing, because it calls a method on a local variable (`utility = ManagementUtility(argv)`, then `utility.execute()`).
 
@@ -116,7 +117,7 @@ Phase 3 added the rule Rust already had for `let` bindings. In Python a local as
 
 Each step of a flow also carries the line in the step before it where the call is made, and each boundary the line where the code leaves. The code drawer marks those lines.
 
-**Routes are deferred** with the framework analyzers (axum and actix, FastAPI, Flask and Django, Next.js and Express). The guide rail gets its Routes section when those land.
+**Routes** are entry points of their own kind since Phase 7: Django, FastAPI, Flask, Express-style routers, NestJS controllers and Next.js. How they are found, and what was measured, is under Phase 7. axum and actix are not done.
 
 ## Interface
 
@@ -575,13 +576,106 @@ Not done, and not checked:
 - The find box does not search boxes: a crate behind zed's "+ 182 more" still cannot be found by name.
 - Colouring for anything but the three languages, and for JSX inside TypeScript.
 
+**Phase 7. Routes.** **Built, and checked by tests, on six real repositories from the command line, and by script in the app on two. No model was called. Nobody has used it by hand.** A web application is entered by its URLs, and until now the rail listed only programs, commands and library roots: the Django website showed two entry points and cal.com none of its pages.
+
+How a route is found. Nothing is run and no model is asked: a route is listed only when its path is written out in the code.
+
+- **Each file is read on its own**, in the same pass that reads its symbols, and leaves facts in the new `routes` table: a route, a mount, or a router's prefix. Django: `path`, `re_path` and `url` in a file that imports from `django.urls`, with `include(...)` as a mount and the view read through `.as_view()` and wrappers such as `login_required(...)`. FastAPI and Flask: `@app.get("/x")`, `@bp.route("/x", methods=[...])`, `add_url_rule`, `add_api_route`, `APIRouter(prefix=...)`, `Blueprint(url_prefix=...)`, `include_router` and `register_blueprint`. Express-style (Express, Koa, Fastify, Hono): `app.get('/x', handler)`, `router.route('/x').get(a).post(b)`, `app.use('/api', router)`, `register(routes, { prefix })`. NestJS: `@Get(':id')` on a method of a class marked `@Controller('users')`.
+- **The facts are joined afterwards**, when entry points are rebuilt: a file's routes take the prefix of every place that mounts it (up to four), a handler named as `views.index` or `controller.list` is followed through the file's imports to its function, through `__init__.py` re-exports, `export * from` and `export { x as y }`, and `self.index` to the method of that name.
+- **Next.js needs no reading.** Under a folder whose `package.json` depends on `next`, `app/**/page.*` is a page, `app/**/route.*` is one route per exported method, and `pages/**` are pages and API routes. Route groups `(shop)` and slots `@modal` are left out of the URL.
+- **A handler written in place**, `app.get('/health', (req, res) => {...})`, becomes a function named after its route, so that what it calls is its own and it can be walked from. `exports.list = function ...` is now a function called `list`; before, CommonJS handlers were not symbols at all.
+- **A path that starts at a class** (a Django class-based view) goes on through the class's methods and the classes it extends. Before, it stopped at once.
+- **Honest about what is not written.** `include_router(api, prefix=settings.API_V1_STR)` gives `/{settings.API_V1_STR}/items/`: the path says something comes first and does not guess what. A controller whose prefix is a constant from another file is left out. Routes in test files are never listed.
+
+Where they show. `recon entries` lists them; `recon flows "GET /users/{id}"` starts from one. The rail has a Routes group after Programs, in URL order, eight shown and the rest behind "Show all"; the find box searches them by URL. A long file path in the rail now keeps its end, the file's own name and line, which is what tells two routes apart. "Start here" is told how many URLs there are and shown the six shortest, so the prompt does not grow with the application: cal.com's, with 362 routes, is about 1,390 tokens. A repository with no routes is given the same prompt as before, so that what was kept for it is still found; that was read from the code, not run.
+
+| | Routes | With no function in the repository | Notes |
+|---|---|---|---|
+| djangoproject.com (Django site) | 111 | 37 | The 37 are answered by Django itself: `TemplateView`, `RedirectView`, the auth views, the admin |
+| django (the framework) | 35 | 0 | The admin's and auth's own URL sets, listed without the prefix a project gives them |
+| cal.com | 362 | 5 | 187 Next.js pages and handlers, 175 NestJS. The source has 175 route decorators |
+| full-stack-fastapi-template | 23 | 0 | All under `/{settings.API_V1_STR}` |
+| flask (its examples) | 16 | 0 | |
+| express (its examples) | 52 | 0 | |
+
+Checked:
+
+- 70 tests pass. 12 are new end-to-end tests that write a small application for each framework and compare the list of routes and the function each starts in, among them: a client's `axios.get('/users')` is not a route, `@mock.patch("a.b")` is not a route, a test's own `urls.py` is ignored, a route follows an edit that changes only its path, and a handler follows a change in the `__init__.py` that passes it on.
+- `recon verify` on all six: an index kept up to date and one built fresh agree, routes included.
+- Cost: nothing measurable. Indexing django and cal.com takes the same 1.1 to 1.2 s and their indexes are 9.7 and 7.1 MB, each under 100 KB larger. The app on cal.com rests at 136 MB with 483 entry points in the rail (133 before).
+- In the app, by script with the stand-in, on djangoproject.com and cal.com: the Routes group, choosing a route (the map goes to its handler's box), and finding routes by typing part of a URL. Stills read by eye.
+
+The main thing found: **a route seldom has a path to follow yet.** Of the distinct routes, 9 of 107 on the Django site, 4 of 23 on the FastAPI template, 5 of 14 on Flask's examples and none of Express's 31 reach a database, the network, files or another program. The route opens at the right function and can be read and walked through, but the rail says "no path from here" for most. The reason is not the routes: a path ends where a call goes through a known library's import, and web code reaches its database through its own model classes (`Entry.objects.filter(...)`, `session.exec(...)`, `prisma.user.findMany(...)`) and answers through `render` and `res.json`. The same gap was there for programs; routes make it plain, because nearly every route does exactly this.
+
+Not done, and not checked:
+
+- Recognising an ORM call or a rendered response as where a path ends. Done next, in Phase 8.
+- axum, actix and other Rust frameworks; tRPC procedures (cal.com's 30 `/api/trpc/...` routes are each one handler for many procedures); Django REST framework routers (`router.register`), which make their URLs at run time; Flask's `MethodView`; Nest's `@Version` and a global prefix set in `main.ts`; SvelteKit, Remix and other file-routed frameworks.
+- Imports through a `tsconfig` path alias or another workspace package are not followed when looking for a handler, which is why 5 of cal.com's routes show only their file. The resolver that builds the call graph does follow them; the route lookup has its own, simpler one.
+- A route with no function in the repository opens the top of the file that declares it, not the line.
+- A list of 362 routes is long, and nobody has pressed "Show all" on it. It is in URL order and can be searched, but it is not grouped by application: cal.com's web app, API and example apps are in one list.
+- Whether the routes found are *all* the routes was checked by count on cal.com's NestJS API only. Elsewhere the lists were read against the URL files by the person who built this.
+
+**Phase 8. Where a path ends.** **Built, and checked by tests, on the same six repositories and vscode from the command line, and by script in the app on three. No model was called. Nobody has used it by hand.** Phase 7 found the routes and found that most led nowhere: a path ended only where a call went straight through a known library's import, and web code almost never does that.
+
+A call now also counts when what it is made on leads back to such an import. Each rule still rests on a library the code names somewhere, not on what a method happens to be called:
+
+- **A model class.** A class of the repository that descends from an ORM's base class, through as many of the repository's own classes as it takes (`class Entry(Base)`, `class Base(models.Model)`). `Entry.objects.filter(...)` and `User.query.all()` count because they go through an attribute of the class; `entry.save()` because `save` is one of about thirty things a model is asked to do. `Item.model_validate(data)` does not: a model class is also plain data. Django, SQLAlchemy, Flask-SQLAlchemy, SQLModel, peewee, mongoengine, Tortoise; Sequelize and TypeORM entities in JavaScript.
+- **A shared object.** A module-level name records what it was made from: `engine = create_engine(url)`, `db = SQLAlchemy()`, `export const prisma = new PrismaClient()`, `const User = mongoose.model(...)`. A call on it in any file that imports it counts as a call into that library. `class User(db.Model)` is then a model class too.
+- **A typed parameter.** In Python, `def read(session: Session)` makes `session.exec(...)` a call on `Session`. `Optional[...]`, `X | None`, a type in quotes and `Annotated[Session, Depends(get_db)]` are read, and a name that stands for one (`SessionDep = Annotated[...]` in another file) is followed.
+- **Django's declarations.** `model = Entry` in a class body is recorded as the query the framework makes for it, and a class that extends one of `django.views.generic` answers through it.
+- **Prisma.** Its client is kept in whatever the application chose, and its generated code is not in a checkout, so cal.com's `PrismaClient` is imported from a file that does not exist. Three ways in: the shared-object rule where the import leads to `@prisma/client`; an import of `PrismaClient` that leads nowhere is taken to be that; and, in a repository whose `package.json` depends on Prisma, a call shaped `<client>.<model>.<query>()` whose query is one of Prisma's own words (`findMany`, `findUnique`, `updateMany`, `$queryRaw`) or, when something in the chain is called `prisma`, one it shares with everything else (`create`, `update`, `count`). This last is the one rule that goes by names. A method of the repository that matched the call is taken at its word over it.
+- **The reply** is a sixth kind of ending, "Reply" in the app. `render`, `redirect`, `JsonResponse` and the like in Django, Flask, FastAPI and Starlette; `NextResponse` and the built-in `Response`; and in Node, a call that sends (`res.json`, `res.render`, `res.status(404).send`) on the second parameter of a function whose parameters are `(req, res)`. A reply does not stop a path as the others do, since what the handler read to build it is further on, and a path that reaches only a reply is listed after every path that reaches something.
+
+Two things were added because routes could not be followed without them, and they made the call graph firmer everywhere:
+
+- **What a class was given.** `constructor(private readonly users: UsersService)`, or a field with its type written, makes `this.users.create()` a call to `UsersService.create`. This is how NestJS and Angular code is wired, and before it every such call was matched by name or not at all. A field declared by a class this one extends is found too.
+- **What a name or parameter holds**, where it is a class of the repository: `service = Service()` at module level and `def notify(mailer: Mailer)` in Python, `export const users = new UserService()` and `function f(repo: UserRepo)` in TypeScript.
+
+Of each repository's distinct routes, how many have a path to a database, the network, files or another program:
+
+| | Routes | Before | Now | A reply only | No path |
+|---|---|---|---|---|---|
+| djangoproject.com | 107 | 9 | 52 | 18 | 37 |
+| full-stack-fastapi-template | 23 | 4 | 20 | 0 | 3 |
+| cal.com | 342 | not measured | 216 | 13 | 113 |
+| express (its examples) | 31 | 0 | 1 | 25 | 5 |
+| flask (its examples) | 14 | 5 | 5 | 0 | 9 |
+
+- On the Django site 34 of the 37 without a path are the routes with no function in the repository, and the other 3 extend a view from a third-party package. Of the 70 routes that have a function, 67 now lead somewhere.
+- cal.com reached 138 with the library and Prisma rules alone and 216 once a class called what its constructor was given. `POST /v2/webhooks` goes controller, service, repository, `this.dbWrite.prisma.webhook.create`. Of the 113 left, 13 are NestJS routes, 66 are pages (a React component reads nothing itself) and 34 are tRPC catch-alls, handlers behind a path alias and the example apps.
+- The three FastAPI routes and five Express routes left do nothing but return or pass an error on. That is the right answer.
+- Flask's examples did not move because the repository is Flask: `render_template` is its own code there, not a library. The same holds for django's own 29 routes. Neither was tried on an application that only uses the framework.
+
+What it did to the call graph, which nothing in this phase set out to change: on cal.com, calls matched by name alone fell from 1,761 to 1,039 and the exact share of internal references rose from 90% to 93%. On vscode, edges through a known type rose from 103,429 to 137,082 and edges matched by name fell from 98,706 to 79,027. ripgrep's index is unchanged: no rule here touches Rust.
+
+Checked:
+
+- 80 tests pass. 9 are new end-to-end tests that write a small application for each rule and compare the paths found, among them the cases that must find nothing: validating a model, a `findMany` in a repository that does not use Prisma, a repository's own method called `findMany`, `update` on something not called `prisma`, lodash's `groupBy`, and `fetch(url).then((res) => res.json())`, where `res` is not a reply.
+- `recon verify` on all six: no differences. And on cal.com, changing the type written for the one shared `prisma` object re-resolved the 1,502 files that depend on it and left an index that agrees with a fresh one, there and back.
+- Cost. The indexes grew by 37 KB (django) and 377 KB (cal.com, to 7.5 MB); peak memory indexing them is 68 and 50 MB as before; resolving cal.com takes 0.39 s of the whole. Whole index times were 1.8 s for each against 1.1 to 1.2 s before, on a machine that was busy with other work this time; how much of that is this phase was not separated. vscode: 209 MB peak, 95.8 MB index.
+- cal.com's "Start here" prompt is about 1,410 tokens, 25 more than before.
+- In the app, by script with the stand-in: a Django route played to `Entry.objects.published()` with the line marked, cal.com's webhook route played through its three classes to the Prisma call, and an Express route that only replies.
+
+Found and fixed on the way: a path of one step never showed on the map where it leaves, because the label waited for a move to the last step that such a path does not make. Paths that only reply are mostly one step, which is how it showed.
+
+Not done, and not checked:
+
+- **Which table.** The ending says "Database · django.db", not "Entry". The model class is known when the mark is made and is thrown away.
+- What a class was given is followed one step, `this.users.x()`, and only where the type is a class. A type that is an interface (a port with several implementations) falls back to matching by name, as does `this.a.b.x()`, a local with a written type in TypeScript, and in Python an attribute set in `__init__` (`self.repo = repo`).
+- The Prisma rule that goes by names will miss `tx.user.update(...)` in a transaction, where nothing is called `prisma` and the word is everyone's, and could mark a call that is not Prisma's in a repository that also uses it. It was read on cal.com, where 854 database marks come from it and 720 from the import, and not audited.
+- The built-in `Response` counts wherever it is made. In vscode 286 of the 306 places are tests, which no path enters; the 20 others are a service worker and request handlers.
+- Caches (`django.core.cache`), tasks sent to a queue with `.delay()`, Django REST framework serializers and SQLAlchemy sessions made by a factory (`Session = sessionmaker(...)`) are not recognised. SQLAlchemy, Flask-SQLAlchemy, peewee, mongoengine, Sequelize, TypeORM and mongoose were checked by the small tests or not at all, not on a real application.
+- A kept "Start here" or domains answer for a repository whose endings changed is asked for again the next time it is wanted, since what is sent changed.
+- Light theme, and zed, were not looked at again.
+
 ## Left out on purpose
 
 In rough order of when to revisit:
 
-1. **Framework analyzers and routes.** axum, actix, FastAPI, Flask, Django, Next.js, Express.
+1. **The frameworks not yet read, and which table a path ends in.** axum and actix, tRPC, Django REST framework routers.
 2. **What changed.** A map diff since your last visit or between commits. This is the most direct answer to "I don't understand what the agent just built". File hashes already support it.
-3. More receiver typing: closures, generics with trait bounds, TypeScript annotations, Python type hints.
+3. More receiver typing: closures, generics with trait bounds, interfaces and locals in TypeScript, attributes set in `__init__` in Python. (Typed parameters, and what a class's constructor was given, were done in Phase 8.)
 4. Compiler-grade precision (rust-analyzer or SCIP) for call edges.
 5. Other model routes: Claude, direct API keys, Recon as an MCP server for outside agents.
 6. Embeddings for concept questions, if measurement shows lexical plus graph falls short.
@@ -592,7 +686,7 @@ In rough order of when to revisit:
 
 - **Canvas feel.** GPUI is fast enough, but every judgement of the map, and now of a path playing on it, comes from stills, not from watching or using it. Labels turning to bars during every zoom may read as calm or as flicker, nobody has yet opened boxes with a real trackpad, and whether half a second of travel and a second of rest per stop feels guided or slow is a guess. The mitigation named here before, using the app by hand before building on it, has now been skipped twice, before Phase 3 and before Phase 4, and the chat is one more thing judged only from stills. Mitigation: use it by hand before Phase 5; the timings are a handful of constants and exact-size text is the fallback.
 - **Smoothness beyond the test machine.** Late frames that painting does not explain (see Phase 2), and no 120 Hz measurement. Worst-case paint is under 8 ms, with a path playing too. Still not measured on a quiet machine or a ProMotion display.
-- **Paths that say little.** A path is only as long as the call graph is solid. Django's main entry has one path and it ends in a version check, because the real work is chosen by name at run time; vscode's `code` has one. The rail then looks thin on exactly the repos where a guide is most needed. Mitigation: the framework analyzers (routes and commands are entry points in their own right), and in Phase 4 letting the model propose where to start, marked as inferred.
+- **Paths that say little.** A path is only as long as the call graph is solid. Django's main entry has one path and it ends in a version check, because the real work is chosen by name at run time; vscode's `code` has one. The rail then looks thin on exactly the repos where a guide is most needed. Mitigation: the framework analyzers (routes and commands are entry points in their own right), and in Phase 4 letting the model propose where to start, marked as inferred. Routes are listed since Phase 7, and showed the same thinness from the other side: most had no path, because a path ended only at a known library and web code reaches its database through its own models. Phase 8 follows those back to the library, and 52 of the Django site's 107 routes and 216 of cal.com's 342 now lead somewhere.
 - **Memory on very large repos.** Indexing vscode peaks near 200 MB in the CLI but at 273 to 282 MB inside the app, over the 250 MB target, because the window and GPU are held at the same time. Once indexed the app sits at 86 to 142 MB. A repo several times vscode's size would go further over. Mitigation: parse on fewer threads inside the app, release the symbols sooner when the app is in the background, and load one language at a time, which the resolver already supports.
 - **Too many boxes at the top level.** Handled in Phase 2: above 40 packages a directory is shown first with its packages inside, and a box shows its 60 largest children with the rest one click away. What is left is that zed's 182 smaller crates sit behind one "+ 182 more" card with no way to search for one yet: the find box added in Phase 6 searches functions, not boxes.
 - **Rust call resolution on generic-heavy code.** 58% solid on zed means many dashed hops in its flows. Mitigation: more receiver typing first, then the compiler-grade lane.

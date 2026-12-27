@@ -38,6 +38,11 @@ impl<'a> Ctx<'a> {
         self.cur().map(|i| self.out.syms[i as usize].kind)
     }
 
+    /// The innermost enclosing class.
+    pub fn enclosing_class(&self) -> Option<u32> {
+        self.stack.iter().rev().map(|s| s.1).find(|i| self.out.syms[*i as usize].kind == SymKind::Class)
+    }
+
     /// The innermost enclosing function or method symbol.
     pub fn enclosing_fn(&self) -> Option<u32> {
         self.stack

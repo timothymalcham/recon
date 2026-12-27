@@ -37,6 +37,10 @@ pub struct JsWorld<'a> {
     tsconfig_cache: RefCell<HashMap<String, Option<Rc<TsConfig>>>>,
     spec_cache: RefCell<HashMap<(String, String), Option<i64>>>,
     exports: Memo<(i64, String), i64>,
+    /// What a file-level name leads to outside the repository, per file.
+    origins: Memo<(i64, String), Origin>,
+    /// Some package.json in the repository depends on Prisma.
+    prisma: bool,
     visible_cache: RefCell<HashMap<i64, Rc<HashSet<i64>>>>,
     owners: OwnerCache,
 }
@@ -109,8 +113,13 @@ impl<'a> JsWorld<'a> {
         let mut dirs: Vec<&str> = dirs.into_iter().collect();
         dirs.sort_unstable_by_key(|d| (if d.is_empty() { 0 } else { 1 + d.matches('/').count() }, *d));
         let mut packages: HashMap<String, Package> = HashMap::new();
+        let mut prisma = false;
         for dir in dirs {
             let Some(json) = read_json(&root.join(dir).join("package.json")) else { continue };
+            prisma |= ["dependencies", "devDependencies", "peerDependencies"]
+                .iter()
+                .filter_map(|k| json.get(k)?.as_object())
+                .any(|deps| deps.contains_key("@prisma/client") || deps.contains_key("prisma"));
             let Some(name) = json.get("name").and_then(|n| n.as_str()) else { continue };
             let mut entries = Vec::new();
             for key in ["source", "types", "module", "main"] {
@@ -127,6 +136,8 @@ impl<'a> JsWorld<'a> {
             tsconfig_cache: RefCell::new(HashMap::new()),
             spec_cache: RefCell::new(HashMap::new()),
             exports: Memo::new(),
+            origins: Memo::new(),
+            prisma,
             visible_cache: RefCell::new(HashMap::new()),
             owners: RefCell::new(HashMap::new()),
         }
@@ -227,6 +238,7 @@ impl<'a> JsWorld<'a> {
         super::trim(&self.spec_cache, super::PATH_CAP);
         super::trim(&self.visible_cache, super::VISIBLE_CAP);
         self.exports.trim(super::MEMO_CAP);
+        self.origins.trim(super::MEMO_CAP);
     }
 
     fn resolve_spec_uncached(&self, dir: &str, spec: &str) -> Option<i64> {
@@ -396,6 +408,93 @@ impl<'a> JsWorld<'a> {
             .or_else(|| self.binding(file, name))
     }
 
+    /// What a symbol of the repository leads to outside it: a value made from
+    /// a library's class or function, or a class that extends a library's.
+    fn sym_origin(&self, id: i64) -> Option<Origin> {
+        let s = self.w.sym(id);
+        match s.kind {
+            SymKind::Variable if !s.extra.is_empty() => {
+                let head = s.extra.split('.').next().unwrap_or("");
+                self.origin(s.file, None, head).or_else(|| {
+                    // Prisma writes its client into the repository when it is
+                    // set up, and a checkout does not have it: the import of
+                    // `PrismaClient` then leads nowhere.
+                    let missing = head == "PrismaClient"
+                        && self.w.imports_of(s.file).any(|i| i.alias == head && self.resolve_spec(s.file, i.module).is_none());
+                    missing.then(|| Origin::Lib("@prisma/client".to_string()))
+                })
+            }
+            SymKind::Class => self.w.extends.get(&id)?.iter().filter(|(qual, _)| qual.is_empty()).find_map(|(_, name)| {
+                match self.origin(s.file, s.parent, name)? {
+                    Origin::Lib(m) | Origin::Model(m) => Some(Origin::Model(m)),
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    /// What a bare name leads to outside the repository.
+    fn origin(&self, file: i64, from: Option<i64>, name: &str) -> Option<Origin> {
+        if let Some(id) = self.w.nested(from, name) {
+            return self.sym_origin(id);
+        }
+        self.origins.get((file, name.to_string()), || {
+            match self.w.top_sym(file, name).map(Bind::Sym).or_else(|| self.binding(file, name)) {
+                Some(Bind::Sym(id)) => self.sym_origin(id),
+                Some(Bind::Namespace(_)) => None,
+                None => self
+                    .w
+                    .imports_of(file)
+                    .filter(|i| i.alias == name && i.flags & I_REEXPORT == 0 && !i.module.is_empty())
+                    .find(|i| self.resolve_spec(file, i.module).is_none() && self.is_outside(i))
+                    .map(|i| Origin::Lib(i.module.to_string())),
+            }
+        })
+    }
+
+    /// A boundary reached through something made from a library elsewhere, a
+    /// handler's reply, or a Prisma query. `matched` says the call was already
+    /// matched by name to a method of the repository.
+    pub fn door(&self, r: &RefRow, matched: bool) -> Option<Door> {
+        if !matches!(r.kind, RefKind::Call | RefKind::Method | RefKind::New) || r.qual.is_empty() {
+            return None;
+        }
+        let name = r.name.as_str();
+        if r.qual == "$reply()" {
+            return boundary::REPLIES.contains(&name).then_some(Door { kind: Boundary::Response, lib: "http", outside: true });
+        }
+        let toks: Vec<&str> = r.qual.split('.').map(|t| t.trim_end_matches('?').trim_end_matches("()")).collect();
+        let found = |module: &str, outside: bool| {
+            boundary::classify(Family::Js, module).map(|(kind, lib)| Door { kind, lib, outside })
+        };
+        if !matches!(toks[0], "this" | "super") {
+            match self.origin(r.file, r.from, toks[0]) {
+                // A library that is not a boundary is still not Prisma.
+                Some(Origin::Lib(module)) => return found(&module, true),
+                Some(Origin::Model(module)) => {
+                    return if toks.len() == 1 && boundary::JS_MODEL_VERBS.contains(&name) { found(&module, false) } else { None };
+                }
+                None => {}
+            }
+        }
+        // Prisma is reached through whatever the client was stored in, so
+        // its queries are known by their shape, `<client>.<model>.<query>()`,
+        // in a repository that depends on Prisma.
+        let deep = toks.len() >= if toks[0] == "this" { 3 } else { 2 };
+        if !self.prisma || r.kind != RefKind::Method || !deep {
+            return None;
+        }
+        let named = toks.iter().any(|t| t.to_ascii_lowercase().contains("prisma"));
+        let query = boundary::PRISMA_ONLY.contains(&name) || name.starts_with("$queryRaw") || name.starts_with("$executeRaw");
+        let door = Door { kind: Boundary::Database, lib: "prisma", outside: named };
+        if named && (query || boundary::PRISMA_SHARED.contains(&name)) {
+            return Some(door);
+        }
+        // Without the client's name in sight, a method of the repository
+        // that matched is taken at its word.
+        (query && !matched).then_some(door)
+    }
+
     fn bases(&self, class: i64) -> Vec<i64> {
         let s = &self.w.sym(class);
         let Some(list) = self.w.extends.get(&class) else { return Vec::new() };
@@ -406,6 +505,23 @@ impl<'a> JsWorld<'a> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The class of the repository kept in `this.<field>`, from the type
+    /// written for the field in the class or in one it extends.
+    fn field_class(&self, class: i64, field: &str, depth: u8) -> Option<i64> {
+        let s = self.w.sym(class);
+        let written = s.extra.split(';').filter_map(|p| p.split_once(':')).find(|(name, _)| *name == field);
+        if let Some((_, ty)) = written {
+            return match self.in_scope(s.parent, s.file, ty)? {
+                Bind::Sym(id) if self.w.sym(id).kind == SymKind::Class => Some(id),
+                _ => None,
+            };
+        }
+        if depth >= 4 {
+            return None;
+        }
+        self.bases(class).into_iter().find_map(|b| self.field_class(b, field, depth + 1))
     }
 
     fn find_member(&self, class: i64, name: &str, depth: u8) -> Option<i64> {
@@ -474,6 +590,17 @@ impl<'a> JsWorld<'a> {
                 },
                 _ => self.by_name(r),
             },
+            // A method of what the class was given: `this.users.create()`,
+            // where the constructor says `private users: UsersService`.
+            q if q.strip_prefix("this.").is_some_and(|f| !f.contains('.')) => {
+                match class.and_then(|c| self.field_class(c, &q[5..], 0)) {
+                    Some(held) => match self.find_member(held, &r.name, 0) {
+                        Some(m) => Outcome::Edge(m, Prov::SelfType),
+                        None => Outcome::Edge(held, Prov::TypeLevel),
+                    },
+                    None => self.by_name(r),
+                }
+            }
             q if !q.contains('.') => match self.in_scope(r.from, r.file, q) {
                 Some(Bind::Namespace(f)) => match self.resolve_export(f, &r.name) {
                     Some(id) => Outcome::Edge(id, Prov::Resolved),
@@ -481,6 +608,17 @@ impl<'a> JsWorld<'a> {
                 },
                 Some(Bind::Sym(id)) => {
                     let s = &w.sym(id);
+                    // A name that holds an instance: `export const users =
+                    // new UserService()`, then `users.create()` elsewhere.
+                    let held = (s.kind == SymKind::Variable && !s.extra.is_empty() && !s.extra.contains('.'))
+                        .then(|| self.in_scope(s.parent, s.file, s.extra))
+                        .flatten();
+                    if let Some(Bind::Sym(class)) = held
+                        && w.sym(class).kind == SymKind::Class
+                        && let Some(m) = self.find_member(class, &r.name, 0)
+                    {
+                        return Outcome::Edge(m, Prov::SelfType);
+                    }
                     if matches!(s.kind, SymKind::Class | SymKind::Module | SymKind::Enum) {
                         match self.find_member(id, &r.name, 0) {
                             Some(m) => Outcome::Edge(m, Prov::Resolved),

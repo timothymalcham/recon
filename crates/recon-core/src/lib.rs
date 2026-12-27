@@ -8,5 +8,6 @@ pub mod pack;
 pub mod project;
 pub mod query;
 pub mod resolve;
+pub mod routes;
 pub mod store;
 pub mod watch;

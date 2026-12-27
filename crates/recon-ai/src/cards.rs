@@ -33,6 +33,8 @@ const LINE_CHARS: usize = 160;
 pub const DOMAIN_PARTS: usize = 40;
 const START_PARTS: usize = 20;
 const START_ENTRIES: usize = 12;
+/// How many of a web application's routes the start prompt lists.
+const START_ROUTES: usize = 6;
 
 /// The half-open range of paths under a directory, for `path >= ?1 AND path < ?2`.
 fn under(dir: &str) -> (String, String) {
@@ -367,7 +369,9 @@ pub struct Domain {
 /// numbers, in that order.
 pub fn start_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Spot>)> {
     let aside = ["script", "bench", "example", "tool", "doc", "fuzz", "test", "xtask"];
-    let mut entries = query::entries(store)?;
+    // A web application can have hundreds of routes. They are counted, and a
+    // few are listed after the places a program starts.
+    let (routes, mut entries): (Vec<_>, Vec<_>) = query::entries(store)?.into_iter().partition(|e| e.kind == EntryKind::Route);
     entries.sort_by_key(|e| {
         let path = e.path.to_ascii_lowercase();
         let named = e.name.eq_ignore_ascii_case(repo) || e.name.rsplit(['/', '-', '_']).next().is_some_and(|n| n.eq_ignore_ascii_case(repo));
@@ -426,6 +430,24 @@ pub fn start_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Spot>)> {
     }
     if left_out > 0 {
         out.push_str(&format!("     (+{left_out} more)\n"));
+    }
+    if !routes.is_empty() {
+        // The shortest URLs stand for the rest: they are nearest the front door.
+        let mut shown: Vec<&query::EntryPoint> = routes.iter().filter(|e| e.sym.is_some() && !is_aside(e)).collect();
+        if shown.is_empty() {
+            shown = routes.iter().collect();
+        }
+        shown.sort_by_key(|e| {
+            let url = e.name.find('/').map(|at| &e.name[at..]).unwrap_or(&e.name);
+            (url.matches('/').count(), url.len())
+        });
+        shown.truncate(START_ROUTES);
+        out.push_str(&format!("\nIt answers {} URLs. Some, with where the code that answers each one is:\n", routes.len()));
+        for e in shown {
+            spots.push(Spot { entry: true, name: e.name.clone(), path: e.path.clone(), line: e.line });
+            let place = if e.line > 1 { format!("{}:{}", e.path, e.line) } else { e.path.clone() };
+            out.push_str(&format!("{:>3}. {}  {place}\n", spots.len(), e.name));
+        }
     }
     out.push_str("\nIts parts:\n");
     for part in parts(store, START_PARTS)? {
