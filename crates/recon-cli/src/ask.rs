@@ -1,5 +1,10 @@
 //! The model from the command line: the same session the app uses, with
 //! what each answer cost printed after it.
+//!
+//! Set `RECON_FAKE_AI`, as for the app, and a stand-in answers in the
+//! model's place: Codex is not looked for or started and nothing is sent.
+//! What is printed then says so, since the answer and its token counts are
+//! made up.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,8 +36,17 @@ fn dry(parts: &[(&str, &str)]) {
     println!("-- \u{2248}{total} tokens would be sent; nothing was");
 }
 
+/// Whether a stand-in answers in the model's place: the app's own switch.
+fn stand_in() -> bool {
+    std::env::var_os("RECON_FAKE_AI").is_some()
+}
+
 fn session(root: &Path, db: &Path, common: &Common) -> Result<Session> {
-    Session::start(root, db, Options { model: common.model.clone(), raw_log: common.raw_log.clone(), thread_tokens: common.thread_limit, ..Options::default() })
+    let fake = stand_in();
+    if fake {
+        println!("stand-in  RECON_FAKE_AI is set: no model is asked, and the answer and its token counts are made up");
+    }
+    Session::start(root, db, Options { model: common.model.clone(), fake, raw_log: common.raw_log.clone(), thread_tokens: common.thread_limit, ..Options::default() })
 }
 
 /// Waits for one request to finish, printing as it goes. Returns the answer.
