@@ -1,0 +1,39 @@
+crates/recon-ai/src/session.rs
+  s_b476b146869483::t_9cc69c96dcf7c2 366-370,372-373,511-513,533-534,536-538
+  s_b476b146869483::t_60501cc16cbeef 371,535
+  s_b476b146869483::t_e39ef06e1bd526 539-540
+crates/recon-app/src/canvas.rs
+  s_b476b146869483::t_eed672e24a7dc3 40,2223-2225,2229,2239-2248,2302,2312-2320,2322
+crates/recon-app/src/timeline.rs
+  s_b476b146869483::t_37580c6838a139 66-84,530-534,536,784-806
+  s_b476b146869483::t_eed672e24a7dc3 53-65,100-103,131-132,160,204-211,216,218-225,232,251,343,442,501-511,514-515,523-529,535,537-539,596,598,600-601,613,700,711-712,736
+crates/recon-cli/src/ask.rs
+  s_b476b146869483::t_37580c6838a139 285
+crates/recon-ai/src/cards.rs
+  s_b476b146869483::t_9cc69c96dcf7c2 652-659,749,751-754
+crates/recon-core/tests/history.rs
+  s_b476b146869483::t_34f7bcabd30525 146-212
+crates/recon-ai/src/tools.rs
+  s_b476b146869483::t_9cc69c96dcf7c2 114-125
+crates/recon-ai/src/timeline.rs
+  s_b476b146869483::t_9cc69c96dcf7c2 78-79,83,85-86,90,95-108,110-113,126,135,144,149,151-152,163,188-190,192,197-216,249-254,365-400
+  s_b476b146869483::t_05b4e3c6abea16 401
+crates/recon-core/src/history.rs
+  s_b476b146869483::t_34f7bcabd30525 270-290,519-523,591,637-639,665-683,685-686,737-739
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "62d9d370a46b41680ac9182243f3636dc938ada0",
+  "prompts": {},
+  "sessions": {
+    "s_b476b146869483": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bbdb47a4-18c9-40fe-be6e-df59d938a244",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
