@@ -50,6 +50,38 @@ pub enum Phase {
     Failed(String),
 }
 
+/// The steps a timeline is made in. When one fails, trying again does that
+/// one again, not whichever comes first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Step {
+    /// Counting the commits.
+    #[default]
+    Look,
+    /// Reading the history.
+    Read,
+    /// The model writing.
+    Write,
+}
+
+/// Where each of a run of things goes, set side by side with `gap` between
+/// them in a space `across` wide: how far from the left, and on which line.
+/// One that does not fit beside the last starts a new line, so none is left
+/// out; one wider than the space has a line to itself.
+fn in_lines(widths: &[f32], across: f32, gap: f32) -> Vec<(f32, usize)> {
+    let (mut x, mut line) = (0.0, 0);
+    widths
+        .iter()
+        .map(|&w| {
+            if x > 0.0 && x + w > across {
+                (x, line) = (0.0, line + 1);
+            }
+            let at = (x, line);
+            x += w + gap;
+            at
+        })
+        .collect()
+}
+
 /// What a click in the view asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
@@ -65,7 +97,10 @@ pub enum Hit {
 
 /// What the thread that reads git came back with.
 pub enum Found {
-    Probe(Result<Option<Probe>, String>),
+    /// What was counted and, if a timeline is kept from another head, how
+    /// many commits have been made since it: `Some(None)` if the history
+    /// no longer runs through that head, so that they cannot be counted.
+    Probe(Result<Option<Probe>, String>, Option<Option<u64>>),
     History(Result<History, String>),
 }
 
@@ -93,6 +128,8 @@ struct Row {
 pub struct Timeline {
     open: Tween,
     pub phase: Phase,
+    /// The step that failed, while the phase is `Failed`.
+    pub failed_at: Step,
     pub probe: Option<Probe>,
     /// The history as it was last read, in this launch.
     pub history: Option<Arc<History>>,
@@ -120,6 +157,7 @@ impl Default for Timeline {
         Timeline {
             open: Tween::fixed(0.0),
             phase: Phase::Rest,
+            failed_at: Step::Look,
             probe: None,
             history: None,
             kept: None,
@@ -163,20 +201,35 @@ impl Timeline {
         matches!(self.phase, Phase::Looking | Phase::Reading | Phase::Writing)
     }
 
-    /// Counts the commits of the folder's history, on another thread.
+    /// A step did not come to anything: this is why, and which.
+    pub fn fail(&mut self, step: Step, why: String) {
+        self.failed_at = step;
+        self.phase = Phase::Failed(why);
+    }
+
+    /// Counts the commits of the folder's history, on another thread, and
+    /// how many of them are newer than the timeline that is kept.
     pub fn look(&mut self, root: &Path) {
         let (tx, found) = channel();
         let progress: Arc<Progress> = Arc::default();
         let root = root.to_path_buf();
+        let kept = self.kept.as_ref().map(|k| k.head.clone());
         let started = std::thread::Builder::new().name("recon-history".into()).spawn(move || {
-            let _ = tx.send(Found::Probe(history::probe(&root).map_err(|e| format!("{e:#}"))));
+            let probe = history::probe(&root).map_err(|e| format!("{e:#}"));
+            // Counted from the kept head itself: the sizes of two histories
+            // say nothing of how far apart they are once one was rewritten.
+            let behind = match (&probe, kept) {
+                (Ok(Some(probe)), Some(old)) if old != probe.head => Some(history::since(&root, probe, &old).ok().flatten()),
+                _ => None,
+            };
+            let _ = tx.send(Found::Probe(probe, behind));
         });
         match started {
             Ok(_) => {
                 self.job = Some(Job { found, progress });
                 self.phase = Phase::Looking;
             }
-            Err(e) => self.phase = Phase::Failed(e.to_string()),
+            Err(e) => self.fail(Step::Look, e.to_string()),
         }
     }
 
@@ -195,7 +248,7 @@ impl Timeline {
                 self.job = Some(Job { found, progress });
                 self.phase = Phase::Reading;
             }
-            Err(e) => self.phase = Phase::Failed(e.to_string()),
+            Err(e) => self.fail(Step::Read, e.to_string()),
         }
     }
 
@@ -287,7 +340,7 @@ impl Timeline {
                     title: m.title.clone(),
                     about: m.about.replace('`', ""),
                     parts: m.parts.clone(),
-                    note: if m.commit.is_empty() { String::new() } else { format!("{}  {}", &m.hash[..m.hash.len().min(7)], m.commit) },
+                    note: if m.commit.is_empty() { String::new() } else { format!("{}  {}", m.hash.chars().take(7).collect::<String>(), m.commit) },
                 })
                 .collect();
         }
@@ -386,7 +439,7 @@ impl Timeline {
             } else {
                 self.list(pen, &rows, x0, cw, facts.as_ref().is_some_and(|f| f.3 - f.2 > 3 * 366), hover, a, on_map, window, cx);
             }
-            self.foot(pen, r, x0, cw, hover, a, window, cx);
+            self.foot(pen, r, x0, cw, !rows.is_empty(), hover, a, window, cx);
         });
     }
 
@@ -445,11 +498,21 @@ impl Timeline {
         let body = self.body;
         let (tx, tw) = (x0 + INSET, (cw - INSET).max(120.0));
         // Lay the rows out first: how tall each is decides where the next goes.
+        struct Chip {
+            /// Its place in the row's parts.
+            part: usize,
+            name: SharedString,
+            /// If it is on the map, the domain it is in there.
+            place: Option<Option<usize>>,
+            /// Where it sits among the row's chips: from the left, and on which line.
+            x: f32,
+            line: usize,
+            w: f32,
+        }
         struct Laid {
             about: Vec<SharedString>,
-            /// Each part: its place in the row's parts, its name and, if it
-            /// is on the map, the domain it is in there.
-            chips: Vec<(usize, SharedString, Option<Option<usize>>)>,
+            chips: Vec<Chip>,
+            chip_lines: usize,
             top: f32,
             h: f32,
         }
@@ -457,10 +520,23 @@ impl Timeline {
         let mut at = 6.0;
         for row in rows {
             let about: Vec<SharedString> = pen.wrap(&row.about, Face::Plain, 12.5, tw.min(640.0), window).into_iter().take(4).collect();
-            let chips: Vec<(usize, SharedString, Option<Option<usize>>)> =
-                row.parts.iter().enumerate().map(|(p, path)| (p, pen.fit_end(path, Face::Plain, 11.5, 230.0, window), on_map(path))).collect();
-            let h = 24.0 + about.len() as f32 * 18.0 + if chips.is_empty() { 0.0 } else { 32.0 } + if row.note.is_empty() { 0.0 } else { 19.0 } + 18.0;
-            laid.push(Laid { about, chips, top: at, h });
+            // Every part gets a chip: one that does not fit beside the last starts a new line.
+            let mut chips: Vec<Chip> = Vec::with_capacity(row.parts.len());
+            for (part, path) in row.parts.iter().enumerate() {
+                let place = on_map(path);
+                let dot = if place.flatten().is_some() { 13.0 } else { 0.0 };
+                let name = pen.fit_end(path, Face::Plain, 11.5, (tw - 18.0 - dot).clamp(40.0, 230.0), window);
+                let w = pen.width(&name, Face::Plain, 11.5, window) + 18.0 + dot;
+                chips.push(Chip { part, name, place, x: 0.0, line: 0, w });
+            }
+            let placed = in_lines(&chips.iter().map(|c| c.w).collect::<Vec<_>>(), tw, 7.0);
+            for (chip, (x, line)) in chips.iter_mut().zip(&placed) {
+                (chip.x, chip.line) = (*x, *line);
+            }
+            let chip_lines = placed.last().map_or(0, |last| last.1 + 1);
+            let chips_h = if chips.is_empty() { 0.0 } else { 5.0 + chip_lines as f32 * 27.0 };
+            let h = 24.0 + about.len() as f32 * 18.0 + chips_h + if row.note.is_empty() { 0.0 } else { 19.0 } + 18.0;
+            laid.push(Laid { about, chips, chip_lines, top: at, h });
             at += h;
         }
         self.height = at + 8.0;
@@ -516,17 +592,13 @@ impl Timeline {
                     y += 18.0;
                 }
                 if !l.chips.is_empty() {
-                    let mut x = tx;
                     y += 5.0;
-                    for (p, name, place) in &l.chips {
+                    for c in &l.chips {
                         // A part the map does not have, or has no longer, is named and goes nowhere.
-                        let (there, tint) = (place.is_some(), place.flatten());
+                        let (there, tint) = (c.place.is_some(), c.place.flatten());
                         let dot = if tint.is_some() { 13.0 } else { 0.0 };
-                        let w = pen.width(name, Face::Plain, 11.5, window) + 18.0 + dot;
-                        if x + w > tx + tw && x > tx {
-                            break;
-                        }
-                        let chip = Rect { x, y, w, h: 22.0 };
+                        let (name, p) = (&c.name, &c.part);
+                        let chip = Rect { x: tx + c.x, y: y + c.line as f32 * 27.0, w: c.w, h: 22.0 };
                         let over = there && hover == Some(Hit::Part(n, *p));
                         round(window, &chip, 6.0, col(if over { ACCENT } else { CARD_BORDER }, if over { 0.85 * a } else if there { a } else { 0.6 * a }));
                         round(window, &Rect { x: chip.x + 1.0, y: chip.y + 1.0, w: chip.w - 2.0, h: chip.h - 2.0 }, 5.0, col(if there { CARD } else { BG }, a));
@@ -537,9 +609,8 @@ impl Timeline {
                         if there && chip.y >= body.y && chip.y + chip.h <= body.y + body.h {
                             self.hits.push((chip, Hit::Part(n, *p)));
                         }
-                        x += w + 7.0;
                     }
-                    y += 27.0;
+                    y += l.chip_lines as f32 * 27.0;
                 }
                 if !row.note.is_empty() {
                     pen.text(&pen.fit(&row.note, Face::Plain, 10.5, tw, window), Face::Plain, tx, y + 1.0, 10.5, col(TEXT_FAINT, a), window, cx);
@@ -626,7 +697,7 @@ impl Timeline {
 
     /// Along the bottom: where the list came from, and how to have it written.
     #[allow(clippy::too_many_arguments)]
-    fn foot(&mut self, pen: &Pen, r: &Rect, x0: f32, cw: f32, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
+    fn foot(&mut self, pen: &Pen, r: &Rect, x0: f32, cw: f32, listed: bool, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
         let y = r.y + r.h - FOOT + 14.0;
         fill(window, &Rect { x: x0, y: y - 12.0, w: cw, h: 1.0 }, col(BOX_BORDER, 0.8 * a));
         // On the right, something to press or what is under way.
@@ -637,7 +708,8 @@ impl Timeline {
             // message and the kept answer would come back.
             (Phase::Rest, true, _) if self.newer.is_some() => ("Bring it up to date", Some(Hit::Again)),
             (Phase::Rest, false, true) => ("Have the model write it", Some(Hit::Go)),
-            (Phase::Failed(_), _, true) => ("Try again", Some(Hit::Go)),
+            // With nothing listed the failure is said in the list's place, with its own button.
+            (Phase::Failed(_), _, _) if listed => ("Try again", Some(Hit::Go)),
             _ => ("", None),
         };
         let mut right = x0 + cw;
@@ -661,7 +733,7 @@ impl Timeline {
             right -= 18.0;
         }
         let said: String = match (&self.phase, &self.kept, &self.history) {
-            (Phase::Failed(why), _, Some(_)) => why.clone(),
+            (Phase::Failed(why), _, _) if listed => why.clone(),
             (_, Some(kept), _) => {
                 let behind = match self.newer {
                     Some(0) => "The history has changed since this was written.  ".to_string(),
@@ -707,5 +779,28 @@ impl Timeline {
             out.push(format!("  {}{whose} {}: {} | {} | [{}] | {}", if self.chosen == Some(n) { ">" } else { "" }, history::date(row.day), row.title, row.about, row.parts.join(", "), row.note));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_does_not_fit_beside_the_last_starts_a_new_line() {
+        assert_eq!(in_lines(&[100.0, 100.0, 100.0], 400.0, 7.0), vec![(0.0, 0), (107.0, 0), (214.0, 0)]);
+        // The third would end past the edge: it is put below, not left out.
+        assert_eq!(in_lines(&[100.0, 100.0, 100.0], 250.0, 7.0), vec![(0.0, 0), (107.0, 0), (0.0, 1)]);
+        // One wider than the space has a line to itself, and the next follows on another.
+        assert_eq!(in_lines(&[300.0, 100.0, 100.0], 250.0, 7.0), vec![(0.0, 0), (0.0, 1), (107.0, 1)]);
+        assert!(in_lines(&[], 250.0, 7.0).is_empty());
+    }
+
+    #[test]
+    fn trying_again_knows_which_step_failed() {
+        let mut timeline = Timeline::default();
+        assert_eq!(timeline.failed_at, Step::Look);
+        timeline.fail(Step::Write, "the model did not answer".into());
+        assert_eq!((timeline.failed_at, &timeline.phase), (Step::Write, &Phase::Failed("the model did not answer".into())));
     }
 }

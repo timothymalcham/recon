@@ -649,6 +649,14 @@ impl Cache {
         let _ = self.save();
     }
 
+    /// Lets go of a result that turned out to be of no use, so that asking
+    /// again asks the model again.
+    pub fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            let _ = self.save();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -738,8 +746,12 @@ mod tests {
         assert!(cache.is_empty());
         cache.model = "m1".into();
         cache.put("k".into(), "text".into());
-        let again = Cache::open(&path);
+        let mut again = Cache::open(&path);
         assert_eq!((again.get("k"), again.model.as_str(), again.len()), (Some("text"), "m1", 1));
+        // What is let go of is gone from the file too.
+        again.remove("k");
+        again.remove("never there");
+        assert!(Cache::open(&path).is_empty());
         let _ = std::fs::remove_file(&path);
     }
 }

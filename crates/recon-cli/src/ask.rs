@@ -282,7 +282,7 @@ pub fn timeline(root: &Path, db: &Path, common: &Common) -> Result<()> {
     let read = recon_ai::timeline::parse(&text, &found, &numbered);
     println!("-- read as: {} milestones from {} titles sent", read.milestones.len(), numbered.len());
     for m in &read.milestones {
-        println!("   {:<12} {}  [{}]  {} {}", history::date(m.day), m.title, m.parts.join(", "), &m.hash[..m.hash.len().min(8)], m.commit);
+        println!("   {:<12} {}  [{}]  {} {}", history::date(m.day), m.title, m.parts.join(", "), m.hash.chars().take(8).collect::<String>(), m.commit);
     }
     Ok(())
 }

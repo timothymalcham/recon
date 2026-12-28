@@ -75,30 +75,42 @@ pub fn most(titles: usize) -> usize {
 /// The folder every one of some paths is under, with its closing slash, or
 /// nothing. Said once in the message, it need not be said with each path.
 fn shared<'a>(paths: impl Iterator<Item = &'a str>) -> String {
-    let mut common: Option<&str> = None;
+    // Folder by folder, by whole names: two that only start alike share nothing.
+    let mut common: Option<Vec<&str>> = None;
     let mut count = 0;
     for path in paths {
         count += 1;
-        let folder = path.rsplit_once('/').map(|(folder, _)| folder).unwrap_or("");
+        let folders: Vec<&str> = path.rsplit_once('/').map(|(folder, _)| folder.split('/').collect()).unwrap_or_default();
         common = Some(match common {
-            None => folder,
-            Some(was) => {
-                // As far as the two agree, cut back to a whole folder name.
-                let same = was.bytes().zip(folder.bytes()).take_while(|(a, b)| a == b).count();
-                let whole = (same == was.len() || was.as_bytes()[same] == b'/') && (same == folder.len() || folder.as_bytes()[same] == b'/');
-                if whole { &was[..same] } else { was[..same].rsplit_once('/').map(|(up, _)| up).unwrap_or("") }
-            }
+            None => folders,
+            Some(was) => was.iter().zip(&folders).take_while(|(a, b)| a == b).map(|(a, _)| *a).collect(),
         });
     }
     match common {
-        Some(folder) if count > 1 && !folder.is_empty() => format!("{folder}/"),
+        Some(folders) if count > 1 && !folders.is_empty() => format!("{}/", folders.join("/")),
         _ => String::new(),
     }
 }
 
+/// The end of a name too long to say whole: a path's end says more than its start.
+fn tail(name: &str, most: usize) -> String {
+    let count = name.chars().count();
+    if count <= most { name.to_string() } else { format!("\u{2026}{}", name.chars().skip(count + 1 - most).collect::<String>()) }
+}
+
+/// The start of a name too long to say whole.
+fn head(name: &str, most: usize) -> String {
+    if name.chars().count() <= most { name.to_string() } else { format!("{}\u{2026}", name.chars().take(most - 1).collect::<String>()) }
+}
+
+/// How much of a path, a tag or an area's name is said.
+const NAME: usize = 64;
+
 /// The message with the picks of each period that `kept` names, and the
-/// commits it numbers, each as a period and one of its picks.
-fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept: &[Vec<usize>]) -> (String, Vec<(usize, usize)>) {
+/// commits it numbers, each as a period and one of its picks. `around`
+/// is whether to say what is known around the titles: the parts that
+/// first appear in a period, its tags, and the part each commit changed.
+fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept: &[Vec<usize>], around: bool) -> (String, Vec<(usize, usize)>) {
     let titles: usize = kept.iter().map(Vec::len).sum();
     let mut out = format!(
         "The git history of the repository {repo}: {} by {}, {}.{}\n",
@@ -111,7 +123,7 @@ fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept
         out.push_str(&format!("Below are {titles} of its commit titles, the likeliest to mark new work; the rest were left out.\n"));
     }
     let under = shared(parts.iter().map(|p| p.path.as_str()).chain(history.areas.iter().map(|a| a.path.as_str())));
-    let show = |path: &str| path.strip_prefix(under.as_str()).unwrap_or(path).to_string();
+    let show = |path: &str| tail(path.strip_prefix(under.as_str()).unwrap_or(path), NAME);
     if !parts.is_empty() {
         out.push_str(&format!("\nThe code today, largest parts first{}:\n", if under.is_empty() { String::new() } else { format!(" (every path here is under {under})") }));
         let mut by_size: Vec<&Part> = parts.iter().collect();
@@ -120,7 +132,7 @@ fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept
             out.push_str(&format!("  {}  {}  {} lines\n", show(&part.path), part.kind, short(part.loc)));
         }
     }
-    let grouped: Vec<String> = domains.iter().take(8).map(|d| format!("{} ({})", d.name, d.parts.iter().take(4).map(|p| show(p)).collect::<Vec<_>>().join(", "))).collect();
+    let grouped: Vec<String> = domains.iter().take(8).map(|d| format!("{} ({})", head(&d.name, NAME), d.parts.iter().take(4).map(|p| show(p)).collect::<Vec<_>>().join(", "))).collect();
     if !grouped.is_empty() {
         out.push_str(&format!("\nThe areas it falls into: {}.\n", grouped.join("; ")));
     }
@@ -129,14 +141,15 @@ fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept
     for (p, period) in history.periods.iter().enumerate() {
         out.push_str(&format!("\n{}  {}  {}", letter(p), history::span(period.from, period.to), plural(u64::from(period.commits), "commit")));
         let new: Vec<String> = history.areas.iter().filter(|a| a.since == Some(p)).map(|a| show(&a.path)).collect();
-        if !new.is_empty() {
+        if !new.is_empty() && around {
             let more = if new.len() > 5 { format!(" and {} more", new.len() - 5) } else { String::new() };
             out.push_str(&format!("  first appear: {}{more}", new[..new.len().min(5)].join(", ")));
         }
         match period.tags {
+            _ if !around => {}
             0 => {}
-            1 => out.push_str(&format!("  tagged {}", period.tag_first)),
-            n => out.push_str(&format!("  {n} tags, {} to {}", period.tag_first, period.tag_last)),
+            1 => out.push_str(&format!("  tagged {}", head(&period.tag_first, NAME))),
+            n => out.push_str(&format!("  {n} tags, {} to {}", head(&period.tag_first, NAME), head(&period.tag_last, NAME))),
         }
         out.push('\n');
         for &i in kept.get(p).map(Vec::as_slice).unwrap_or_default() {
@@ -147,7 +160,7 @@ fn write(repo: &str, history: &History, parts: &[Part], domains: &[Domain], kept
             if pick.added > 1 {
                 notes.push(format!("+{} new", pick.added));
             }
-            if let Some(area) = pick.areas.first().and_then(|a| history.areas.get(a.0)) {
+            if let Some(area) = pick.areas.first().and_then(|a| history.areas.get(a.0)).filter(|_| around) {
                 notes.push(show(&area.path));
             }
             if !notes.is_empty() {
@@ -172,16 +185,35 @@ arc in two sentences. Use only what is above. Nothing else.\n"
 /// an index into [`History::periods`] and one into that period's picks.
 pub fn prompt(repo: &str, history: &History, parts: &[Part], domains: &[Domain]) -> (String, Vec<(usize, usize)>) {
     let mut kept: Vec<Vec<usize>> = history.periods.iter().map(|p| (0..p.picks.len()).collect()).collect();
+    let mut by_size: Vec<Part> = parts.to_vec();
+    by_size.sort_by_key(|p| (std::cmp::Reverse(p.loc), p.path.clone()));
+    let (mut grouped, mut around) = (domains, true);
     loop {
-        let (text, numbered) = write(repo, history, parts, domains, &kept);
+        let (text, numbered) = write(repo, history, &by_size, grouped, &kept, around);
         if approx_tokens(&text) <= TOKENS {
             return (text, numbered);
         }
         // Too long: the fullest period gives up its lightest title.
-        let Some(p) = (0..kept.len()).filter(|&p| kept[p].len() > 1).max_by_key(|&p| kept[p].len()) else { return (text, numbered) };
-        let picks = &history.periods[p].picks;
-        if let Some(lightest) = kept[p].iter().copied().min_by(|&a, &b| picks[a].weight.total_cmp(&picks[b].weight)) {
-            kept[p].retain(|&i| i != lightest);
+        if let Some(p) = (0..kept.len()).filter(|&p| kept[p].len() > 1).max_by_key(|&p| kept[p].len()) {
+            let picks = &history.periods[p].picks;
+            if let Some(lightest) = kept[p].iter().copied().min_by(|&a, &b| picks[a].weight.total_cmp(&picks[b].weight)) {
+                kept[p].retain(|&i| i != lightest);
+            }
+            continue;
+        }
+        // Every period is down to one title, so it is what is said around
+        // them that is too much: the areas go, then the smaller parts, then
+        // what is noted of each period and commit. What is left is a title
+        // a period and the question, which is within the size whatever the
+        // repository.
+        if !grouped.is_empty() {
+            grouped = &[];
+        } else if !by_size.is_empty() {
+            by_size.truncate(by_size.len() / 2);
+        } else if around {
+            around = false;
+        } else {
+            return (text, numbered);
         }
     }
 }
@@ -214,12 +246,12 @@ pub fn parse(text: &str, history: &History, numbered: &[(usize, usize)]) -> Time
             continue;
         };
         in_story = false;
-        let cited: Vec<&history::Commit> = numbers
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|n| n.parse::<usize>().ok())
-            .filter_map(|n| numbered.get(n.checked_sub(1)?))
-            .filter_map(|&(p, i)| history.periods.get(p)?.picks.get(i))
-            .collect();
+        // A commit cited twice is one commit: it weighs no more for it.
+        let mut cited: Vec<(usize, usize)> =
+            numbers.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()).filter_map(|n| numbered.get(n.checked_sub(1)?)).copied().collect();
+        cited.sort_unstable();
+        cited.dedup();
+        let cited: Vec<&history::Commit> = cited.into_iter().filter_map(|(p, i)| history.periods.get(p)?.picks.get(i)).collect();
         let title: String = clean(title).chars().take(60).collect();
         let Some(mark) = cited.iter().min_by_key(|c| (c.time, c.hash.as_str())) else { continue };
         if title.is_empty() || out.milestones.len() >= MILESTONES || out.milestones.iter().any(|m| m.hash == mark.hash) {
@@ -328,6 +360,43 @@ mod tests {
         history.areas[1].path = "crates/app".into();
         let (text, _) = prompt("demo", &history, &[], &[]);
         assert!(text.contains("first appear: core") && !text.contains("crates/core"), "{text}");
+    }
+
+    #[test]
+    fn folders_are_compared_by_name_and_not_by_byte() {
+        // The two differ inside a character that is more than one byte long.
+        assert_eq!(shared(["src/\u{e9}clair/a", "src/\u{ea}clair/b"].into_iter()), "src/");
+        assert_eq!(shared(["\u{e9}clair/a", "\u{ea}clair/b"].into_iter()), "");
+        assert_eq!(shared(["caf\u{e9}/menu/a", "caf\u{e9}/menu/b"].into_iter()), "caf\u{e9}/menu/");
+        assert_eq!((tail("abcdef", 4), tail("abc", 4), head("abcdef", 4), tail("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 3)), ("\u{2026}def".to_string(), "abc".to_string(), "abc\u{2026}".to_string(), "\u{2026}\u{e9}\u{e9}".to_string()));
+    }
+
+    #[test]
+    fn the_message_is_within_its_size_whatever_surrounds_the_titles() {
+        // One title, and sixteen parts with paths as long as a file system allows, none like another.
+        let long = |n: usize| format!("{}/{}", (0..8).map(|i| format!("{n}-{i}-{}", "x".repeat(96))).collect::<Vec<_>>().join("/"), "y".repeat(20));
+        let mut history = sample();
+        history.periods.truncate(1);
+        history.periods[0].picks.truncate(1);
+        history.periods[0].tag_first = "v".repeat(900);
+        history.areas = (0..16).map(|n| Area { path: long(n), since: Some(0) }).collect();
+        let parts: Vec<Part> = (0..16).map(|n| Part { path: long(n), kind: "dir", files: 4, loc: 100 + n as u64, holds: Vec::new(), uses: Vec::new() }).collect();
+        let domains = vec![Domain { name: "d".repeat(900), about: String::new(), parts: (0..4).map(long).collect() }; 8];
+        let (text, numbered) = prompt("demo", &history, &parts, &domains);
+        assert!(approx_tokens(&text) <= TOKENS, "{} tokens", approx_tokens(&text));
+        assert_eq!(numbered, vec![(0, 0)]);
+        assert!(text.contains("1. Add the index engine"), "{text}");
+    }
+
+    #[test]
+    fn a_commit_cited_twice_counts_once() {
+        let mut history = sample();
+        // The first commit changed a little of `core`, the second more of `app`.
+        history.periods[0].picks[0].areas = vec![(0, 2)];
+        history.periods[1].picks[0].areas = vec![(1, 3)];
+        let (_, numbered) = prompt("demo", &history, &parts(), &[]);
+        let found = parse("1 1 1 3 | The whole thing | Built it all.", &history, &numbered);
+        assert_eq!(found.milestones[0].parts, vec!["app".to_string(), "core".to_string()]);
     }
 
     #[test]

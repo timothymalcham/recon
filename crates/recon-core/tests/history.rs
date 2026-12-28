@@ -144,6 +144,73 @@ fn a_part_that_was_moved_under_a_folder_keeps_its_history() {
 }
 
 #[test]
+fn a_path_git_would_quote_is_still_put_in_its_part() {
+    let Some(repo) = Repo::new("quoted") else { return };
+    repo.write("plain/a.rs", "fn a() {}\n");
+    repo.write("with\ttab/b.rs", "fn b() {}\n");
+    repo.write("with\"quote/c.rs", "fn c() {}\n");
+    repo.write("caf\u{e9}/d.rs", "fn d() {}\n");
+    repo.commit("2024-03-01", "Add four parts");
+
+    let history = read(&repo.root, &["plain", "with\ttab", "with\"quote", "caf\u{e9}"]);
+    let first = &history.periods[0].picks[0];
+    assert_eq!((first.files, first.added), (4, 4));
+    // The three most-changed are kept, and here each of the four has one
+    // file: whichever three they are, each was matched by its real name.
+    assert_eq!(first.areas.len(), 3, "{:?}", first.areas);
+    assert_eq!(history.areas.iter().map(|a| a.since).collect::<Vec<_>>(), vec![Some(0); 4]);
+}
+
+#[test]
+fn a_tag_on_a_branch_that_was_never_merged_is_not_of_this_history() {
+    let Some(repo) = Repo::new("tags") else { return };
+    repo.write("core/a.rs", "fn a() {}\n");
+    repo.commit("2024-01-10", "Add the core");
+    repo.git(&["tag", "v1"], "2024-01-10T13:00:00+0000");
+    repo.git(&["checkout", "-q", "-b", "side"], "");
+    repo.write("core/side.rs", "fn side() {}\n");
+    repo.commit("2024-01-11", "Try something else");
+    repo.git(&["tag", "side-only"], "2024-01-11T13:00:00+0000");
+    repo.git(&["checkout", "-q", "main"], "");
+    repo.write("core/b.rs", "fn b() {}\n");
+    repo.commit("2024-01-12", "Add more to the core");
+
+    let history = read(&repo.root, &["core"]);
+    assert_eq!(history.commits, 2);
+    let tagged: Vec<(u32, &str)> = history.periods.iter().filter(|p| p.tags > 0).map(|p| (p.tags, p.tag_first.as_str())).collect();
+    assert_eq!(tagged, vec![(1, "v1")]);
+}
+
+#[test]
+fn commits_since_an_earlier_reading_are_counted_from_its_head() {
+    let Some(repo) = Repo::new("since") else { return };
+    for n in 0..3 {
+        repo.write(&format!("core/{n}.rs"), "fn f() {}\n");
+        repo.commit(&format!("2024-01-1{n}"), &format!("Add part {n}"));
+    }
+    let kept = history::probe(&repo.root).unwrap().unwrap();
+    assert_eq!(history::since(&repo.root, &kept, &kept.head).unwrap(), Some(0));
+    repo.write("core/3.rs", "fn f() {}\n");
+    repo.commit("2024-01-20", "Add part 3");
+    let now = history::probe(&repo.root).unwrap().unwrap();
+    assert_eq!(history::since(&repo.root, &now, &kept.head).unwrap(), Some(1));
+
+    // The history is rewritten from its first commit: three kept, four now,
+    // and none of the four is one more on top of the three.
+    repo.git(&["checkout", "-q", "-B", "main", "HEAD~3"], "");
+    for n in 0..3 {
+        repo.write(&format!("app/{n}.rs"), "fn g() {}\n");
+        repo.commit(&format!("2024-02-1{n}"), &format!("Add screen {n}"));
+    }
+    let now = history::probe(&repo.root).unwrap().unwrap();
+    assert_eq!(now.commits, 4);
+    assert_eq!(history::since(&repo.root, &now, &kept.head).unwrap(), None);
+    // A head that is not in the clone at all, or is not a commit's name.
+    assert_eq!(history::since(&repo.root, &now, &"0123456789abcdef".repeat(3)[..40]).unwrap(), None);
+    assert_eq!(history::since(&repo.root, &now, "not a hash").unwrap(), None);
+}
+
+#[test]
 fn a_long_history_comes_out_no_bigger_than_a_short_one() {
     let Some(repo) = Repo::new("long") else { return };
     // 400 commits over ten years, made without touching the working tree.

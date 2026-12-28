@@ -111,6 +111,18 @@ impl Tools {
         Ok(())
     }
 
+    /// Starts a request that is given no lookups at all. The index is
+    /// opened if there is one and need not be: what such a request is
+    /// about was worked out before it was sent.
+    pub fn begin_without_lookups(&mut self) {
+        self.store = Store::open_reader(&self.db).ok();
+        self.calls = 0;
+        self.shows = 0;
+        self.result_tokens = 0;
+        self.max_calls = 0;
+        self.log.clear();
+    }
+
     /// Ends the question's lookups here: the next one is refused, and the
     /// model is told to answer from what it has.
     pub fn end_budget(&mut self) {

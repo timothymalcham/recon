@@ -37,7 +37,7 @@ use crate::scene::{Kind, Placed, SUB_SIZE, Scene, When, card, compact};
 use crate::script::{After, Script};
 use crate::settings::Choice;
 use crate::theme::*;
-use crate::timeline::{Found, Hit as TimeHit, Phase, Timeline};
+use crate::timeline::{Found, Hit as TimeHit, Phase, Step, Timeline};
 
 pub const MOTION: Duration = Duration::from_millis(400);
 const SETTLE_AFTER: Duration = Duration::from_millis(120);
@@ -2220,12 +2220,13 @@ impl MapView {
         let any = !found.is_empty();
         for found in found {
             match found {
-                Found::Probe(Err(why)) | Found::History(Err(why)) => self.timeline.phase = Phase::Failed(why),
-                Found::Probe(Ok(None)) => {
+                Found::Probe(Err(why), _) => self.timeline.fail(Step::Look, why),
+                Found::History(Err(why)) => self.timeline.fail(Step::Read, why),
+                Found::Probe(Ok(None), _) => {
                     self.timeline.probe = None;
                     self.timeline.phase = Phase::Absent;
                 }
-                Found::Probe(Ok(Some(probe))) => {
+                Found::Probe(Ok(Some(probe)), behind) => {
                     let (head, commits) = (probe.head.clone(), probe.commits);
                     self.timeline.probe = Some(probe);
                     // What was read earlier is of a history that has since moved on.
@@ -2235,8 +2236,16 @@ impl MapView {
                     // The model may still be writing from what was read before.
                     self.timeline.phase = if self.timeline_ask.is_some() { Phase::Writing } else { Phase::Rest };
                     if let Some(kept) = &self.timeline.kept {
-                        // A timeline is kept: all there is to say is how far behind it is.
-                        self.timeline.newer = (kept.head != head).then(|| commits.saturating_sub(kept.commits));
+                        // A timeline is kept: all there is to say is how far
+                        // behind it is, counted from the commit it ended at.
+                        // Nought stands for a history that no longer runs
+                        // through that commit, where there is no counting.
+                        self.timeline.newer = match behind {
+                            _ if kept.head == head => None,
+                            Some(Some(0)) => None,
+                            Some(Some(new)) => Some(new),
+                            Some(None) | None => Some(0),
+                        };
                     } else if self.timeline.history.is_some() || self.timeline_ask.is_some() {
                         // Read already in this launch: the model is asked again only if the reader says so.
                     } else if commits > recon_core::history::LONG {
@@ -2290,7 +2299,7 @@ impl MapView {
     fn timeline_failed(&mut self, why: String) {
         self.timeline_ask = None;
         self.timeline.again = false;
-        self.timeline.phase = Phase::Failed(why);
+        self.timeline.fail(Step::Write, why);
     }
 
     /// Does what a click in the timeline asked for.
@@ -2300,12 +2309,17 @@ impl MapView {
             TimeHit::Close => self.show_timeline(false),
             TimeHit::Go => match self.timeline.phase.clone() {
                 Phase::Long => self.read_history(),
-                Phase::Rest | Phase::Failed(_) if self.timeline.history.is_some() => self.write_timeline(),
-                Phase::Failed(_) => {
-                    if let Some(root) = self.engine.as_ref().map(|e| e.root.clone()) {
-                        self.timeline.look(&root);
+                Phase::Rest if self.timeline.history.is_some() => self.write_timeline(),
+                // Trying again does the step that failed, if what came before it still stands.
+                Phase::Failed(_) => match self.timeline.failed_at {
+                    Step::Write if self.timeline.history.is_some() => self.write_timeline(),
+                    Step::Read | Step::Write if self.timeline.probe.is_some() => self.read_history(),
+                    _ => {
+                        if let Some(root) = self.engine.as_ref().map(|e| e.root.clone()) {
+                            self.timeline.look(&root);
+                        }
                     }
-                }
+                },
                 _ => {}
             },
             TimeHit::Again => {

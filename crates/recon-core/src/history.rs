@@ -267,6 +267,27 @@ pub fn probe(root: &Path) -> Result<Option<Probe>> {
     Ok(Some(Probe { commits, head: head.to_string(), shallow, prefix }))
 }
 
+/// How many commits have been made since `old`, the head of an earlier
+/// reading. None if the history no longer runs through that commit (it was
+/// rewritten, or this is another branch) or the clone does not have it:
+/// then the two cannot be told apart by counting.
+pub fn since(root: &Path, probe: &Probe, old: &str) -> Result<Option<u64>> {
+    if old.len() < 7 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let git = git()?;
+    let within = command(&git, root).args(["merge-base", "--is-ancestor", old, &probe.head]).stdout(Stdio::null()).status().context("could not run git")?;
+    if !within.success() {
+        return Ok(None);
+    }
+    let mut count = command(&git, root);
+    count.args(["rev-list", "--count", "--no-merges"]).arg(format!("{old}..{}", probe.head));
+    if !probe.prefix.is_empty() {
+        count.args(["--", "."]);
+    }
+    Ok(printed(&mut count)?.and_then(|n| n.trim().parse().ok()))
+}
+
 // ---- scoring -------------------------------------------------------------------
 
 /// How likely a commit's title is to mark new work, from its words alone.
@@ -495,10 +516,12 @@ pub fn scan(root: &Path, probe: &Probe, areas: &[String], progress: &Progress) -
     let status = child.0.wait()?;
     drop(child);
     progress.read.store(commits, Ordering::Relaxed);
+    // Git can fail part of the way through, with some commits already
+    // printed: what it gave is then not the history, and is not kept.
+    if !status.success() {
+        bail!("git could not read the history of {}", root.display());
+    }
     if days.is_empty() {
-        if !status.success() {
-            bail!("git could not read the history of {}", root.display());
-        }
         bail!("no commits with a date were found");
     }
     let (first, last) = (*days.keys().next().expect("not empty"), *days.keys().next_back().expect("not empty"));
@@ -565,7 +588,7 @@ pub fn scan(root: &Path, probe: &Probe, areas: &[String], progress: &Progress) -
     let since = existed(&git, root, &probe.prefix, areas, &ends).unwrap_or_else(|_| vec![None; areas.len()]);
     let areas: Vec<Area> = areas.iter().zip(since).map(|(path, since)| Area { path: path.clone(), since }).collect();
 
-    for (day, name) in tags(&git, root).unwrap_or_default() {
+    for (day, name) in tags(&git, root, &probe.head).unwrap_or_default() {
         let at = periods.iter().rposition(|p| p.from <= day).unwrap_or(0);
         let period = &mut periods[at];
         if period.tags == 0 {
@@ -611,7 +634,9 @@ fn files_of(git: &Path, root: &Path, inside: bool, commits: &[&str], areas: &[St
         return Ok(out);
     }
     let mut cmd = command(git, root);
-    cmd.args(["diff-tree", "--stdin", "-r", "--root", "--no-renames", "--name-status"]);
+    // With -z nothing is quoted, whatever is in a path: the commit, then a
+    // status and a path for each file, each ended by a NUL.
+    cmd.args(["diff-tree", "--stdin", "-r", "--root", "--no-renames", "--name-status", "-z"]);
     if inside {
         cmd.arg("--relative");
     }
@@ -637,26 +662,29 @@ fn files_of(git: &Path, root: &Path, inside: bool, commits: &[&str], areas: &[St
             out.insert(hash, (files, added, touched));
         }
     };
-    for line in BufReader::new(child.0.stdout.take().expect("piped stdout")).split(b'\n') {
-        let line = line?;
-        let line = String::from_utf8_lossy(&line);
-        match line.split_once('\t') {
-            None if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                close(&mut current, &mut out);
-                current = Some((line.to_string(), 0, 0, HashMap::new()));
+    let mut cells = BufReader::new(child.0.stdout.take().expect("piped stdout")).split(0u8);
+    while let Some(cell) = cells.next() {
+        let cell = cell?;
+        // Between commits git may put a line break before the next one's name.
+        let cell = String::from_utf8_lossy(&cell);
+        let cell = cell.trim_start_matches('\n');
+        if cell.len() >= 40 && cell.bytes().all(|b| b.is_ascii_hexdigit()) {
+            close(&mut current, &mut out);
+            current = Some((cell.to_string(), 0, 0, HashMap::new()));
+            continue;
+        }
+        // Anything else is a file's status, and its path is the next cell
+        // whatever that path looks like.
+        let Some(path) = cells.next() else { break };
+        let path = path?;
+        if let Some((_, files, added, touched)) = &mut current {
+            *files += 1;
+            if cell.starts_with('A') {
+                *added += 1;
             }
-            Some((status, path)) => {
-                if let Some((_, files, added, touched)) = &mut current {
-                    *files += 1;
-                    if status.starts_with('A') {
-                        *added += 1;
-                    }
-                    if let Some(area) = area_of(path) {
-                        *touched.entry(area).or_default() += 1;
-                    }
-                }
+            if let Some(area) = area_of(&String::from_utf8_lossy(&path)) {
+                *touched.entry(area).or_default() += 1;
             }
-            None => {}
         }
     }
     close(&mut current, &mut out);
@@ -706,8 +734,9 @@ fn top_folders(git: &Path, root: &Path, head: &str) -> Result<Vec<String>> {
 }
 
 /// The repository's tags, oldest first, with the day each was made.
-fn tags(git: &Path, root: &Path) -> Result<Vec<(i64, String)>> {
-    let said = printed(command(git, root).args(["for-each-ref", "--sort=creatordate", "--format=%(creatordate:short)%09%(refname:short)", "refs/tags"]))?.unwrap_or_default();
+fn tags(git: &Path, root: &Path, head: &str) -> Result<Vec<(i64, String)>> {
+    // Only the tags on this history: one on a branch that was never merged is of another.
+    let said = printed(command(git, root).args(["for-each-ref", "--sort=creatordate", "--format=%(creatordate:short)%09%(refname:short)", "--merged", head, "refs/tags"]))?.unwrap_or_default();
     Ok(said
         .lines()
         .take(20_000)

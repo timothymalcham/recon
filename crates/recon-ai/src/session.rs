@@ -363,8 +363,14 @@ impl Worker {
             }
             Kind::Timeline { history, parts, domains } => {
                 let (prompt, numbered) = timeline::prompt(&self.repo, &history, &parts, &domains);
-                if let Some(text) = self.narrate(ask.id, "timeline", prompt, ask.effort, ask.kept_only)? {
-                    self.send(Event::Timeline { ask: ask.id, found: timeline::parse(&text, &history, &numbered) });
+                if let Some(text) = self.narrate(ask.id, "timeline", prompt.clone(), ask.effort, ask.kept_only)? {
+                    let found = timeline::parse(&text, &history, &numbered);
+                    // A reply nothing could be read from is not kept: asked
+                    // again, the model is asked again and not the cache.
+                    if found.milestones.is_empty() {
+                        self.let_go("timeline", &prompt);
+                    }
+                    self.send(Event::Timeline { ask: ask.id, found });
                 }
                 Ok(())
             }
@@ -502,7 +508,9 @@ impl Worker {
             self.send(Event::Absent { ask });
             return Ok(None);
         }
-        self.tools.begin(0)?;
+        // No lookups are given, so the index need not be there: a timeline
+        // can be written for a folder that has not been indexed.
+        self.tools.begin_without_lookups();
         let thread = self.start_thread(broker::NARRATOR, "", false)?;
         let key = cards::fingerprint(kind, &self.model, &prompt);
         if let Some(text) = self.cache.get(&key) {
@@ -520,6 +528,14 @@ impl Worker {
         let whole = (!answer.stopped && !answer.text.trim().is_empty()).then(|| answer.text.clone());
         self.send(Event::Done { ask, text: answer.text, sent: sent(answer.requests), from_cache: false, stopped: answer.stopped });
         Ok(whole)
+    }
+
+    /// Lets go of what was kept for a message, under whichever model it
+    /// may have been kept.
+    fn let_go(&mut self, kind: &str, prompt: &str) {
+        for model in [self.options.model.clone().unwrap_or_default(), self.model.clone(), self.cache.model.clone()] {
+            self.cache.remove(&cards::fingerprint(kind, &model, prompt));
+        }
     }
 
     /// Runs one turn to its end, answering tool calls and passing on what
