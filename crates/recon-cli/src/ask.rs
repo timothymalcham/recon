@@ -50,7 +50,7 @@ fn run(session: &Session, id: u64, kind: Kind, common: &Common) -> Result<String
             Event::Show { places, .. } => {
                 lookups.push(format!("show {}", places.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" > ")));
             }
-            Event::Begin { .. } | Event::Delta { .. } | Event::Start { .. } | Event::Domains { .. } | Event::Absent { .. } => {}
+            Event::Begin { .. } | Event::Delta { .. } | Event::Start { .. } | Event::Domains { .. } | Event::Timeline { .. } | Event::Absent { .. } => {}
             Event::Failed { why, .. } => bail!("{why}"),
             Event::Done { text, sent, from_cache, .. } => {
                 if common.sent {
@@ -223,6 +223,53 @@ pub fn domains(root: &Path, db: &Path, common: &Common) -> Result<()> {
     println!("-- read as: {} domains holding {placed} of {} parts", found.len(), parts.len());
     for d in &found {
         println!("   {}: {}", d.name, d.parts.join(", "));
+    }
+    Ok(())
+}
+
+/// Writes the timeline of how the project was built. The git history is
+/// read and boiled down here; the model sees one message of capped size.
+pub fn timeline(root: &Path, db: &Path, common: &Common) -> Result<()> {
+    use recon_core::history;
+    let root = root.canonicalize()?;
+    let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let started = Instant::now();
+    let Some(probe) = history::probe(&root)? else { bail!("{} has no git history", root.display()) };
+    // Without an index the history is read all the same, against no parts.
+    let parts = Store::open_reader(db).and_then(|store| recon_ai::timeline::parts(&store)).unwrap_or_default();
+    let areas: Vec<String> = parts.iter().map(|p| p.path.clone()).collect();
+    let found = history::scan(&root, &probe, &areas, &history::Progress::default())?;
+    println!(
+        "history   {} commits, {} authors, {} ({}){}",
+        found.commits,
+        found.authors,
+        history::span(found.first, found.last),
+        history::length(found.last - found.first + 1),
+        if found.shallow { ", a shallow clone" } else { "" }
+    );
+    println!(
+        "read      {} titles kept in {} periods, {} commits looked at closely, {} parts placed, in {} ms",
+        found.titles(),
+        found.periods.len(),
+        found.closely,
+        found.areas.iter().filter(|a| a.since.is_some()).count(),
+        started.elapsed().as_millis()
+    );
+    if found.commits > history::LONG {
+        println!("long      over {} commits: the app says so and asks before it reads this much", history::LONG);
+    }
+    let (prompt, numbered) = recon_ai::timeline::prompt(&repo, &found, &parts, &[]);
+    if common.dry {
+        dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &prompt)]);
+        return Ok(());
+    }
+    let found = std::sync::Arc::new(found);
+    let session = session(&root, db, common)?;
+    let text = run(&session, 1, Kind::Timeline { history: found.clone(), parts, domains: Vec::new() }, common)?;
+    let read = recon_ai::timeline::parse(&text, &found, &numbered);
+    println!("-- read as: {} milestones from {} titles sent", read.milestones.len(), numbered.len());
+    for m in &read.milestones {
+        println!("   {:<12} {}  [{}]  {} {}", history::date(m.day), m.title, m.parts.join(", "), &m.hash[..m.hash.len().min(8)], m.commit);
     }
     Ok(())
 }

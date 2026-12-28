@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::broker::{self, Turn};
 use crate::cards::{self, Cache};
 use crate::codex::{self, Client, Incoming};
+use crate::timeline;
 use crate::tools::{self, Call, Tools};
 
 /// How long one answer may take before it is given up on.
@@ -83,6 +84,10 @@ pub enum Kind {
     Start,
     /// The map's parts grouped into areas of responsibility.
     Domains,
+    /// How the project was built, from a history that has already been read
+    /// and boiled down, the parts it was read against, and the domains the
+    /// map is grouped into, if it is.
+    Timeline { history: std::sync::Arc<recon_core::history::History>, parts: Vec<cards::Part>, domains: Vec<cards::Domain> },
 }
 
 pub struct Ask {
@@ -134,6 +139,8 @@ pub enum Event {
     Start { ask: u64, found: cards::Suggested },
     /// What a `Domains` request came to. Follows `Done`.
     Domains { ask: u64, found: Vec<cards::Domain> },
+    /// What a `Timeline` request came to. Follows `Done`.
+    Timeline { ask: u64, found: timeline::Timeline },
     /// A request for a kept result only: there was none, and nothing was sent.
     Absent { ask: u64 },
     Failed { ask: u64, why: String },
@@ -344,6 +351,13 @@ impl Worker {
                 drop(store);
                 if let Some(text) = self.narrate(ask.id, "domains", prompt, ask.effort, ask.kept_only)? {
                     self.send(Event::Domains { ask: ask.id, found: cards::parse_domains(&text, &parts) });
+                }
+                Ok(())
+            }
+            Kind::Timeline { history, parts, domains } => {
+                let (prompt, numbered) = timeline::prompt(&self.repo, &history, &parts, &domains);
+                if let Some(text) = self.narrate(ask.id, "timeline", prompt, ask.effort, ask.kept_only)? {
+                    self.send(Event::Timeline { ask: ask.id, found: timeline::parse(&text, &history, &numbered) });
                 }
                 Ok(())
             }
@@ -634,6 +648,7 @@ impl Worker {
         // What the reply is read into, for the two requests that are read here.
         let mut spots: Vec<cards::Spot> = Vec::new();
         let mut parts: Vec<cards::Part> = Vec::new();
+        let mut numbered: Vec<(usize, usize)> = Vec::new();
         let (text, message, calls, show): (String, String, Vec<Call>, Vec<&str>) = match &ask.kind {
             Kind::Chat { question, looking_at } => {
                 let mut message = broker::header(looking_at);
@@ -715,6 +730,11 @@ impl Worker {
                     .join("\n");
                 (text, prompt, Vec::new(), Vec::new())
             }
+            Kind::Timeline { history, parts, domains } => {
+                let (prompt, found) = timeline::prompt(&self.repo, history, parts, domains);
+                numbered = found;
+                (timeline::stand_in(&self.repo, history, &numbered), prompt, Vec::new(), Vec::new())
+            }
         };
         let label = match &ask.kind {
             Kind::Chat { .. } => "chat",
@@ -723,6 +743,7 @@ impl Worker {
             Kind::Walk { .. } => "walk",
             Kind::Start => "start",
             Kind::Domains => "domains",
+            Kind::Timeline { .. } => "timeline",
         };
         let key = cards::fingerprint(label, "stand-in", &message);
         let kept = self.stood_in.get(&key).cloned().filter(|_| label != "chat");
@@ -732,6 +753,7 @@ impl Worker {
             match &ask.kind {
                 Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(text, &spots) }),
                 Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(text, &parts) }),
+                Kind::Timeline { history, .. } => self.send(Event::Timeline { ask: id, found: timeline::parse(text, history, &numbered) }),
                 _ => {}
             }
             return Ok(());
@@ -809,6 +831,7 @@ impl Worker {
             match &ask.kind {
                 Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(&written, &spots) }),
                 Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(&written, &parts) }),
+                Kind::Timeline { history, .. } => self.send(Event::Timeline { ask: id, found: timeline::parse(&written, history, &numbered) }),
                 _ => {}
             }
         }

@@ -36,6 +36,7 @@ use crate::scene::{Kind, Placed, SUB_SIZE, Scene, When, card, compact};
 use crate::script::{After, Script};
 use crate::settings::Choice;
 use crate::theme::*;
+use crate::timeline::{Found, Hit as TimeHit, Phase, Timeline};
 
 pub const MOTION: Duration = Duration::from_millis(400);
 const SETTLE_AFTER: Duration = Duration::from_millis(120);
@@ -184,6 +185,12 @@ pub struct MapView {
     /// The requests for "Start here" and for the domains that are still out.
     start_ask: Option<u64>,
     domains_ask: Option<u64>,
+    /// How the project was built, drawn over the map when it is asked for.
+    pub timeline: Timeline,
+    /// The request for the timeline that is still out.
+    timeline_ask: Option<u64>,
+    /// The parts of the map the history was read against.
+    timeline_parts: Vec<recon_ai::cards::Part>,
     /// For each item of the scene, the domain it belongs to, or `NO_DOMAIN`.
     domain_of: Vec<u8>,
     /// For each item, whether it carries its domain's mark: the parts
@@ -218,6 +225,7 @@ enum Press {
     Rail,
     Drawer,
     Chat,
+    Timeline,
     Chip(Chip),
 }
 
@@ -232,6 +240,8 @@ pub enum Chip {
     Paths,
     /// Narrate the path being read.
     Narrate,
+    /// Show how the project was built.
+    Timeline,
 }
 
 /// Something to click in the Settings panel.
@@ -393,6 +403,9 @@ impl MapView {
             quiet_ask: 1 << 40,
             start_ask: None,
             domains_ask: None,
+            timeline: Timeline::default(),
+            timeline_ask: None,
+            timeline_parts: Vec::new(),
             domain_of: Vec::new(),
             domain_mark: Vec::new(),
             domain_lit: None,
@@ -436,6 +449,9 @@ impl MapView {
         self.notes = crate::notes::Notes::default();
         self.card_asks.clear();
         (self.start_ask, self.domains_ask) = (None, None);
+        self.timeline = Timeline::default();
+        self.timeline_ask = None;
+        self.timeline_parts.clear();
         self.domain_of.clear();
         self.domain_lit = None;
         self.domain_mix = Tween::fixed(0.0);
@@ -450,6 +466,7 @@ impl MapView {
                 self.repo_name = engine.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
                 self.saved = Saved::load(&saved::path_for(&engine.db));
                 self.notes = crate::notes::Notes::load(&crate::notes::path_for(&engine.db));
+                self.timeline.kept = self.notes.timeline.clone();
                 // The conversation about this repository, as it was left.
                 if let Some(kept) = std::fs::read_to_string(engine.db.with_extension("chat.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
                     self.chat.restore(&kept);
@@ -495,6 +512,10 @@ impl MapView {
             cx.notify();
         }
         if self.stage() != Stage::Idle || self.drain_ai() {
+            cx.notify();
+        }
+        // Git is read on a thread of its own; how far it has got is drawn while it is.
+        if self.drain_history() || (self.timeline.is_open() && self.timeline.busy()) {
             cx.notify();
         }
         if self.save_at.is_some_and(|at| Instant::now() >= at) {
@@ -1125,7 +1146,26 @@ impl MapView {
         if self.chat.typing {
             return self.type_key(key, false);
         }
+        // The timeline is over the map while it is up: the keys are its own,
+        // but for the one that asks a question.
+        if self.timeline.is_open() {
+            match key {
+                "escape" | "t" => self.show_timeline(false),
+                "down" | "right" => self.timeline.step(true),
+                "up" | "left" => self.timeline.step(false),
+                "/" => {
+                    self.chat.set_open(true, self.now);
+                    self.chat.typing = true;
+                }
+                _ => return false,
+            }
+            return true;
+        }
         match key {
+            "t" if self.scene.is_some() => {
+                self.show_timeline(true);
+                return true;
+            }
             "/" => {
                 self.chat.set_open(true, self.now);
                 self.chat.typing = true;
@@ -1273,6 +1313,8 @@ impl MapView {
                 Some(Press::Chip(chip)) => Some(chip),
                 _ => None,
             };
+            let on_timeline = if over == Some(Press::Timeline) { pos } else { (-1.0, -1.0) };
+            self.timeline.point(on_timeline.0, on_timeline.1);
             let hover = if self.chat.point(pos.0, pos.1) || self.chat.hovered_cite().is_some() {
                 // A place an answer cites lights up on the map while the pointer is on it.
                 let cite = self.chat.hovered_cite().map(|(path, line)| (path.to_string(), line));
@@ -1315,6 +1357,11 @@ impl MapView {
                 Press::Chat => {
                     if let Some(hit) = self.chat.click(pos.0, pos.1) {
                         self.chat_hit(hit);
+                    }
+                }
+                Press::Timeline => {
+                    if let Some(hit) = self.timeline.click(pos.0, pos.1) {
+                        self.timeline_hit(hit);
                     }
                 }
                 Press::Chip(chip) => self.press_chip(chip),
@@ -1370,6 +1417,7 @@ impl MapView {
                 let rect = Rect { w: self.chat_rect().1, ..self.chat_rect().0 };
                 return self.chat.scroll_by(&rect, dy);
             }
+            Some(Press::Timeline) => return self.timeline.scroll_by(dy),
             Some(Press::Chip(_)) | None => {}
         }
         let zooming = event.modifiers.platform || event.modifiers.control;
@@ -1561,6 +1609,9 @@ impl MapView {
             Some(Press::Chat)
         } else if drawer.w > 1.0 && pos.0 >= drawer.x {
             Some(Press::Drawer)
+        } else if self.timeline.is_open() && self.timeline_rect().contains(pos.0, pos.1) {
+            // It is over the map, and over the buttons drawn on the map.
+            Some(Press::Timeline)
         } else if let Some((_, chip)) = self.chips.borrow().iter().find(|(r, _)| r.contains(pos.0, pos.1)) {
             Some(Press::Chip(*chip))
         } else if self.rail_rect().contains(pos.0, pos.1) && self.scene.is_some() {
@@ -1661,6 +1712,7 @@ impl MapView {
             Act::SuggestStart => self.suggest(true),
             Act::SuggestDomains => self.suggest(false),
             Act::Lead(i) => self.follow_lead(i),
+            Act::Timeline => self.show_timeline(!self.timeline.is_open()),
             Act::Domain(d) => self.choose_domain(if self.guide.domain == Some(d) { None } else { Some(d) }),
             Act::Part(d, p) => {
                 if let Some(path) = self.guide.domains.get(d).and_then(|dom| dom.parts.get(p)).cloned() {
@@ -1690,6 +1742,7 @@ impl MapView {
         self.guide.set_start(start);
         self.guide.set_domains(domains);
         self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
+        self.sync_timeline();
         self.domain_of.clear();
         if self.guide.domain.is_none() {
             self.domain_lit = None;
@@ -1733,7 +1786,163 @@ impl MapView {
         if self.domains_ask == Some(id) {
             self.domains_ask = None;
         }
+        if self.timeline_ask == Some(id) {
+            self.timeline_failed("The model did not write a timeline. What it said, if anything, is in the chat.".to_string());
+        }
         self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
+    }
+
+    // ---- the timeline --------------------------------------------------------------
+
+    /// Where the timeline is drawn: over the map, between the rail and
+    /// whatever is out on the right.
+    fn timeline_rect(&self) -> Rect {
+        Rect { x: self.view.0, y: self.view.1, w: self.view.2, h: self.view.3 }
+    }
+
+    /// Puts the timeline up or takes it down. Each time it is put up the
+    /// history is counted, which costs two short runs of git; whether more
+    /// is done is decided when the count is in.
+    pub fn show_timeline(&mut self, open: bool) {
+        if self.scene.is_none() {
+            return;
+        }
+        self.now = Instant::now();
+        self.timeline.set_open(open, self.now);
+        if open
+            && !self.timeline.busy()
+            && let Some(root) = self.engine.as_ref().map(|e| e.root.clone())
+        {
+            self.timeline.look(&root);
+        }
+        self.sync_timeline();
+    }
+
+    /// Says in the rail what there is of a timeline.
+    fn sync_timeline(&mut self) {
+        let said = match &self.timeline.kept {
+            Some(kept) => {
+                let count = kept.milestones.len();
+                format!("{count} milestone{} \u{b7} {}", if count == 1 { "" } else { "s" }, recon_core::history::span(kept.first, kept.last))
+            }
+            None => String::new(),
+        };
+        self.guide.set_timeline(said, self.timeline.is_open());
+    }
+
+    /// Takes what the thread reading git has come back with. True if there was anything.
+    fn drain_history(&mut self) -> bool {
+        let found = self.timeline.poll();
+        let any = !found.is_empty();
+        for found in found {
+            match found {
+                Found::Probe(Err(why)) | Found::History(Err(why)) => self.timeline.phase = Phase::Failed(why),
+                Found::Probe(Ok(None)) => {
+                    self.timeline.probe = None;
+                    self.timeline.phase = Phase::Absent;
+                }
+                Found::Probe(Ok(Some(probe))) => {
+                    let (head, commits) = (probe.head.clone(), probe.commits);
+                    self.timeline.probe = Some(probe);
+                    // What was read earlier is of a history that has since moved on.
+                    if self.timeline.history.as_ref().is_some_and(|h| h.head != head) {
+                        self.timeline.history = None;
+                    }
+                    // The model may still be writing from what was read before.
+                    self.timeline.phase = if self.timeline_ask.is_some() { Phase::Writing } else { Phase::Rest };
+                    if let Some(kept) = &self.timeline.kept {
+                        // A timeline is kept: all there is to say is how far behind it is.
+                        self.timeline.newer = (kept.head != head).then(|| commits.saturating_sub(kept.commits));
+                    } else if self.timeline.history.is_some() || self.timeline_ask.is_some() {
+                        // Read already in this launch: the model is asked again only if the reader says so.
+                    } else if commits > recon_core::history::LONG {
+                        // A long one is not read until the reader has seen how long it is.
+                        self.timeline.phase = Phase::Long;
+                    } else {
+                        self.read_history();
+                    }
+                }
+                Found::History(Ok(history)) => {
+                    self.timeline.history = Some(Arc::new(history));
+                    self.timeline.phase = Phase::Rest;
+                    self.write_timeline();
+                }
+            }
+        }
+        if any {
+            self.sync_timeline();
+        }
+        any
+    }
+
+    /// Has git read the history that was counted, against the parts of the map.
+    fn read_history(&mut self) {
+        let Some(root) = self.engine.as_ref().map(|e| e.root.clone()) else { return };
+        self.timeline_parts = self.reader().and_then(|r| recon_ai::timeline::parts(r).ok()).unwrap_or_default();
+        let areas = self.timeline_parts.iter().map(|p| p.path.clone()).collect();
+        self.timeline.read(&root, areas);
+    }
+
+    /// Asks the model to pick the milestones out of what git read: one
+    /// short message, with no code and no lookups.
+    fn write_timeline(&mut self) {
+        let Some(history) = self.timeline.history.clone() else { return };
+        if self.timeline_ask.is_some() {
+            return;
+        }
+        self.now = Instant::now();
+        if self.spent() {
+            self.timeline.again = false;
+            return;
+        }
+        let id = self.chat.requested("Timeline");
+        self.timeline_ask = Some(id);
+        self.timeline.phase = Phase::Writing;
+        let kind = AskKind::Timeline { history, parts: self.timeline_parts.clone(), domains: self.notes.domains.clone() };
+        self.send(Ask { id, kind, effort: None, allowance: self.chat.left(), kept_only: false });
+    }
+
+    /// The model was asked for the timeline and none came of it.
+    fn timeline_failed(&mut self, why: String) {
+        self.timeline_ask = None;
+        self.timeline.again = false;
+        self.timeline.phase = Phase::Failed(why);
+    }
+
+    /// Does what a click in the timeline asked for.
+    pub fn timeline_hit(&mut self, hit: TimeHit) {
+        self.now = Instant::now();
+        match hit {
+            TimeHit::Close => self.show_timeline(false),
+            TimeHit::Go => match self.timeline.phase.clone() {
+                Phase::Long => self.read_history(),
+                Phase::Rest | Phase::Failed(_) if self.timeline.history.is_some() => self.write_timeline(),
+                Phase::Failed(_) => {
+                    if let Some(root) = self.engine.as_ref().map(|e| e.root.clone()) {
+                        self.timeline.look(&root);
+                    }
+                }
+                _ => {}
+            },
+            TimeHit::Again => {
+                if self.timeline.busy() || self.timeline.probe.is_none() {
+                    return;
+                }
+                self.timeline.again = true;
+                if self.timeline.history.is_some() {
+                    self.write_timeline();
+                } else {
+                    self.read_history();
+                }
+            }
+            TimeHit::Milestone(n) => self.timeline.choose(if self.timeline.chosen == Some(n) { None } else { Some(n) }),
+            TimeHit::Part(milestone, part) => {
+                if let Some(path) = self.timeline.part(milestone, part) {
+                    self.show_timeline(false);
+                    self.show_part(&path, false);
+                }
+            }
+        }
     }
 
     /// Goes to one of the places "Start here" suggests: plays the first path
@@ -2409,6 +2618,7 @@ impl MapView {
             out.push(format!("flow: step {} of {}, playing={} | stops: {}", play.step + 1, play.steps(), play.auto, names.join(" > ")));
         }
         out.extend(self.drawer.describe());
+        out.extend(self.timeline.describe());
         out.extend(self.chat.describe());
         out.push(format!(
             "settings: {} | theme {:?}, {} now | motion {:?}, {} now | token limit {:?}",
@@ -2504,6 +2714,7 @@ impl MapView {
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.drawer.animating(now)
             || self.chat.animating(now)
+            || self.timeline.animating(now)
             || scripted
     }
 
@@ -2935,6 +3146,17 @@ impl MapView {
             window.paint_layer(|window| self.paint_flow(&cards, window, cx));
             window.paint_layer(|window| self.paint_chrome(window, cx));
         });
+        // The timeline, over the map while it is up.
+        if self.timeline.is_open() || self.timeline.animating(now) {
+            let r = self.timeline_rect();
+            let (scene, of, pen, repo) = (&self.scene, &self.domain_of, &self.pen, &self.repo_name);
+            let on_map = |path: &str| -> Option<Option<usize>> {
+                let item = scene.as_ref()?.file_item(path)?;
+                Some(of.get(item).filter(|&&d| d != NO_DOMAIN).map(|&d| d as usize))
+            };
+            let timeline = &mut self.timeline;
+            window.paint_layer(|window| timeline.paint(pen, &r, repo, now, &on_map, window, cx));
+        }
         // The rail and the drawer, either side of the map.
         let rail = self.rail_rect();
         let (state, busy) = self.state_text();
@@ -3089,10 +3311,17 @@ impl MapView {
                 self.ui_text(line, false, x, y + 46.0 + n as f32 * 18.0, 12.5, col(TEXT, 0.9), window, cx);
             }
         }
-        if !self.chat.is_open() && self.view.2 > 420.0 {
-            let (x, y) = (self.view.0 + self.view.2 - 62.0, self.view.1 + 14.0);
-            panel(window, x - 12.0, y - 7.0, 56.0, 30.0);
-            chip(Chip::Ask, "Ask", x + 5.0, y, window, cx);
+        if self.view.2 > 420.0 {
+            let y = self.view.1 + 14.0;
+            let mut right = self.view.0 + self.view.2 - 18.0;
+            if !self.chat.is_open() {
+                panel(window, right - 56.0, y - 7.0, 56.0, 30.0);
+                chip(Chip::Ask, "Ask", right - 39.0, y, window, cx);
+                right -= 64.0;
+            }
+            let w = self.ui_width(&"Timeline".into(), false, 11.5, window);
+            panel(window, right - w - 28.0, y - 7.0, w + 28.0, 30.0);
+            chip(Chip::Timeline, "Timeline", right - w - 14.0, y, window, cx);
         }
 
         let hint: SharedString = if self.drawer.walking() {
@@ -3100,7 +3329,7 @@ impl MapView {
         } else if playing.is_some() {
             "\u{2190} \u{2192} step  \u{b7}  space plays or pauses  \u{b7}  enter shows the code  \u{b7}  esc puts the path away".into()
         } else {
-            "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  c shows code  \u{b7}  / asks a question  \u{b7}  0 shows everything".into()
+            "Click a box to open it  \u{b7}  drag or scroll to move  \u{b7}  c shows code  \u{b7}  / asks a question  \u{b7}  t shows the timeline  \u{b7}  0 shows everything".into()
         };
         let hint_w = self.ui_width(&hint, false, 11.0, window);
         // The card for what the pointer is on has the bottom of the map when there is not room for both.
@@ -3478,6 +3707,9 @@ impl MapView {
                 if let Some((_, false)) = self.card_asks.remove(&id) {
                     return;
                 }
+                if self.timeline_ask == Some(id) {
+                    self.timeline_failed(why.clone());
+                }
                 self.chat.on_event(AiEvent::Failed { ask: id, why });
                 self.ask_ended(id);
             }
@@ -3607,6 +3839,33 @@ impl MapView {
                     }
                     continue;
                 }
+                AiEvent::Timeline { ask, found } => {
+                    if self.timeline_ask == Some(*ask) {
+                        self.timeline_ask = None;
+                        match self.timeline.history.clone() {
+                            Some(history) if !found.milestones.is_empty() => {
+                                let kept = crate::notes::Kept {
+                                    story: found.story.clone(),
+                                    milestones: found.milestones.clone(),
+                                    head: history.head.clone(),
+                                    commits: history.commits,
+                                    authors: history.authors,
+                                    first: history.first,
+                                    last: history.last,
+                                    bars: history.bars.clone(),
+                                    titles: found.titles,
+                                    shallow: history.shallow,
+                                };
+                                self.notes.timeline = Some(kept.clone());
+                                self.save_notes();
+                                self.timeline.wrote(kept);
+                            }
+                            _ => self.timeline_failed("Nothing in the model's reply could be tied to a commit. What it said is in the chat.".to_string()),
+                        }
+                        self.sync_timeline();
+                    }
+                    continue;
+                }
                 AiEvent::Absent { ask } => {
                     // What was kept about this item is about code that has changed since.
                     if let Some((key, _)) = self.card_asks.remove(ask)
@@ -3666,9 +3925,13 @@ impl MapView {
                         }
                     }
                 }
-                AiEvent::Failed { ask, .. } => {
+                AiEvent::Failed { ask, why } => {
                     if let Some((_, false)) = self.card_asks.remove(ask) {
                         continue;
+                    }
+                    // The timeline says why itself, where it was asked for.
+                    if self.timeline_ask == Some(*ask) {
+                        self.timeline_failed(why.clone());
                     }
                     if self.start_ask == Some(*ask) || self.domains_ask == Some(*ask) {
                         self.ask_ended(*ask);
@@ -3854,6 +4117,7 @@ impl MapView {
             Chip::Explain => self.explain(),
             Chip::Paths => self.paths_from_selected(),
             Chip::Narrate => self.narrate(),
+            Chip::Timeline => self.show_timeline(true),
         }
     }
 

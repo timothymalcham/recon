@@ -46,6 +46,8 @@ pub enum Act {
     Part(usize, usize),
     /// Start from the nth function found by name.
     Pick(usize),
+    /// Show how the project was built, or go back to the map.
+    Timeline,
 }
 
 enum Look {
@@ -105,6 +107,10 @@ pub struct Guide {
     /// The domain lit on the map.
     pub domain: Option<usize>,
     asking_domains: bool,
+    /// The timeline in a few words, if one has been written, and whether
+    /// it is what the window is showing.
+    timeline: String,
+    timeline_open: bool,
     /// What is typed in the box at the top, and whether it has the keyboard.
     pub find: crate::chat::Input,
     pub finding: bool,
@@ -215,6 +221,15 @@ impl Guide {
     pub fn set_asking(&mut self, start: bool, domains: bool) {
         if (self.asking_start, self.asking_domains) != (start, domains) {
             (self.asking_start, self.asking_domains) = (start, domains);
+            self.stale = true;
+        }
+    }
+
+    /// What the rail says of the timeline: a few words on the one that is
+    /// kept, or nothing, and whether it is up.
+    pub fn set_timeline(&mut self, kept: String, open: bool) {
+        if self.timeline != kept || self.timeline_open != open {
+            (self.timeline, self.timeline_open) = (kept, open);
             self.stale = true;
         }
     }
@@ -385,6 +400,14 @@ impl Guide {
                 }
                 push(24.0, Some(Act::SuggestStart), Look::All, "Suggest again".into(), "".into(), &mut y);
             }
+        }
+        y += 8.0;
+        // How it came to be: the history, read by git and told by the model.
+        push(30.0, None, Look::Section, "TIMELINE".into(), if self.timeline.is_empty() { "" } else { "from git" }.into(), &mut y);
+        push(26.0, Some(Act::Timeline), Look::Link, if self.timeline_open { "Back to the map" } else { "See how it was built" }.into(), "".into(), &mut y);
+        let said = if self.timeline.is_empty() { "Git is read on this machine. The model is asked once, with a few dozen commit titles. The answer is kept." } else { self.timeline.as_str() };
+        for line in pen.wrap(said, Face::Plain, 11.0, room - 4.0, window) {
+            push(16.0, None, Look::Body { indent: 2.0, faint: true }, line, "".into(), &mut y);
         }
         y += 8.0;
         // The domains: the model's grouping of the map, always marked as its own.
@@ -732,6 +755,9 @@ impl Guide {
         }
         if let Some(start) = &self.start {
             out.push(format!("  start here: {} | {}", start.about, start.leads.iter().map(|l| format!("{}{}", if l.spot.entry { "" } else { "part " }, l.spot.path)).collect::<Vec<_>>().join(" > ")));
+        }
+        if !self.timeline.is_empty() || self.timeline_open {
+            out.push(format!("  timeline: {}{}", if self.timeline_open { "open | " } else { "" }, self.timeline));
         }
         if !self.domains.is_empty() {
             let named: Vec<String> =
