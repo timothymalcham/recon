@@ -480,11 +480,13 @@ pub const CHANGE_TOKENS: usize = 1500;
 pub fn changes_prompt(repo: &str, since: &str, digest: &str) -> String {
     format!(
         "The repository {repo}. What follows is everything that differs from {since}, as an index of the code and git \
-describe it: each file with the functions and types that are new, changed or removed, what the changed lines call, and \
-where they leave the process.\n\n{digest}\n\
+describe it: the routes and programs from which changed code is reached, each with the calls that lead to the nearest \
+changed function, then each file with the functions and types that are new, changed or removed, what the changed lines \
+call, and where they leave the process.\n\n{digest}\n\
 A developer is coming back to this repository after time away. Reply with three to five plain sentences: first what the \
-change does taken as a whole, then the two or three places most worth reading to understand it, named as they are \
-written above, and anything that now reaches a database, the network, files or another program and did not before. Say \
+change does taken as a whole and which routes or programs now behave differently because of it, then the two or three \
+places most worth reading to understand it, named as they are written above, and anything that now reaches a database, \
+the network, files or another program and did not before. Say \
 only what the list above shows; where it does not show why something changed, do not guess. No lists, no headings.\n"
     )
 }

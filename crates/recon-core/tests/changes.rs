@@ -155,6 +155,67 @@ fn the_index_says_what_the_changed_lines_reach() {
     assert!(recon_core::query::approx_tokens(&digest) <= 400, "{digest}");
 }
 
+const ROUTES: &str = "from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get(\"/items\")
+def items():
+    return load()
+
+
+@app.get(\"/orders\")
+def orders():
+    return price(load())
+
+
+@app.get(\"/health\")
+def health():
+    return {\"ok\": True}
+
+
+def load():
+    return rows()
+
+
+def rows():
+    return []
+
+
+def price(found):
+    return len(found)
+";
+
+#[test]
+fn the_entry_points_that_run_a_change_are_named() {
+    let repo = build("affected", &[("requirements.txt", "fastapi\n"), ("app/__init__.py", ""), ("app/main.py", ROUTES)]);
+    repo.write("app/main.py", &ROUTES.replace("return []", "return [1]").replace("return len(found)", "return len(found) * 2"));
+    let store = repo.index();
+    let found = changes::compare(&repo.root, Some(&store), "HEAD").unwrap();
+    let said: Vec<String> = found.affected.iter().map(|a| a.line_of()).collect();
+    // Each by its nearest changed function: orders reaches rows as well, a call further on.
+    assert_eq!(said, ["GET /items: items > load > rows (changed)", "GET /orders: orders > price (changed)"], "health runs none of it");
+    assert_eq!(found.affected_said(), "2 of 3 routes");
+    // The way there is one that can be played: each step knows the line it was called on.
+    let items = &found.affected[0];
+    assert_eq!(items.hops.iter().map(|h| h.via_line).collect::<Vec<_>>(), [0, 8, 22]);
+    assert!(items.hops.iter().all(|h| h.sym.is_some() && h.path == "app/main.py"));
+    assert!(found.routes.is_empty(), "no route is itself new or different");
+    let text = changes::text(&found, 5);
+    assert!(text.contains("run the changed code: 2 of 3 routes\n  GET /orders: orders > price (changed)\n  GET /items"), "nearest first: {text}");
+
+    // A new function that nothing calls is run from nowhere.
+    repo.write("app/main.py", &format!("{ROUTES}\n\ndef spare():\n    return 0\n"));
+    let store = repo.index();
+    let found = changes::compare(&repo.root, Some(&store), "HEAD").unwrap();
+    assert!(found.affected.is_empty() && found.affected_said().is_empty(), "{:?}", found.affected);
+    assert!(!changes::text(&found, 5).contains("run the changed code"));
+
+    // Without an index there is nothing to walk.
+    assert!(changes::compare(&repo.root, None, "HEAD").unwrap().affected.is_empty());
+}
+
 #[test]
 fn a_visit_is_compared_with_what_it_kept() {
     let repo = build("visit", &[("shop.py", SHOP), ("till.py", "def ring():\n    return 5\n")]);

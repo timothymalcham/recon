@@ -48,6 +48,8 @@
 //! with the next thing, `changes:seen` marks all of it as seen and
 //! `changes:tell` asks the model what it comes to. `changed:<n>` opens the
 //! nth listed file and `changed:<n>.<m>` reads its mth function.
+//! `affected:<n>` plays the way from the nth listed entry point that runs
+//! the change to the code that changed.
 //!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
@@ -335,6 +337,13 @@ impl Script {
                         (Some(i), Some(m)) => view.act(crate::guide::Act::ChangedSym(i, m.saturating_sub(1))),
                         (Some(i), None) => view.act(crate::guide::Act::Changed(i)),
                         _ => eprintln!("script: no changed file {arg:?}"),
+                    }
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 500);
+                }
+                "affected" => {
+                    match view.affected_at(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)) {
+                        Some(i) => view.act(crate::guide::Act::Affected(i)),
+                        None => eprintln!("script: no entry point {arg:?} runs the change"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);
                 }

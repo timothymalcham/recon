@@ -417,6 +417,7 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
 }
 
 /// Where execution starts or a library is entered.
+#[derive(Clone)]
 pub struct EntryPoint {
     pub kind: crate::project::EntryKind,
     pub name: String,
@@ -463,6 +464,8 @@ pub struct Hop {
     pub prov: u8,
     /// The line in the hop before where this one is called; 0 for the start.
     pub via_line: u32,
+    /// The hop before does not call this one but renders it, as `<Form />` does.
+    pub rendered: bool,
 }
 
 /// A path through the call graph from a starting point to code that leaves
@@ -589,12 +592,12 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
             let (_, from, prov, via_line) = best[&node];
             let hop = if node < 0 {
                 let path: String = c.query_row("SELECT path FROM files WHERE id = ?1", [-node], |r| r.get(0))?;
-                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov, via_line }
+                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov, via_line, rendered: false }
             } else {
                 label.query_row([node], |r| {
                     let (owner, name): (String, String) = (r.get(0)?, r.get(1)?);
                     let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
-                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line })
+                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line, rendered: false })
                 })?
             };
             hops.push(hop);
@@ -603,6 +606,161 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         hops.reverse();
         let name_matched = hops.iter().filter(|h| h.prov >= Prov::Heuristic as u8).count();
         out.push(Flow { hops, boundaries, name_matched });
+    }
+    Ok(out)
+}
+
+/// An entry point and the cheapest way from it to one of a set of functions.
+#[derive(Clone)]
+pub struct Way {
+    pub entry: EntryPoint,
+    /// From where the entry point starts to the function reached.
+    pub hops: Vec<Hop>,
+    /// The function reached: the nearest of those asked about.
+    pub target: i64,
+    /// Hops that rest on a name match rather than a resolved call.
+    pub name_matched: usize,
+}
+
+/// The entry points from which any of `targets` is reached, each with its
+/// cheapest way there. `targets` are functions, methods or classes.
+///
+/// This is the walk of `flows` run backwards from all the targets at once,
+/// with the same steps at the same costs. It differs in two things. A walk
+/// forward stops where the code leaves the process, because that is where a
+/// flow ends; here a function that leaves the process is passed through,
+/// since what it calls afterwards still runs. And a component that is
+/// rendered counts as run by what renders it, which a flow does not follow.
+/// Libraries are not listed: a library is entered wherever its callers choose.
+pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap, HashSet};
+    const MAX_COST: u32 = 14;
+    const MAX_VISITED: usize = 40_000;
+    const GUESS_COST: u32 = 3;
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = &store.conn;
+    // Who calls a function: other functions, or the file-level code of a
+    // script, which is a negated file id. Test code is never entered.
+    let mut callers = c.prepare_cached(
+        "SELECT e.src_sym, MIN(e.prov), MIN(e.line), MIN(e.kind)
+         FROM edges e LEFT JOIN symbols s ON s.id = e.src_sym
+         JOIN files f ON f.id = COALESCE(s.file_id, -e.src_sym)
+         WHERE e.dst_sym = ?1 AND e.kind IN (1, 2, 4) AND (s.id IS NULL OR s.kind IN (2, 3)) AND f.flags & 2 = 0
+         GROUP BY e.src_sym",
+    )?;
+    // A method is reached from its class when a walk starts at the class,
+    // and a class from the classes that extend it.
+    let mut owner = c.prepare_cached(
+        "SELECT k.id, s.start_line FROM symbols s JOIN symbols k ON k.id = s.parent_id JOIN files f ON f.id = k.file_id
+         WHERE s.id = ?1 AND s.kind = 3 AND k.kind = 8 AND f.flags & 2 = 0",
+    )?;
+    let mut extenders = c.prepare_cached(
+        "SELECT e.src_sym, MIN(e.prov), MIN(e.line)
+         FROM edges e JOIN symbols s ON s.id = e.src_sym JOIN files f ON f.id = s.file_id
+         WHERE e.dst_sym = ?1 AND e.kind = 5 AND s.kind = 8 AND f.flags & 2 = 0
+         GROUP BY e.src_sym",
+    )?;
+    let mut kind_of = c.prepare_cached("SELECT kind FROM symbols WHERE id = ?1")?;
+
+    /// The cheapest way known from a node to a target.
+    #[derive(Clone, Copy)]
+    struct Best {
+        cost: u32,
+        /// The next node on the way there.
+        next: Option<i64>,
+        /// How the step to it was derived, and on which line.
+        prov: u8,
+        line: u32,
+        target: i64,
+        /// The step is a render and not a call.
+        rendered: bool,
+    }
+    let mut best: HashMap<i64, Best> = HashMap::new();
+    let mut classes: HashSet<i64> = HashSet::new();
+    let mut heap = BinaryHeap::new();
+    for &target in targets {
+        let Ok(kind) = kind_of.query_row([target], |r| r.get::<_, u8>(0)) else { continue };
+        if kind == SymKind::Class as u8 {
+            classes.insert(target);
+        } else if kind != SymKind::Function as u8 && kind != SymKind::Method as u8 {
+            continue;
+        }
+        best.insert(target, Best { cost: 0, next: None, prov: 0, line: 0, target, rendered: false });
+        heap.push(Reverse((0u32, target)));
+    }
+    let mut visited = 0;
+    while let Some(Reverse((cost, node))) = heap.pop() {
+        if best.get(&node).is_some_and(|b| b.cost < cost) {
+            continue;
+        }
+        visited += 1;
+        if cost >= MAX_COST || visited >= MAX_VISITED {
+            continue;
+        }
+        let target = best[&node].target;
+        // (the node a step back, how that step was derived, its line, whether it is a class, what it costs, whether it renders)
+        let mut back: Vec<(i64, u8, u32, bool, u32, bool)> = Vec::new();
+        if classes.contains(&node) {
+            // A step up to a base class costs one more going forward.
+            for row in extenders.query_map([node], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u8>(1)?, r.get::<_, u32>(2)?)))? {
+                let (src, prov, line) = row?;
+                back.push((src, prov, line, true, if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 } + 1, false));
+            }
+        } else if node > 0 {
+            for row in callers.query_map([node], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u8>(1)?, r.get::<_, u32>(2)?, r.get::<_, u8>(3)?)))? {
+                let (src, prov, line, kind) = row?;
+                back.push((src, prov, line, false, if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 }, kind == RefKind::Jsx as u8));
+            }
+            if let Ok((class, line)) = owner.query_row([node], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))) {
+                back.push((class, Prov::SelfType as u8, line, true, 1, false));
+            }
+        }
+        for (src, prov, line, class, step, rendered) in back {
+            let total = cost + step;
+            let slot = best.entry(src).or_insert(Best { cost: u32::MAX, next: None, prov: 0, line: 0, target, rendered: false });
+            if total < slot.cost {
+                *slot = Best { cost: total, next: Some(node), prov, line, target, rendered };
+                if class {
+                    classes.insert(src);
+                }
+                heap.push(Reverse((total, src)));
+            }
+        }
+    }
+
+    let mut label = c.prepare_cached(
+        "SELECT COALESCE(p.name, ''), s.name, f.path, s.start_line
+         FROM symbols s JOIN files f ON f.id = s.file_id LEFT JOIN symbols p ON p.id = s.parent_id WHERE s.id = ?1",
+    )?;
+    let mut out = Vec::new();
+    for entry in entries(store)? {
+        if entry.kind == crate::project::EntryKind::Library {
+            continue;
+        }
+        let start = entry.sym.unwrap_or(-entry.file);
+        let Some(target) = best.get(&start).map(|b| b.target) else { continue };
+        let mut hops = Vec::new();
+        let (mut cur, mut prov, mut via_line, mut rendered) = (Some(start), 0u8, 0u32, false);
+        while let Some(node) = cur {
+            let hop = if node < 0 {
+                Hop { sym: None, name: "(file scope)".into(), path: entry.path.clone(), line: 1, prov, via_line, rendered }
+            } else {
+                label.query_row([node], |r| {
+                    let (owner, name): (String, String) = (r.get(0)?, r.get(1)?);
+                    let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
+                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line, rendered })
+                })?
+            };
+            hops.push(hop);
+            let step = best[&node];
+            (cur, prov, via_line, rendered) = (step.next, step.prov, step.line, step.rendered);
+        }
+        let name_matched = hops.iter().filter(|h| h.prov >= Prov::Heuristic as u8).count();
+        out.push(Way { entry, hops, target, name_matched });
     }
     Ok(out)
 }
