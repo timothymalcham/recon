@@ -8,6 +8,7 @@ pub mod broker;
 pub mod cards;
 pub mod codex;
 pub mod session;
+pub mod timeline;
 pub mod tools;
 
 pub use broker::Turn;

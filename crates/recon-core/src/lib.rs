@@ -2,6 +2,7 @@
 
 pub mod atlas;
 pub mod changes;
+pub mod history;
 pub mod index;
 pub mod lang;
 pub mod model;

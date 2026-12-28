@@ -448,7 +448,7 @@ impl Chat {
                 return Some(at);
             }
             // These are for the window, which reads them before passing the rest on.
-            Event::Start { .. } | Event::Domains { .. } | Event::Absent { .. } => {}
+            Event::Start { .. } | Event::Domains { .. } | Event::Timeline { .. } | Event::Absent { .. } => {}
             Event::Failed { ask, why } => {
                 if let Some(m) = self.msg(ask) {
                     m.text = why;

@@ -277,6 +277,13 @@ impl Part {
 /// holds. When that makes more than `most`, the smallest are let go. Test
 /// code and scraps (under a three-hundredth of the code) are left out.
 pub fn parts(store: &Store, most: usize) -> Result<Vec<Part>> {
+    parts_of(store, most, true)
+}
+
+/// As [`parts`]. With `inside_packages` false a package is never replaced
+/// by what it holds, however much of the code it is: the parts are then the
+/// units a project is built in, which is what its history is told by.
+pub fn parts_of(store: &Store, most: usize, inside_packages: bool) -> Result<Vec<Part>> {
     let atlas = Atlas::load(store)?;
     let node = |n: u32| &atlas.nodes[n as usize];
     let live = |n: u32| !node(n).tests;
@@ -299,7 +306,8 @@ pub fn parts(store: &Store, most: usize) -> Result<Vec<Part>> {
             let most_of_it = node(n).loc * 10 >= total * 4 && !boxes.is_empty();
             most_of_it || boxes.get(1).is_some_and(|&second| second * 10 >= node(n).loc)
         };
-        let pick = chosen.iter().copied().filter(|&n| node(n).kind != NodeKind::File && node(n).loc * 10 >= total && divided(n)).max_by_key(|&n| (node(n).loc, std::cmp::Reverse(n)));
+        let whole = |n: u32| !inside_packages && matches!(node(n).kind, NodeKind::Package(_));
+        let pick = chosen.iter().copied().filter(|&n| node(n).kind != NodeKind::File && !whole(n) && node(n).loc * 10 >= total && divided(n)).max_by_key(|&n| (node(n).loc, std::cmp::Reverse(n)));
         let Some(n) = pick else { break };
         chosen.retain(|&c| c != n);
         chosen.extend(node(n).children.iter().copied().filter(|&c| live(c)));
@@ -641,6 +649,14 @@ impl Cache {
         let _ = self.save();
     }
 
+    /// Lets go of a result that turned out to be of no use, so that asking
+    /// again asks the model again.
+    pub fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            let _ = self.save();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -730,8 +746,12 @@ mod tests {
         assert!(cache.is_empty());
         cache.model = "m1".into();
         cache.put("k".into(), "text".into());
-        let again = Cache::open(&path);
+        let mut again = Cache::open(&path);
         assert_eq!((again.get("k"), again.model.as_str(), again.len()), (Some("text"), "m1", 1));
+        // What is let go of is gone from the file too.
+        again.remove("k");
+        again.remove("never there");
+        assert!(Cache::open(&path).is_empty());
         let _ = std::fs::remove_file(&path);
     }
 }

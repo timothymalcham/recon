@@ -175,6 +175,15 @@ enum Cmd {
         #[command(flatten)]
         model: ModelArgs,
     },
+    /// Have the model write the timeline of how the project was built, from
+    /// its git history. The history is read and sampled here: the model
+    /// gets one message of capped size, however long the history is. `--dry`
+    /// prints that message and sends nothing.
+    Timeline {
+        path: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
     /// Have the model narrate one of the paths from an entry point or function.
     Narrate {
         path: PathBuf,
@@ -352,6 +361,7 @@ fn main() -> Result<()> {
         Cmd::Walk { path, what, from, model } => ask::walk(&path, &db_for(&cli.db, &path), &what, from, &model.common())?,
         Cmd::Start { path, model } => ask::start(&path, &db_for(&cli.db, &path), &model.common())?,
         Cmd::Domains { path, model } => ask::domains(&path, &db_for(&cli.db, &path), &model.common())?,
+        Cmd::Timeline { path, model } => ask::timeline(&path, &db_for(&cli.db, &path), &model.common())?,
         Cmd::Narrate { path, start, which, model } => ask::narrate(&path, &db_for(&cli.db, &path), &start, which, &model.common())?,
         Cmd::Entries { path } => {
             let store = Store::open(&db_for(&cli.db, &path))?;
