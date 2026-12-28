@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::broker::{self, Turn};
 use crate::cards::{self, Cache};
 use crate::codex::{self, Client, Incoming};
+use crate::timeline;
 use crate::tools::{self, Call, Tools};
 
 /// How long one answer may take before it is given up on.
@@ -83,6 +84,10 @@ pub enum Kind {
     Start,
     /// The map's parts grouped into areas of responsibility.
     Domains,
+    /// How the project was built, from a history that has already been read
+    /// and boiled down, the parts it was read against, and the domains the
+    /// map is grouped into, if it is.
+    Timeline { history: std::sync::Arc<recon_core::history::History>, parts: Vec<cards::Part>, domains: Vec<cards::Domain> },
     /// What a change comes to. `since` says what it is compared with, and
     /// `digest` is the change as the index and git describe it.
     Changes { since: String, digest: String },
@@ -137,6 +142,8 @@ pub enum Event {
     Start { ask: u64, found: cards::Suggested },
     /// What a `Domains` request came to. Follows `Done`.
     Domains { ask: u64, found: Vec<cards::Domain> },
+    /// What a `Timeline` request came to. Follows `Done`.
+    Timeline { ask: u64, found: timeline::Timeline },
     /// A request for a kept result only: there was none, and nothing was sent.
     Absent { ask: u64 },
     Failed { ask: u64, why: String },
@@ -354,6 +361,19 @@ impl Worker {
                 }
                 Ok(())
             }
+            Kind::Timeline { history, parts, domains } => {
+                let (prompt, numbered) = timeline::prompt(&self.repo, &history, &parts, &domains);
+                if let Some(text) = self.narrate(ask.id, "timeline", prompt.clone(), ask.effort, ask.kept_only)? {
+                    let found = timeline::parse(&text, &history, &numbered);
+                    // A reply nothing could be read from is not kept: asked
+                    // again, the model is asked again and not the cache.
+                    if found.milestones.is_empty() {
+                        self.let_go("timeline", &prompt);
+                    }
+                    self.send(Event::Timeline { ask: ask.id, found });
+                }
+                Ok(())
+            }
         }
     }
 
@@ -488,7 +508,9 @@ impl Worker {
             self.send(Event::Absent { ask });
             return Ok(None);
         }
-        self.tools.begin(0)?;
+        // No lookups are given, so the index need not be there: a timeline
+        // can be written for a folder that has not been indexed.
+        self.tools.begin_without_lookups();
         let thread = self.start_thread(broker::NARRATOR, "", false)?;
         let key = cards::fingerprint(kind, &self.model, &prompt);
         if let Some(text) = self.cache.get(&key) {
@@ -506,6 +528,14 @@ impl Worker {
         let whole = (!answer.stopped && !answer.text.trim().is_empty()).then(|| answer.text.clone());
         self.send(Event::Done { ask, text: answer.text, sent: sent(answer.requests), from_cache: false, stopped: answer.stopped });
         Ok(whole)
+    }
+
+    /// Lets go of what was kept for a message, under whichever model it
+    /// may have been kept.
+    fn let_go(&mut self, kind: &str, prompt: &str) {
+        for model in [self.options.model.clone().unwrap_or_default(), self.model.clone(), self.cache.model.clone()] {
+            self.cache.remove(&cards::fingerprint(kind, &model, prompt));
+        }
     }
 
     /// Runs one turn to its end, answering tool calls and passing on what
@@ -641,6 +671,7 @@ impl Worker {
         // What the reply is read into, for the two requests that are read here.
         let mut spots: Vec<cards::Spot> = Vec::new();
         let mut parts: Vec<cards::Part> = Vec::new();
+        let mut numbered: Vec<(usize, usize)> = Vec::new();
         let (text, message, calls, show): (String, String, Vec<Call>, Vec<&str>) = match &ask.kind {
             Kind::Chat { question, looking_at } => {
                 let mut message = broker::header(looking_at);
@@ -722,6 +753,11 @@ impl Worker {
                     .join("\n");
                 (text, prompt, Vec::new(), Vec::new())
             }
+            Kind::Timeline { history, parts, domains } => {
+                let (prompt, found) = timeline::prompt(&self.repo, history, parts, domains);
+                numbered = found;
+                (timeline::stand_in(&self.repo, history, &numbered), prompt, Vec::new(), Vec::new())
+            }
             Kind::Changes { since, digest } => (
                 format!("What the change since {since} does taken as a whole, the places most worth reading to understand it, and what it newly reaches outside the process, in the few sentences this stand-in would write."),
                 cards::changes_prompt(&self.repo, since, digest),
@@ -736,6 +772,7 @@ impl Worker {
             Kind::Walk { .. } => "walk",
             Kind::Start => "start",
             Kind::Domains => "domains",
+            Kind::Timeline { .. } => "timeline",
             Kind::Changes { .. } => "changes",
         };
         let key = cards::fingerprint(label, "stand-in", &message);
@@ -746,6 +783,7 @@ impl Worker {
             match &ask.kind {
                 Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(text, &spots) }),
                 Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(text, &parts) }),
+                Kind::Timeline { history, .. } => self.send(Event::Timeline { ask: id, found: timeline::parse(text, history, &numbered) }),
                 _ => {}
             }
             return Ok(());
@@ -823,6 +861,7 @@ impl Worker {
             match &ask.kind {
                 Kind::Start => self.send(Event::Start { ask: id, found: cards::parse_start(&written, &spots) }),
                 Kind::Domains => self.send(Event::Domains { ask: id, found: cards::parse_domains(&written, &parts) }),
+                Kind::Timeline { history, .. } => self.send(Event::Timeline { ask: id, found: timeline::parse(&written, history, &numbered) }),
                 _ => {}
             }
         }

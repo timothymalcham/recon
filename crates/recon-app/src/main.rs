@@ -20,6 +20,7 @@ mod notes;
 mod settings;
 mod syntax;
 mod theme;
+mod timeline;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

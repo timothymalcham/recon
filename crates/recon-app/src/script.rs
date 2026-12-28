@@ -36,6 +36,13 @@
 //! ask for them, `lead:<n>` follows the nth place "Start here" suggests and
 //! `domain:<n>` lights the nth domain on the map (`domain:0` puts it away).
 //!
+//! For the timeline: `timeline` puts it up or takes it down, `timeline:go`
+//! presses whatever button is waiting (to read a long history, or to have
+//! the model write), `timeline:again` asks for it to be brought up to date,
+//! `waittimeline` waits until git has been read and the model has written,
+//! `milestone:<n>` picks the nth milestone and `timepart:<m>,<p>` goes to
+//! the pth part of the mth.
+//!
 //! For what changed: `changes` waits for the comparison, `changes:light`
 //! lights it on the map or puts the light away, `changes:since` compares
 //! with the next thing, `changes:seen` marks all of it as seen and
@@ -270,6 +277,30 @@ impl Script {
                 }
                 "paths" => {
                     view.paths_from_selected();
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "timeline" => {
+                    match arg {
+                        "go" => view.timeline_hit(crate::timeline::Hit::Go),
+                        "again" => view.timeline_hit(crate::timeline::Hit::Again),
+                        _ => view.show_timeline(!view.timeline.is_open()),
+                    }
+                    self.wait_until = pause(400);
+                }
+                "waittimeline" => {
+                    if view.timeline.busy() || !view.chat.settled() {
+                        return None;
+                    }
+                    self.wait_until = pause(300);
+                }
+                "milestone" => {
+                    view.timeline_hit(crate::timeline::Hit::Milestone(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)));
+                    self.wait_until = pause(200);
+                }
+                "timepart" => {
+                    let (m, p) = arg.split_once(',').unwrap_or((arg, "1"));
+                    let at = |n: &str| n.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
+                    view.timeline_hit(crate::timeline::Hit::Part(at(m), at(p)));
                     self.wait_until = pause(MOTION.as_millis() as u64 + 400);
                 }
                 "suggest" => {
