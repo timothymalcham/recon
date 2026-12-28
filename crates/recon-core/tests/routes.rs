@@ -603,6 +603,90 @@ export function OrderList() {
 }
 
 #[test]
+fn a_path_goes_through_a_name_that_holds_a_component() {
+    let repo = build(
+        "held",
+        &[
+            ("web/package.json", r#"{ "name": "web", "dependencies": { "next": "15.0.0" } }"#),
+            (
+                "web/app/orders/page.tsx",
+                r#"import dynamic from "next/dynamic";
+import { Memo } from "../../parts/Memo";
+import { Row } from "../../parts/Row";
+
+const Lazy = dynamic(() => import("../../parts/Chart"));
+const Named = dynamic(() => import("../../parts/charts").then((m) => m.Pie), { ssr: false });
+
+export default function Page() {
+  return (
+    <main>
+      <Lazy />
+      <Named />
+      <Row />
+      <Memo />
+    </main>
+  );
+}
+"#,
+            ),
+            (
+                "web/app/plain/page.tsx",
+                "import { settings } from \"../../parts/settings\";\n\nexport default function Page() {\n  return <p>{settings.read()}</p>;\n}\n",
+            ),
+            ("web/parts/Chart.tsx", "export default function Chart() {\n  fetch(\"https://chart.example.com\");\n  return null;\n}\n"),
+            (
+                "web/parts/charts.tsx",
+                "export function Bar() {\n  return null;\n}\n\nexport function Pie() {\n  fetch(\"https://pie.example.com\");\n  return null;\n}\n",
+            ),
+            (
+                "web/parts/Row.tsx",
+                r#"import { forwardRef } from "react";
+
+export const Row = forwardRef<HTMLDivElement, {}>((props, ref) => {
+  fetch("https://row.example.com");
+  return <div ref={ref} />;
+});
+"#,
+            ),
+            // What is wrapped is imported, so the name stays a variable.
+            ("web/parts/Memo.tsx", "import { memo } from \"react\";\nimport { Table } from \"./Table\";\n\nexport const Memo = memo(Table);\n"),
+            ("web/parts/Table.tsx", "export function Table() {\n  fetch(\"https://table.example.com\");\n  return null;\n}\n"),
+            // What is wrapped is written above, under a cast: the name is a function.
+            (
+                "web/parts/Cast.tsx",
+                "import { forwardRef } from \"react\";\n\nfunction Inner() {\n  return null;\n}\n\nexport const Cast = forwardRef(Inner) as typeof Inner;\n",
+            ),
+            ("web/parts/make.ts", "export function make(load: () => unknown) {\n  return { read: () => load() };\n}\n"),
+            (
+                "web/parts/settings.ts",
+                "import { make } from \"./make\";\n\nexport const settings = make(() => fetch(\"https://settings.example.com\"));\n",
+            ),
+        ],
+    );
+    let paths = |route: &str| -> Vec<String> {
+        let entry = query::entries(&repo.store).unwrap().into_iter().find(|e| e.name == route).unwrap();
+        let mut found: Vec<String> = query::flows(&repo.store, query::Start::Function(entry.sym.unwrap()), 8)
+            .unwrap()
+            .iter()
+            .map(|f| f.hops.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(" > "))
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(paths("/orders"), ["Page > Lazy > Chart", "Page > Memo > Table", "Page > Named > Pie", "Page > Row"]);
+    // Calling a member of a value is not calling the value: what `settings`
+    // was set up with is not known to run when `read` does.
+    assert!(paths("/plain").is_empty(), "{:?}", paths("/plain"));
+    let kind = |name: &str| repo.store.conn.query_row("SELECT kind FROM symbols WHERE name = ?1", [name], |r| r.get::<_, u8>(0)).unwrap();
+    assert_eq!((kind("Cast"), kind("Memo"), kind("Lazy")), (2, 12, 12));
+    assert!(repo.calls("Cast", "Inner") && repo.calls("Memo", "Table") && repo.calls("Named", "Pie") && !repo.calls("Named", "Bar"));
+    // Back from the component to the route that renders the name that holds it.
+    let table: i64 = repo.store.conn.query_row("SELECT id FROM symbols WHERE name = 'Table'", [], |r| r.get(0)).unwrap();
+    let ways = query::ways_to(&repo.store, &[table]).unwrap();
+    assert_eq!(ways.iter().map(|w| format!("{}: {}", w.entry.name, w.hops.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(" > "))).collect::<Vec<_>>(), ["/orders: Page > Memo > Table"]);
+}
+
+#[test]
 fn routes_follow_an_edit() {
     let api = |path: &str| format!("from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get(\"{path}\")\ndef a():\n    return 1\n");
     let repo = build("edit", &[("api.py", &api("/a"))]);

@@ -580,7 +580,8 @@ fn annotate(store: &Store, changes: &mut Changes) -> Result<()> {
     let mut callees = c.prepare_cached(
         "SELECT d.name, COALESCE(p.name, ''), e.line FROM edges e JOIN symbols d ON d.id = e.dst_sym
          LEFT JOIN symbols p ON p.id = d.parent_id
-         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND e.prov < 4 ORDER BY e.line",
+         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND (d.kind IN (2, 3) OR (d.kind = 12 AND e.kind IN (1, 4))) AND e.prov < 4
+         ORDER BY e.line",
     )?;
     let mut new_syms: HashSet<i64> = HashSet::new();
     for file in changes.files.iter_mut().filter(|f| f.code && f.status != Status::Removed) {
@@ -625,7 +626,7 @@ fn annotate(store: &Store, changes: &mut Changes) -> Result<()> {
     // and class that is new or different, through whatever calls it.
     let mut status_of: HashMap<i64, (Status, &str)> = HashMap::new();
     for s in changes.files.iter().flat_map(|f| &f.syms) {
-        if let Some(id) = s.sym.filter(|_| matches!(s.kind, SymKind::Function | SymKind::Method | SymKind::Class)) {
+        if let Some(id) = s.sym.filter(|_| matches!(s.kind, SymKind::Function | SymKind::Method | SymKind::Class | SymKind::Variable)) {
             status_of.insert(id, (s.status, s.name.as_str()));
         }
     }

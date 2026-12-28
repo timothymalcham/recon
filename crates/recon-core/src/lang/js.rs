@@ -256,7 +256,17 @@ impl Visitor for JsV {
                     }
                     "import" => {
                         if let Some(spec) = string_arg(cx, n) {
-                            cx.add_import(&spec, "", "", 0, n);
+                            match loaded(cx, n) {
+                                // `dynamic(() => import("./Form"))`: what is
+                                // loaded is run by whatever renders the result,
+                                // so the code around the loader calls it.
+                                Some(member) => {
+                                    let alias = format!("import@{}", n.start_position().row + 1);
+                                    cx.add_import(&spec, "*", &alias, 0, n);
+                                    cx.add_ref(RefKind::Call, member, &alias, n);
+                                }
+                                None => cx.add_import(&spec, "", "", 0, n),
+                            }
                         }
                     }
                     "member_expression" => {
@@ -584,6 +594,54 @@ fn member_qual<'a>(cx: &Ctx<'a>, obj: Node) -> &'a str {
     }
 }
 
+/// What a loader takes from the module it loads: `() => import("./a")` takes
+/// the default export, and `() => import("./a").then((m) => m.Form)` takes
+/// `Form`. None for an `import()` that is not the whole of a loader, since
+/// what the code around it does with the module is not known.
+fn loaded<'a>(cx: &Ctx<'a>, import: Node) -> Option<&'a str> {
+    let is_body = |n: Node| n.parent().is_some_and(|p| p.kind() == "arrow_function" && p.child_by_field_name("body") == Some(n));
+    if is_body(import) {
+        return Some("default");
+    }
+    // `import("./a").then((m) => m.Form)`, or `({ default: m.Form })`.
+    let then = import.parent().filter(|p| p.kind() == "member_expression" && cx.field_text(*p, "property") == "then")?;
+    let call = then.parent().filter(|c| c.kind() == "call_expression" && is_body(*c))?;
+    let picker = call.child_by_field_name("arguments")?.named_child(0).filter(|f| f.kind() == "arrow_function")?;
+    let mut body = picker.child_by_field_name("body")?;
+    if body.kind() == "parenthesized_expression" {
+        body = body.named_child(0)?;
+    }
+    if body.kind() == "object" {
+        let mut c = body.walk();
+        body = body
+            .named_children(&mut c)
+            .find(|pair| pair.kind() == "pair" && cx.field_text(*pair, "key") == "default")
+            .and_then(|pair| pair.child_by_field_name("value"))?;
+    }
+    (body.kind() == "member_expression" && body.child_by_field_name("object").is_some_and(|o| o.kind() == "identifier"))
+        .then(|| cx.field_text(body, "property"))
+        .filter(|name| !name.is_empty())
+}
+
+/// The expression inside a cast or brackets: `forwardRef(Inner) as Shape`.
+fn uncast(mut n: Node) -> Node {
+    while matches!(n.kind(), "as_expression" | "satisfies_expression" | "parenthesized_expression" | "non_null_expression") {
+        match n.named_child(0) {
+            Some(inner) => n = inner,
+            None => break,
+        }
+    }
+    n
+}
+
+/// A function that takes a component and gives one back, by its name:
+/// `forwardRef`, `memo`, `observer`, and anything called `withSomething`.
+fn wraps_component(callee: &str) -> bool {
+    let last = callee.rsplit('.').next().unwrap_or(callee);
+    let last = last.split('<').next().unwrap_or(last);
+    matches!(last, "forwardRef" | "memo" | "observer") || last.strip_prefix("with").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 fn string_arg(cx: &Ctx, call: Node) -> Option<String> {
     let args = call.child_by_field_name("arguments")?;
     let first = args.named_child(0)?;
@@ -679,7 +737,8 @@ fn declarator(cx: &mut Ctx, n: Node) {
     let name = cx.text(name_node).to_string();
     let flags = export_flags(cx, n);
     let doc = doc_before(cx, n);
-    match value.filter(|v| is_fn(v.kind())) {
+    let bare = value.map(uncast);
+    match bare.filter(|v| is_fn(v.kind())) {
         Some(f) => {
             let stmt = statement_of(n);
             let end = f.child_by_field_name("body").map(|b| b.start_byte()).unwrap_or(f.end_byte());
@@ -693,13 +752,13 @@ fn declarator(cx: &mut Ctx, n: Node) {
             // traced(_save, "save")`, is still a function, and it calls what
             // it wraps. Only a function this file has already defined counts,
             // so that `const app = create(config)` stays a variable.
-            let wrapped = value
-                .filter(|v| v.kind() == "call_expression")
+            let call = bare.filter(|v| v.kind() == "call_expression");
+            let passed = call
                 .and_then(|v| v.child_by_field_name("arguments"))
                 .and_then(|args| args.named_child(0))
                 .filter(|first| first.kind() == "identifier")
-                .map(|first| cx.text(first))
-                .filter(|inner| cx.out.syms.iter().any(|s| s.kind == SymKind::Function && s.name == *inner));
+                .map(|first| cx.text(first));
+            let wrapped = passed.filter(|inner| cx.out.syms.iter().any(|s| s.kind == SymKind::Function && s.name == *inner));
             if let Some(inner) = wrapped {
                 cx.add_sym(n, SymKind::Function, &name, collapse(cx.text(stmt), super::SIG_CAP), doc, flags, true);
                 cx.add_ref(RefKind::Call, inner, "", n);
@@ -708,6 +767,13 @@ fn declarator(cx: &mut Ctx, n: Node) {
             let raw = cx.text(stmt).split('=').next().unwrap_or("");
             let idx = cx.add_sym(n, SymKind::Variable, &name, collapse(raw, 100), doc, flags, true);
             cx.out.syms[idx as usize].extra = holds(cx, n, value).to_string();
+            // `memo(Table)` where `Table` is imported, or is written further
+            // down: the name stays a variable, and rendering it runs `Table`.
+            if let (Some(inner), Some(call)) = (passed, call)
+                && wraps_component(cx.field_text(call, "function"))
+            {
+                cx.add_ref(RefKind::Call, inner, "", n);
+            }
         }
     }
 }

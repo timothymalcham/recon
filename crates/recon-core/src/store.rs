@@ -20,7 +20,7 @@ use crate::pack;
 /// SQLite's page cache, as it takes it: negative means kilobytes.
 const CACHE_KB: i64 = -32_000;
 
-pub const SCHEMA_VERSION: &str = "8";
+pub const SCHEMA_VERSION: &str = "9";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;

@@ -78,7 +78,7 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 8; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8). Version 8 changed no table: more files count as test code (Phase 11):
+As built (schema version 9; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8). Version 8 changed no table: more files count as test code (Phase 11). Version 9 changed no table: a lazy import and a component wrapper record what they lead to (Phase 12):
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
@@ -748,6 +748,24 @@ Not done:
 - `test.py`, `test.rs` and names ending in `_tests` are not taken for tests, because each has shipping code under it somewhere (Django's `test` command, Zed's `run_tests.rs`). Zed has some 35 files of tests named that way.
 - The prompt that narrates a path still calls it a call path and does not mark a rendered step; the lines it shows do.
 - 94 of cal.com's routes still have no path.
+
+**Phase 12. A name that holds a component.** **Built, and checked by tests, by rebuilding and verifying seven indexes, and by script in the app on one route. No model was called.** After Phase 11, cal.com still rendered 204 things the index calls variables, through about 1,200 links, and no path went through them.
+
+What they are, from reading 204 of them: a third are `forwardRef(...)`, a third are icons made by one factory, an eighth are `dynamic(() => import(...))`, and the rest are `memo(...)`, contexts and plain aliases. Two were arrow functions; those the index already takes for functions. So this was never about how a component is written, only about what it is wrapped in.
+
+- **A name that is itself called or rendered is entered.** The calls made where it is set up were already recorded as its calls, so `const Row = forwardRef((props, ref) => ...)` needed no new reading, only a walk that does not stop at it. This holds for a path, the call tree, the calls listed for a changed function and the walk back from a change. Calling a member of a value does not enter it: after `settings.read()`, what `settings` was set up with is not known to run.
+- **A lazy import leads to what it loads.** `() => import("./Form")` is recorded as a call to that file's default export, and `() => import("./a").then((m) => m.Form)` as a call to `Form`. An `import()` that is not the whole of such a loader is left as it was, since what the code around it does with the module is not known.
+- **A wrapper leads to what it wraps.** `memo(Table)`, `forwardRef(Inner)`, `observer(X)` and `withSomething(X)` call what they are given, also when that is imported or written further down the file, and a cast around the call no longer hides it.
+- The index version is 9.
+
+Checked: 99 tests pass, one of them new: a page whose paths go through a lazy import of a default and of a named export, a `forwardRef` with the function written in it and a `memo` of an imported one, a page that only calls a member of a value and has no path, and the way back from a component to the route. All nine indexes were rebuilt; `recon verify` on seven found no differences. cal.com gained 128 links and VS Code 48; the others have the same number as before. On cal.com the routes whose paths reach something went from 235 to 245 of 342, and those with no path from 94 to 84. Most of the ten come through `const getData = withAppDirSsr(getServerSideProps)`, which is how its pages load their data. "Start here" for cal.com is still about 1,419 tokens. In the app, one such route was played to the database with the held name as its second step.
+
+Not done:
+
+- 84 of cal.com's routes still have no path. Sorted by what the index holds for them and not read one by one: 35 are the tRPC endpoints, one for each router, whose procedures are chosen by name at run time; 26 are pages whose calls lead to nothing that leaves the process, error and logout pages among them; 9 belong to an example app; the rest are API handlers with nothing or almost nothing below them. tRPC is the one framework that would move this number.
+- An alias, `const Tooltip = Primitive.Root`, and an object of components rendered as `<Bar.Root>` lead nowhere.
+- A higher-order component with a name of its own (`connect(...)(Form)`, `styled(Button)`) is not recognised, and neither is a loader that awaits the import inside a block.
+- The calls made where a name is set up run when the file loads, not when the name is rendered. For a wrapper that is the same code; for something like `const Icon = createIcon(...)` the path says rendering `Icon` runs `createIcon`, which is true of what `createIcon` returns and loose about when.
 
 ## Left out on purpose
 

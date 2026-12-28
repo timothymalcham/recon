@@ -293,7 +293,7 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
             "SELECT d.id, COALESCE(p.name, ''), d.name, f.path, d.start_line, MIN(e.prov)
              FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
              LEFT JOIN symbols p ON p.id = d.parent_id
-             WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND d.id != ?1
+             WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND (d.kind IN (2, 3) OR (d.kind = 12 AND e.kind IN (1, 4))) AND d.id != ?1
              GROUP BY d.id ORDER BY MIN(e.line)",
         )?;
         let rows = stmt.query_map([id], |r| {
@@ -489,7 +489,9 @@ pub enum Start {
 /// The walk is bounded in depth and size, prefers resolved calls over name
 /// matches, never enters test code, and reports each boundary function once,
 /// by its cheapest path. A component that is rendered is entered as a
-/// function that is called is: `<Form />` runs `Form`.
+/// function that is called is: `<Form />` runs `Form`. So is a name that
+/// holds one, `const Form = forwardRef(...)`, when the name itself is what
+/// is called or rendered: the calls made where it is set up are its calls.
 pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
@@ -507,7 +509,7 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
     let mut callees = c.prepare_cached(
         "SELECT e.dst_sym, MIN(e.prov), MIN(e.line), MIN(e.kind) = 4
          FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
-         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND f.flags & 2 = 0
+         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND (d.kind IN (2, 3) OR (d.kind = 12 AND e.kind IN (1, 4))) AND f.flags & 2 = 0
          GROUP BY e.dst_sym",
     )?;
     let mut marks = c.prepare_cached("SELECT kind, lib, line FROM boundaries WHERE src_sym = ?1 ORDER BY kind")?;
@@ -625,7 +627,8 @@ pub struct Way {
 }
 
 /// The entry points from which any of `targets` is reached, each with its
-/// cheapest way there. `targets` are functions, methods or classes.
+/// cheapest way there. `targets` are functions, methods, classes, or
+/// variables that hold something called or rendered.
 ///
 /// This is the walk of `flows` run backwards from all the targets at once,
 /// with the same steps at the same costs. It differs in one thing. A walk
@@ -650,7 +653,9 @@ pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
         "SELECT e.src_sym, MIN(e.prov), MIN(e.line), MIN(e.kind)
          FROM edges e LEFT JOIN symbols s ON s.id = e.src_sym
          JOIN files f ON f.id = COALESCE(s.file_id, -e.src_sym)
-         WHERE e.dst_sym = ?1 AND e.kind IN (1, 2, 4) AND (s.id IS NULL OR s.kind IN (2, 3)) AND f.flags & 2 = 0
+         JOIN symbols d ON d.id = e.dst_sym
+         WHERE e.dst_sym = ?1 AND e.kind IN (1, 2, 4) AND (d.kind != 12 OR e.kind IN (1, 4))
+           AND (s.id IS NULL OR s.kind IN (2, 3, 12)) AND f.flags & 2 = 0
          GROUP BY e.src_sym",
     )?;
     // A method is reached from its class when a walk starts at the class,
@@ -687,7 +692,7 @@ pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
         let Ok(kind) = kind_of.query_row([target], |r| r.get::<_, u8>(0)) else { continue };
         if kind == SymKind::Class as u8 {
             classes.insert(target);
-        } else if kind != SymKind::Function as u8 && kind != SymKind::Method as u8 {
+        } else if kind != SymKind::Function as u8 && kind != SymKind::Method as u8 && kind != SymKind::Variable as u8 {
             continue;
         }
         best.insert(target, Best { cost: 0, next: None, prov: 0, line: 0, target, rendered: false });
