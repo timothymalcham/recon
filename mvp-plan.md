@@ -78,7 +78,7 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 7; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8):
+As built (schema version 8; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8). Version 8 changed no table: more files count as test code (Phase 11):
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
@@ -733,6 +733,21 @@ Not done, and not checked:
 - A way reads `create_user > create_user` when a route's function and the function it calls share a name. The file tells them apart in the drawer, not in the list.
 - Paths going forwards still do not follow rendering, so a route's listed paths and its way to a change can disagree on cal.com.
 - The summary prompt now asks which routes or programs behave differently. No request was made with it, and a summary kept from before is asked for again.
+
+**Phase 11. Two gaps closed.** **Built, and checked by tests, by rebuilding and verifying seven indexes, and by script in the app on one route. No model was called.** Both were found in Phase 10.
+
+- **A path goes on through what is rendered.** `<Form />` runs `Form`, so a path, the call tree and the calls listed for a changed function now follow it as they follow a call, at the same cost. The step is marked: "(rendered)" on the command line, "renders Form on line 12" in the drawer. On cal.com the routes whose paths reach something went from 216 to 235 of 342, those with no path from 113 to 94, and those that reach the network from 14 to 38, since a page's requests are mostly made by hooks inside its components. The four other web repositories have no such code and did not change.
+- **A file of tests beside the code is test code.** `tests.py`, `tests.rs`, `tests.ts` and pytest's `conftest.py` now count, as a `tests/` folder and `test_x.py` already did. The Django site went from 28 test files to 39, Zed from 114 to 122 and Django from 2,043 to 2,045, where one entry point that was a test script is no longer listed. What follows from it is what already followed for test code: no path enters it, it is laid out last, and a call from shipping code that matches it only by name is not drawn.
+- The index version is 8, so an index made before is made again when it is opened.
+
+Checked: 98 tests pass, two of them new (a Next.js page that reaches the network through a component it renders, and the names that are and are not test code). All nine test indexes were rebuilt; `recon verify` on seven found no differences. cal.com's "Start here" prompt is about 1,419 tokens, nine more than before. In the app, a cal.com route was played through three rendered components to the request at the end.
+
+Not done:
+
+- A component written as `const Form = () => ...` is a variable to the index, and rendering it is not followed. cal.com has about 1,200 such links.
+- `test.py`, `test.rs` and names ending in `_tests` are not taken for tests, because each has shipping code under it somewhere (Django's `test` command, Zed's `run_tests.rs`). Zed has some 35 files of tests named that way.
+- The prompt that narrates a path still calls it a call path and does not mark a rendered step; the lines it shows do.
+- 94 of cal.com's routes still have no path.
 
 ## Left out on purpose
 

@@ -580,7 +580,7 @@ fn annotate(store: &Store, changes: &mut Changes) -> Result<()> {
     let mut callees = c.prepare_cached(
         "SELECT d.name, COALESCE(p.name, ''), e.line FROM edges e JOIN symbols d ON d.id = e.dst_sym
          LEFT JOIN symbols p ON p.id = d.parent_id
-         WHERE e.src_sym = ?1 AND e.kind IN (1, 2) AND d.kind IN (2, 3) AND e.prov < 4 ORDER BY e.line",
+         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND e.prov < 4 ORDER BY e.line",
     )?;
     let mut new_syms: HashSet<i64> = HashSet::new();
     for file in changes.files.iter_mut().filter(|f| f.code && f.status != Status::Removed) {

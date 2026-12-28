@@ -813,6 +813,10 @@ pub fn is_test_path(rel: &str) -> bool {
             || seg.contains(".spec.")
             || seg.ends_with("_test.py")
             || seg.ends_with("_test.rs")
+            // A file of tests beside the code it tests: Django's `tests.py`,
+            // a Rust module's `tests.rs`, and what pytest shares between them.
+            || seg.split_once('.').is_some_and(|(stem, _)| stem == "tests")
+            || seg == "conftest.py"
     })
 }
 
@@ -840,4 +844,43 @@ pub fn default_db_path(root: &Path) -> PathBuf {
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let tag = &blake3::hash(root.to_string_lossy().as_bytes()).to_hex()[..10];
     data_dir().join("indexes").join(format!("{name}-{tag}.db"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_test_path;
+
+    #[test]
+    fn test_code_is_told_by_where_it_is_and_what_it_is_called() {
+        for path in [
+            "tests/unit/a.py",
+            "src/__tests__/a.ts",
+            "pkg/test_views.py",
+            "src/a.test.ts",
+            "src/a.spec.tsx",
+            "pkg/views_test.py",
+            "src/parse_test.rs",
+            // A file of tests beside the code it tests.
+            "blog/tests.py",
+            "crates/watch/src/snapshot/tests.rs",
+            "web/parts/tests.ts",
+            "conftest.py",
+            "app/conftest.py",
+        ] {
+            assert!(is_test_path(path), "{path} is test code");
+        }
+        for path in [
+            "blog/views.py",
+            // The command that runs tests ships with the framework.
+            "django/core/management/commands/test.py",
+            "src/flask/testing.py",
+            "tracdb/testutils.py",
+            "src/contest.py",
+            "src/latest.ts",
+            "tooling/workflows/run_tests.rs",
+            "vitest.config.mts",
+        ] {
+            assert!(!is_test_path(path), "{path} is not test code");
+        }
+    }
 }
