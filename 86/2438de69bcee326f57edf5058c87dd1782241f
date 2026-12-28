@@ -1,0 +1,39 @@
+crates/recon-core/src/changes.rs
+  s_56f6d0e466a12a::t_31267074591d11 583
+crates/recon-core/src/index.rs
+  s_56f6d0e466a12a::t_31267074591d11 816-819
+  s_37b0c03022d4cf::t_bec06a416de884 848-886
+crates/recon-core/src/store.rs
+  s_56f6d0e466a12a::t_31267074591d11 23
+crates/recon-core/src/query.rs
+  s_56f6d0e466a12a::t_31267074591d11 296,491-492,508,510,519,523,533-535,537,561,565,567,569,574,576,594,597,602,631,634-635,795-796
+crates/recon-core/tests/routes.rs
+  s_56f6d0e466a12a::t_2943b224b5c6d6 557-604
+  s_37b0c03022d4cf::t_bd7556d9bc6ba7 556
+mvp-plan.md
+  s_56f6d0e466a12a::t_0c9f4d1eca4c3e 81,737-751
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "862438de69bcee326f57edf5058c87dd1782241f",
+  "prompts": {},
+  "sessions": {
+    "s_37b0c03022d4cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f07fc76e-e613-4d31-8c89-a21103ff8e38",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    },
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
