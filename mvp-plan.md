@@ -704,12 +704,42 @@ Not done, and not checked:
 - Submodules and git worktrees were not tried. Without `git` on the path, or outside a repository, there is no section.
 - cal.com, django and zed were not opened in the app for this.
 
+**Phase 10. What a change affects.** **Built, and checked by tests, from the command line on five repositories, and by script in the app on two. No model was called. Nobody has used it by hand.** Phase 9 says which functions changed. The question after an agent has been at work is one step on: which parts of the product now behave differently.
+
+How it works:
+
+- **A walk backwards** (`query::ways_to`). From every function, method and class that is new or changed, all at once, back through whatever calls it, cheapest first, with the steps and costs a path has going forwards: a call matched by name costs three, a method is reached from its class and a class from the classes that extend it, test code is never entered. Each entry point the walk arrives at is listed with the way from it to the nearest changed function. Libraries are not listed, since a library is entered wherever its callers choose.
+- It differs from a path in two things. A path stops where code leaves the process; this passes through, because what a function calls after its database query still runs. And a component that is rendered counts as run by what renders it. Without that, cal.com's pages, which reach most of their code as `<Component />`, were mostly missed: 82 of 362 routes for a change to its six most-used functions, 141 with it.
+- **Shown** as a count against the whole, "1 of 3 programs and 8 of 23 routes run it", in the command's output, in what the model is sent (ten of them, shortest way first) and in the rail under the counts. The rail lists four with the way written under each and the rest behind "Show all". Clicking one plays the way on the map as a path, ending at the changed function with its changed lines marked in the drawer; a step that is a render says "renders". An entry point that is itself what changed opens as a changed function does. Where there are entry points and none is reached, the rail says no route or program is known to run it.
+- `recon changes` prints it; `affected:<n>` in a script plays the nth.
+
+Checked:
+
+- 96 tests pass, one of them new: two routes named by their nearest changed function with the lines of each call, a third left out, a new function nothing calls, and no index.
+- FastAPI template, one line added to the password hashing function: the six routes that create a user or set a password and the program that seeds the database, and not the login route, which only verifies. 105 ms.
+- The Django site: a method changed on a class five blog views extend named those five routes, each through the base class; a method on one view class named its route.
+- cal.com, its six most-called functions: 141 of 362 routes, 0.41 s. Zed, its hundred most-called: 10 of 37 programs.
+- In the app, by script with the stand-in, in both themes: the list, a three-step way played and put away again by a second click and by Escape, its last step in the drawer with the changed line marked, a five-step way from a program, and on cal.com a way through a rendered component.
+
+Found on the way and not fixed: a file named `tests.py`, as Django apps have, is not taken for test code, so its helpers are listed among the functions a change touches. Changing that changes every index, so it wants its own pass.
+
+Not done, and not checked:
+
+- **It is only as complete as the calls are known.** VS Code, a hundred most-called functions changed: no entry point reached, because the index knows two Rust programs, three routes and the package scripts there, and the editor itself is started by a loader. The Django site, six most-called functions: one route of 111, since most are reached from templates and model properties. The rail says "is known to", and that is the most it can say.
+- One way for each entry point, to the nearest changed function. That a route also runs three other changed functions further on is not said.
+- Only functions, methods and classes are walked back from. A changed constant, type or variable (which is what a component written as `const X = () => ...` may be) is run from nowhere as far as this goes. So is a changed constructor, unless the class is itself the entry point: making an object is not followed, as it is not in a path.
+- What used to run removed code is not known.
+- The walk stops at a cost of 14 and after 40,000 functions. On VS Code with a hundred changed functions the comparison took 2.8 s against 0.22 s with nothing changed; it runs off the main thread.
+- A way reads `create_user > create_user` when a route's function and the function it calls share a name. The file tells them apart in the drawer, not in the list.
+- Paths going forwards still do not follow rendering, so a route's listed paths and its way to a change can disagree on cal.com.
+- The summary prompt now asks which routes or programs behave differently. No request was made with it, and a summary kept from before is asked for again.
+
 ## Left out on purpose
 
 In rough order of when to revisit:
 
 1. **The frameworks not yet read, and which table a path ends in.** axum and actix, tRPC, Django REST framework routers.
-2. **More of what changed.** Phase 9 compares the files as they are with an earlier point. Still to do: two commits compared with each other, a renamed function followed as one function, and what the removed code used to reach.
+2. **More of what changed.** Phase 9 compares the files as they are with an earlier point. Phase 10 says which entry points run the change. Still to do: two commits compared with each other, a renamed function followed as one function, what the removed code used to reach, and every changed function an entry point runs, not only the nearest.
 3. More receiver typing: closures, generics with trait bounds, interfaces and locals in TypeScript, attributes set in `__init__` in Python. (Typed parameters, and what a class's constructor was given, were done in Phase 8.)
 4. Compiler-grade precision (rust-analyzer or SCIP) for call edges.
 5. Other model routes: Claude, direct API keys, Recon as an MCP server for outside agents.

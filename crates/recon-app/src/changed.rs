@@ -108,6 +108,9 @@ pub struct Loaded {
     /// The files in the order they are listed: code before the rest, tests
     /// after other code, the most changed first.
     pub order: Vec<usize>,
+    /// The entry points that run the change, in the order they are listed:
+    /// those whose way there is known before those matched by name.
+    pub ran: Vec<usize>,
 }
 
 impl Loaded {
@@ -198,7 +201,9 @@ pub fn load(root: &Path, db: &Path, seen: Option<&Visit>, want: Option<Since>) -
         let f = &changes.files[i];
         (!f.code, recon_core::index::is_test_path(&f.path), std::cmp::Reverse(f.syms.len() as u32 * 1000 + f.added + f.removed), f.path.clone())
     });
-    Some(Loaded { since, choices, changes, against, said, named, order })
+    let mut ran: Vec<usize> = (0..changes.affected.len()).collect();
+    ran.sort_by_key(|&i| (changes.affected[i].guess, i));
+    Some(Loaded { since, choices, changes, against, said, named, order, ran })
 }
 
 /// What a run in the background comes back with.

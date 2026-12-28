@@ -163,6 +163,10 @@ pub struct MapView {
     ai: Option<Session>,
     /// Places an answer pointed at, shown as a path in place of one of the guide's.
     pointed: Option<query::Flow>,
+    /// The pointed path is the way from an entry point to code that changed,
+    /// so its steps are calls. What is said of its last step: "changed
+    /// since the last commit".
+    pointed_ran: Option<String>,
     /// What names the path on the map: its stops, joined. Empty for a pointed one.
     flow_id: String,
     /// A line of narration for each step of a path, by the path's name.
@@ -409,6 +413,7 @@ impl MapView {
             chat: Chat::default(),
             ai: None,
             pointed: None,
+            pointed_ran: None,
             flow_id: String::new(),
             narrations: HashMap::new(),
             tours: Vec::new(),
@@ -467,6 +472,7 @@ impl MapView {
         self.chat = Chat::default();
         self.chat.cap = self.settings.token_cap;
         self.pointed = None;
+        self.pointed_ran = None;
         self.narrations.clear();
         self.tours.clear();
         self.walks.clear();
@@ -651,7 +657,7 @@ impl MapView {
             play.mix = Tween::fixed(1.0);
             play.auto = false;
             self.play = Some(play);
-            self.guesses = vec![false; flow.hops.len()];
+            self.guesses = flow.hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
             self.pointed = Some(flow);
             self.guide.set_step(step);
         }
@@ -1762,6 +1768,8 @@ impl MapView {
             Act::AllChanged => {}
             Act::Seen => self.mark_seen(),
             Act::TellChanges => self.tell_changes(true),
+            Act::Affected(i) => self.play_affected(i),
+            Act::AllAffected => {}
         }
     }
 
@@ -1946,6 +1954,67 @@ impl MapView {
         self.close_flow();
         self.drawer.show(shown, self.now);
         self.show_place(&f.path, Some(id));
+    }
+
+    /// The nth listed entry point that runs the change.
+    pub fn affected_at(&self, n: usize) -> Option<usize> {
+        self.changes.as_ref()?.ran.get(n).copied()
+    }
+
+    /// Plays the way from an entry point to the nearest code that changed.
+    /// Asked for again while it plays, it is put away.
+    pub fn play_affected(&mut self, i: usize) {
+        let Some(loaded) = self.changes.clone() else { return };
+        let Some(a) = loaded.changes.affected.get(i) else { return };
+        if self.guide.runs(a) && self.play.as_ref().is_some_and(|p| !p.leaving) {
+            self.close_flow();
+            self.relayout();
+            self.relight();
+            return;
+        }
+        self.now = Instant::now();
+        let hops: Vec<query::Hop> =
+            a.hops.iter().filter(|h| self.scene.as_ref().is_some_and(|s| s.file_item(&h.path).is_some())).cloned().collect();
+        if hops.len() < 2 {
+            // The entry point is itself what changed: there is no way to
+            // show, only the function with its changed lines.
+            let at = a.hops.last().and_then(|h| h.sym).and_then(|id| {
+                loaded.changes.files.iter().enumerate().find_map(|(f, file)| Some((f, file.syms.iter().position(|s| s.sym == Some(id))?)))
+            });
+            match (at, a.hops.last()) {
+                (Some((f, s)), _) => self.go_change(f, s),
+                (None, Some(hop)) => self.go_cite(&hop.path.clone(), hop.line),
+                _ => {}
+            }
+            return;
+        }
+        let mut against = loaded.against.clone();
+        if let Some(first) = against.get_mut(0..1) {
+            first.make_ascii_lowercase();
+        }
+        self.close_flow();
+        self.guide.choose_domain(None);
+        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guesses = hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
+        let name_matched = self.guesses.iter().filter(|g| **g).count();
+        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched });
+        self.pointed_ran = Some(format!("{} {against}", a.status.label()));
+        self.guide.set_ran(Some((a.entry.clone(), a.path.clone())));
+        let mut play = Play::new(self.now);
+        play.auto = !crate::geom::reduced();
+        self.play = Some(play);
+        self.flow_title = a.entry.clone().into();
+        self.flow_touch = format!("{}, {}", a.reaches, a.status.label()).into();
+        self.flow_id.clear();
+        self.selected = None;
+        self.relayout();
+        self.frame_flow();
+        self.relight();
+        if self.drawer.is_open() {
+            self.show_code();
+        }
     }
 
     /// Works out which items on the map have changed. Done again whenever
@@ -2239,6 +2308,8 @@ impl MapView {
 
     fn begin_flow(&mut self, flow: usize, play: bool) {
         self.pointed = None;
+        self.pointed_ran = None;
+        self.guide.set_ran(None);
         // A path has the map to itself.
         self.guide.choose_domain(None);
         self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
@@ -2266,6 +2337,8 @@ impl MapView {
             play.leave(self.now);
         }
         self.pointed = None;
+        self.pointed_ran = None;
+        self.guide.set_ran(None);
         self.guide.set_flow(None);
         self.guide.set_deeper(false);
     }
@@ -2500,7 +2573,8 @@ impl MapView {
         let mut exits = Vec::new();
         // A walkthrough of this stop can go on to the one after it.
         let next: Option<SharedString> = flow.hops.get(step + 1).map(|h| h.name.clone().into());
-        if self.pointed.is_some() {
+        let ran = self.pointed_ran.clone();
+        if self.pointed.is_some() && ran.is_none() {
             // Places an answer pointed at are not known to call one another.
             let note = format!("Stop {} of {}  \u{b7}  pointed out in the answer", step + 1, flow.hops.len());
             return Some(Shown { next, ..self.shown(file, sym, title, place, note, calls, exits) });
@@ -2512,11 +2586,11 @@ impl MapView {
                 if next.prov >= Prov::Heuristic as u8 {
                     format!("Step {} of {}  \u{b7}  seems to call {}{line}: matched by name only", step + 1, flow.hops.len(), next.name)
                 } else {
-                    format!("Step {} of {}  \u{b7}  calls {}{line}", step + 1, flow.hops.len(), next.name)
+                    format!("Step {} of {}  \u{b7}  {} {}{line}", step + 1, flow.hops.len(), if next.rendered { "renders" } else { "calls" }, next.name)
                 }
             }
             None => {
-                let mut said: Vec<String> = Vec::new();
+                let mut said: Vec<String> = ran.into_iter().collect();
                 for (kind, lib, line) in &flow.boundaries {
                     exits.push(*line);
                     let what = match kind {
@@ -3379,7 +3453,7 @@ impl MapView {
             let room = (self.view.2 - 56.0).min(560.0);
             let title = if self.flow_touch.is_empty() { self.flow_title.to_string() } else { format!("{}  \u{2192}  {}", self.flow_title, self.flow_touch) };
             let title = self.pen.fit(&title, Face::Strong, 13.0, room, window);
-            let word = if self.pointed.is_some() { "Stop" } else { "Step" };
+            let word = if self.pointed.is_some() && self.pointed_ran.is_none() { "Stop" } else { "Step" };
             let place = if hop.line > 0 { format!("{}:{}", hop.path, hop.line) } else { hop.path.clone() };
             let step = format!("{word} {} of {}  \u{b7}  {}  \u{b7}  {place}", play.step + 1, flow.hops.len(), hop.name);
             let step = self.pen.fit(&step, Face::Plain, 12.0, room, window);
@@ -4278,7 +4352,7 @@ impl MapView {
             if !known || hops.last().is_some_and(|h| h.path == p.path && h.sym == p.sym) {
                 continue;
             }
-            hops.push(query::Hop { sym: p.sym, name: p.name.clone(), path: p.path.clone(), line: p.line, prov: 0, via_line: 0 });
+            hops.push(query::Hop { sym: p.sym, name: p.name.clone(), path: p.path.clone(), line: p.line, prov: 0, via_line: 0, rendered: false });
         }
         match hops.as_slice() {
             [] => return,

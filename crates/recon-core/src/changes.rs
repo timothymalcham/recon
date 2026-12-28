@@ -27,6 +27,8 @@ use crate::store::Store;
 const MAX_DETAIL: usize = 600;
 /// Above this many changed files the line-by-line diff is not asked for.
 const MAX_DIFFED: usize = 3000;
+/// How many entry points that run the change are written out.
+const MOST_AFFECTED: usize = 10;
 /// How many symbols one file lists when the change is written out.
 const MOST_LISTED: usize = 14;
 /// How much of the files being edited one visit keeps, compressed.
@@ -88,6 +90,37 @@ pub struct FileChange {
     pub rough: bool,
 }
 
+/// An entry point that runs code that changed.
+#[derive(Clone)]
+pub struct Affected {
+    /// The entry point's name: a route as `GET /items`, a program by its name.
+    pub entry: String,
+    pub kind: EntryKind,
+    pub path: String,
+    pub line: u32,
+    /// The way from where it starts to the nearest function that changed.
+    pub hops: Vec<crate::query::Hop>,
+    /// That function, and whether it is new or changed.
+    pub reaches: String,
+    pub status: Status,
+    /// Part of the way rests on a call matched by name only.
+    pub guess: bool,
+}
+
+impl std::fmt::Debug for Affected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.line_of())
+    }
+}
+
+impl Affected {
+    /// `GET /items: read_item > audit (new)`.
+    pub fn line_of(&self) -> String {
+        let way: Vec<&str> = self.hops.iter().map(|h| h.name.as_str()).collect();
+        format!("{}: {} ({}{})", self.entry, way.join(" > "), self.status.label(), if self.guess { ", by name" } else { "" })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Changes {
     /// The commit compared with.
@@ -99,6 +132,10 @@ pub struct Changes {
     pub coarse: usize,
     /// What the commits made since then say they did, newest first.
     pub commits: Vec<String>,
+    /// The entry points that run code that changed, as the index lists them.
+    pub affected: Vec<Affected>,
+    /// How many entry points there are of each kind, to say "4 of 23 routes".
+    pub entries: Vec<(EntryKind, usize)>,
 }
 
 impl Changes {
@@ -584,7 +621,55 @@ fn annotate(store: &Store, changes: &mut Changes) -> Result<()> {
         }
     }
     changes.routes = routes;
+    // Which entry points run what changed: back from every function, method
+    // and class that is new or different, through whatever calls it.
+    let mut status_of: HashMap<i64, (Status, &str)> = HashMap::new();
+    for s in changes.files.iter().flat_map(|f| &f.syms) {
+        if let Some(id) = s.sym.filter(|_| matches!(s.kind, SymKind::Function | SymKind::Method | SymKind::Class)) {
+            status_of.insert(id, (s.status, s.name.as_str()));
+        }
+    }
+    let targets: Vec<i64> = status_of.keys().copied().collect();
+    let affected: Vec<Affected> = crate::query::ways_to(store, &targets)?
+        .into_iter()
+        .filter_map(|way| {
+            let (status, name) = status_of.get(&way.target)?;
+            Some(Affected {
+                entry: way.entry.name,
+                kind: way.entry.kind,
+                path: way.entry.path,
+                line: way.entry.line,
+                guess: way.name_matched > 0,
+                hops: way.hops,
+                reaches: name.to_string(),
+                status: *status,
+            })
+        })
+        .collect();
+    let mut entries: Vec<(EntryKind, usize)> = Vec::new();
+    for e in crate::query::entries(store)?.iter().filter(|e| e.kind != EntryKind::Library) {
+        match entries.iter_mut().find(|(kind, _)| *kind == e.kind) {
+            Some(slot) => slot.1 += 1,
+            None => entries.push((e.kind, 1)),
+        }
+    }
+    changes.affected = affected;
+    changes.entries = entries;
     Ok(())
+}
+
+impl Changes {
+    /// "4 of 23 routes and 1 of 3 programs", or nothing when none runs it.
+    pub fn affected_said(&self) -> String {
+        let mut said: Vec<String> = Vec::new();
+        for (kind, total) in &self.entries {
+            let n = self.affected.iter().filter(|a| a.kind == *kind).count();
+            if n > 0 {
+                said.push(format!("{n} of {total} {}{}", kind.label(), if *total == 1 { "" } else { "s" }));
+            }
+        }
+        said.join(" and ")
+    }
 }
 
 /// The change as text: one block per file, symbols under it.
@@ -598,6 +683,18 @@ pub fn text(changes: &Changes, most_files: usize) -> String {
     ));
     if !changes.routes.is_empty() {
         out.push_str(&format!("routes new or changed: {}\n", changes.routes.join(", ")));
+    }
+    if !changes.affected.is_empty() {
+        out.push_str(&format!("\nrun the changed code: {}\n", changes.affected_said()));
+        // The shortest ways first: those say most plainly what is touched.
+        let mut nearest: Vec<&Affected> = changes.affected.iter().collect();
+        nearest.sort_by_key(|a| (a.guess, a.hops.len()));
+        for a in nearest.iter().take(MOST_AFFECTED) {
+            out.push_str(&format!("  {}\n", a.line_of()));
+        }
+        if nearest.len() > MOST_AFFECTED {
+            out.push_str(&format!("  (+{} more)\n", nearest.len() - MOST_AFFECTED));
+        }
     }
     // The files with the most in them first.
     let mut files: Vec<&FileChange> = changes.code_files().collect();

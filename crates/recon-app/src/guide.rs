@@ -25,6 +25,8 @@ const FIND_H: f32 = 44.0;
 const PAD: f32 = 18.0;
 /// How many of a kind of entry point are listed before "Show all".
 const FIRST: usize = 8;
+/// How many entry points that run a change are listed before "Show all".
+const FIRST_RAN: usize = 4;
 /// How many of a changed file's functions and types are listed.
 const MOST_SYMS: usize = 18;
 /// How many paths are worked out from one start.
@@ -66,6 +68,11 @@ pub enum Act {
     Seen,
     /// Ask the model what the change comes to.
     TellChanges,
+    /// Play the way from the nth entry point that runs the change to the
+    /// nearest code that changed.
+    Affected(usize),
+    /// List every entry point that runs the change.
+    AllAffected,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +96,8 @@ enum Look {
     Switch,
     ChangedFile { status: Status, chosen: bool, code: bool },
     ChangedSym { status: Status },
+    /// An entry point that runs the change.
+    Ran { status: Status, chosen: bool },
 }
 
 struct Row {
@@ -152,6 +161,10 @@ pub struct Guide {
     /// What the model said the change comes to.
     pub told: Option<String>,
     asking_told: bool,
+    /// The entry point whose way to the change is on the map: its name and
+    /// its file, since two packages may each have a route called `/`.
+    pub ran: Option<(String, String)>,
+    ran_all: bool,
 }
 
 const KINDS: [(EntryKind, &str); 4] =
@@ -293,6 +306,18 @@ impl Guide {
         }
     }
 
+    pub fn set_ran(&mut self, ran: Option<(String, String)>) {
+        if self.ran != ran {
+            self.ran = ran;
+            self.stale = true;
+        }
+    }
+
+    /// Whether this entry point's way to the change is the one on the map.
+    pub fn runs(&self, a: &recon_core::changes::Affected) -> bool {
+        self.ran.as_ref().is_some_and(|(entry, path)| *entry == a.entry && *path == a.path)
+    }
+
     pub fn set_told(&mut self, told: Option<String>, asking: bool) {
         if self.told != told || self.asking_told != asking {
             (self.told, self.asking_told) = (told, asking);
@@ -325,6 +350,40 @@ impl Guide {
             for line in pen.wrap(&said, Face::Plain, 11.5, room - 4.0, window).into_iter().take(4) {
                 add(0.0, 17.0, None, Look::Body { indent: 2.0, faint: false }, pen.fit(&line, Face::Plain, 11.5, room - 4.0, window), "".into());
             }
+        }
+        // Where it is run from: the routes and programs that reach it.
+        if !loaded.ran.is_empty() {
+            let said = format!("{} {} it:", changes.affected_said(), if loaded.ran.len() == 1 { "runs" } else { "run" });
+            let mut gap = 6.0;
+            for line in pen.wrap(&said, Face::Plain, 11.5, room - 4.0, window) {
+                add(std::mem::take(&mut gap), 18.0, None, Look::Body { indent: 2.0, faint: false }, line, "".into());
+            }
+            let limit = if self.ran_all || loaded.ran.len() <= FIRST_RAN + 1 { loaded.ran.len() } else { FIRST_RAN };
+            for (n, &i) in loaded.ran.iter().enumerate() {
+                let a = &changes.affected[i];
+                let chosen = self.runs(a);
+                if n >= limit && !chosen {
+                    continue;
+                }
+                // A route keeps its method and the end of its path, which say most.
+                let name: SharedString = match a.entry.split_once(' ').filter(|_| a.kind == EntryKind::Route) {
+                    Some((method, path)) => {
+                        let lead: SharedString = format!("{method} ").into();
+                        let taken = pen.width(&lead, Face::Plain, 12.0, window);
+                        format!("{lead}{}", pen.fit_end(path, Face::Plain, 12.0, room - 66.0 - taken, window)).into()
+                    }
+                    None => pen.fit_end(&a.entry, Face::Plain, 12.0, room - 66.0, window),
+                };
+                add(0.0, 22.0, Some(Act::Affected(i)), Look::Ran { status: a.status, chosen }, name, a.status.label().into());
+                let way: Vec<&str> = a.hops.iter().map(|h| h.name.as_str()).collect();
+                let way = format!("{}{}", way.join(" \u{2192} "), if a.guess { "  \u{b7}  by name" } else { "" });
+                add(0.0, 17.0, Some(Act::Affected(i)), Look::Body { indent: 14.0, faint: true }, pen.fit_end(&way, Face::Plain, 11.0, room - 18.0, window), "".into());
+            }
+            if loaded.ran.len() > limit {
+                add(0.0, 24.0, Some(Act::AllAffected), Look::All, format!("Show all {}", loaded.ran.len()).into(), "".into());
+            }
+        } else if !changes.entries.is_empty() && changes.files.iter().any(|f| f.syms.iter().any(|s| s.sym.is_some())) {
+            add(4.0, 18.0, None, faint, "No route or program is known to run it.".into(), "".into());
         }
         // What the model makes of it, when it has been asked.
         match &self.told {
@@ -731,6 +790,10 @@ impl Guide {
             self.changed_all = true;
             self.stale = true;
         }
+        if act == Act::AllAffected {
+            self.ran_all = true;
+            self.stale = true;
+        }
         Some(act)
     }
 
@@ -921,6 +984,14 @@ impl Guide {
                         let w = pen.width(&row.second, Face::Plain, 10.5, window);
                         pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 6.5, 10.5, col(TEXT_FAINT, 1.0), window, cx);
                     }
+                    Look::Ran { status, chosen } => {
+                        if chosen || hovered {
+                            band(0.0, if chosen { 0.95 } else { 0.5 }, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 2.0, top + 3.5, 12.0, col(TEXT, if chosen { 1.0 } else { 0.9 }), window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.0, window);
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 5.0, 10.0, col(tint(status), 0.9), window, cx);
+                    }
                     Look::ChangedSym { status } => {
                         if hovered {
                             band(14.0, 0.45, window);
@@ -973,6 +1044,11 @@ impl Guide {
             if let Some(f) = self.changed_open.as_ref().and_then(|p| loaded.file(p)) {
                 let syms: Vec<String> = f.syms.iter().take(8).map(|s| format!("{} {}{}", s.status.label(), s.name, s.reaches.first().map(|r| format!(" -> {}", r.0.label())).unwrap_or_default())).collect();
                 out.push(format!("  changed in {}: {}", f.path, syms.join(", ")));
+            }
+            if !loaded.ran.is_empty() {
+                let listed: Vec<String> =
+                    loaded.ran.iter().take(6).map(|&i| format!("{}{}", if self.runs(&c.affected[i]) { "> " } else { "" }, c.affected[i].line_of())).collect();
+                out.push(format!("  run it: {} | {}", c.affected_said(), listed.join(", ")));
             }
             if let Some(told) = &self.told {
                 out.push(format!("  the change, as told: {told}"));
