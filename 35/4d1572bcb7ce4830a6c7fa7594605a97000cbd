@@ -1,0 +1,49 @@
+crates/recon-app/src/drawer.rs
+  s_b476b146869483::t_526a69651f2664 78-81,444-447,540-544
+crates/recon-app/src/guide.rs
+  s_b476b146869483::t_526a69651f2664 7-8,15,18,28-29,57-70,73,90-93,147-160,283-415,547-557,723-728,753-756,928-955,988-1006
+crates/recon-ai/src/session.rs
+  s_b476b146869483::t_526a69651f2664 91-93,342-345,745-750,760
+crates/recon-cli/src/ask.rs
+  s_b476b146869483::t_526a69651f2664 210-222
+crates/recon-core/src/changes.rs
+  s_b476b146869483::t_526a69651f2664 1-850
+crates/recon-core/src/lib.rs
+  s_b476b146869483::t_526a69651f2664 4
+crates/recon-app/src/main.rs
+  s_b476b146869483::t_526a69651f2664 7
+crates/recon-ai/src/cards.rs
+  s_b476b146869483::t_526a69651f2664 475-491
+crates/recon-core/tests/changes.rs
+  s_b476b146869483::t_526a69651f2664 1-248
+mvp-plan.md
+  s_b476b146869483::t_526a69651f2664 124,672-706,712
+crates/recon-app/src/theme.rs
+  s_b476b146869483::t_526a69651f2664 102-107
+crates/recon-app/src/script.rs
+  s_b476b146869483::t_526a69651f2664 46-51,316-340
+crates/recon-app/src/canvas.rs
+  s_b476b146869483::t_257627dac79c17 1760-1764,4450-4453
+  s_b476b146869483::t_526a69651f2664 27,203-227,439-450,496-503,516-522,574-597,666-668,1313,1808-1821,1825-2039,2365-2366,2459-2460,2796-2797,2812-2813,3037,3186-3188,3260,3266-3275,3302-3305,3403-3404,3428-3433,4061-4063,4221-4223,4233-4236,4294-4299,4569-4570,4657-4658
+crates/recon-app/src/changed.rs
+  s_b476b146869483::t_526a69651f2664 1-272
+crates/recon-cli/src/main.rs
+  s_b476b146869483::t_526a69651f2664 51-71,374-393
+  s_b476b146869483::t_899dea63001af1 394
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "354d1572bcb7ce4830a6c7fa7594605a97000cbd",
+  "prompts": {},
+  "sessions": {
+    "s_b476b146869483": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bbdb47a4-18c9-40fe-be6e-df59d938a244",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
