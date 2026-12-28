@@ -1,0 +1,21 @@
+crates/recon-cli/tests/stand_in.rs
+  s_b476b146869483::t_5471764d64d75e 1-85
+crates/recon-cli/src/ask.rs
+  s_b476b146869483::t_d3a8973df5cd57 3-7,39-43,45-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d28765103780947fb2c4fc064f5dcc3192c85591",
+  "prompts": {},
+  "sessions": {
+    "s_b476b146869483": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bbdb47a4-18c9-40fe-be6e-df59d938a244",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
