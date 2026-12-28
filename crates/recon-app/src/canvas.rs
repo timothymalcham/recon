@@ -24,6 +24,7 @@ use recon_core::query::{self, Place, Start};
 use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 
+use crate::changed::{Loaded, Ready, Seen, Since};
 use crate::chat::{CHAT_W, Chat, Hit};
 use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
@@ -199,6 +200,31 @@ pub struct MapView {
     /// The domain lit on the map; kept while it fades out.
     domain_lit: Option<usize>,
     domain_mix: Tween,
+    /// The record of the reader's visits to this repository.
+    seen: Seen,
+    /// What has changed, as last worked out.
+    changes: Option<Arc<Loaded>>,
+    /// A comparison being worked out, and the number of the latest asked for.
+    changes_due: Option<std::sync::mpsc::Receiver<Ready>>,
+    changes_turn: u64,
+    /// The one being worked out is of the repository as the reader has it
+    /// in front of them, so it goes into the record of this visit.
+    changes_stamp: bool,
+    /// What the reader chose to compare with. None chooses for them.
+    since: Option<Since>,
+    /// For each item of the scene: 0 unchanged, 1 new, 2 changed, 3 has
+    /// something changed inside it.
+    changed_of: Vec<u8>,
+    /// How far what has changed is lit on the map.
+    changes_mix: Tween,
+    /// The request for what the change comes to: its id, whether the
+    /// reader asked, and the change it is about.
+    told_ask: Option<(u64, bool, u64)>,
+    /// The change the rail's account is of.
+    told_of: Option<u64>,
+    /// The window is in front, and when it last stopped being.
+    present: bool,
+    left_at: Option<Instant>,
     /// The buttons drawn over the map in the last frame.
     chips: RefCell<Vec<(Rect, Chip)>>,
     chip_hover: Option<Chip>,
@@ -410,6 +436,18 @@ impl MapView {
             domain_mark: Vec::new(),
             domain_lit: None,
             domain_mix: Tween::fixed(0.0),
+            seen: Seen::default(),
+            changes: None,
+            changes_due: None,
+            changes_turn: 0,
+            changes_stamp: false,
+            since: None,
+            changed_of: Vec::new(),
+            changes_mix: Tween::fixed(0.0),
+            told_ask: None,
+            told_of: None,
+            present: false,
+            left_at: None,
             chips: RefCell::new(Vec::new()),
             chip_hover: None,
             settings: crate::settings::Settings::load(),
@@ -455,6 +493,14 @@ impl MapView {
         self.domain_of.clear();
         self.domain_lit = None;
         self.domain_mix = Tween::fixed(0.0);
+        self.seen = Seen::default();
+        self.changes = None;
+        self.changes_due = None;
+        self.changes_turn += 1;
+        self.since = None;
+        self.changed_of.clear();
+        self.changes_mix = Tween::fixed(0.0);
+        (self.told_ask, self.told_of) = (None, None);
         // What a script or a named index opens is not what the person had open.
         let theirs = db.is_none() && self.script.is_none();
         match Engine::start(root, db) {
@@ -467,6 +513,13 @@ impl MapView {
                 self.saved = Saved::load(&saved::path_for(&engine.db));
                 self.notes = crate::notes::Notes::load(&crate::notes::path_for(&engine.db));
                 self.timeline.kept = self.notes.timeline.clone();
+                // Opening the repository after time away is a new visit: what
+                // was last looked at becomes what things are compared with.
+                // Each run of a script is a visit of its own.
+                self.seen = Seen::load(&crate::changed::path_for(&engine.db));
+                if self.seen.back(if self.script.is_some() || self.scripted { 0 } else { crate::changed::AWAY }) {
+                    self.seen.save(&engine.db);
+                }
                 // The conversation about this repository, as it was left.
                 if let Some(kept) = std::fs::read_to_string(engine.db.with_extension("chat.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
                     self.chat.restore(&kept);
@@ -517,6 +570,30 @@ impl MapView {
         // Git is read on a thread of its own; how far it has got is drawn while it is.
         if self.drain_history() || (self.timeline.is_open() && self.timeline.busy()) {
             cx.notify();
+        }
+        // Coming back to the window after time away is a new visit. Leaving
+        // it notes what the repository was like when last looked at.
+        let present = window.is_window_active() || self.scripted;
+        if present != self.present {
+            self.present = present;
+            if present {
+                if self.left_at.take().is_some_and(|at| at.elapsed().as_secs() >= crate::changed::AWAY)
+                    && self.seen.back(0)
+                    && let Some(engine) = &self.engine
+                {
+                    self.seen.save(&engine.db);
+                }
+            } else {
+                self.left_at = Some(Instant::now());
+            }
+            self.refresh_changes(true);
+        }
+        if let Some(ready) = self.changes_due.as_ref().and_then(|due| due.try_recv().ok()) {
+            self.changes_due = None;
+            if ready.turn == self.changes_turn {
+                self.take_changes(ready);
+                cx.notify();
+            }
         }
         if self.save_at.is_some_and(|at| Instant::now() >= at) {
             self.save_now();
@@ -586,6 +663,9 @@ impl MapView {
         self.info = None;
         self.load_guide(reading, flow.filter(|_| playing), step);
         self.apply_notes();
+        // The index has caught up with the files, so what is compared is current.
+        self.changed_of.clear();
+        self.refresh_changes(self.present);
         if let Some(flow) = pointed {
             // A path an answer pointed at is put back where it was.
             let mut play = Play::new(self.now);
@@ -1230,6 +1310,7 @@ impl MapView {
             "c" => self.toggle_code(),
             "escape" if self.drawer.is_open() => self.drawer.close(self.now),
             "escape" if self.guide.domain.is_some() && self.selected.is_none() => self.choose_domain(None),
+            "escape" if self.guide.changed_lit && self.selected.is_none() => self.light_changes(false),
             "escape" => {
                 self.selected = None;
                 self.relight();
@@ -1676,6 +1757,11 @@ impl MapView {
     /// Does what a click in the rail asked for.
     pub fn act(&mut self, act: Act) {
         self.now = Instant::now();
+        // What the rail goes to is on the map, which the timeline is over.
+        let asks_only = matches!(act, Act::Timeline | Act::SuggestStart | Act::SuggestDomains | Act::All(_) | Act::AllChanged | Act::Since | Act::Seen | Act::TellChanges);
+        if self.timeline.is_open() && !asks_only {
+            self.show_timeline(false);
+        }
         match act {
             Act::Entry(i) if self.guide.chosen == Some(i) => {
                 self.close_flow();
@@ -1719,7 +1805,236 @@ impl MapView {
                     self.show_part(&path, false);
                 }
             }
+            Act::Since => self.next_since(),
+            Act::Changed(i) => {
+                let Some(path) = self.changes.as_ref().and_then(|c| c.changes.files.get(i)).map(|f| f.path.clone()) else { return };
+                let open = self.guide.changed_open.as_deref() != Some(path.as_str());
+                self.guide.open_changed(open.then(|| path.clone()));
+                if open {
+                    self.show_part(&path, false);
+                }
+            }
+            Act::ChangedSym(i, n) => self.go_change(i, n),
+            Act::LightChanges => self.light_changes(!self.guide.changed_lit),
+            Act::AllChanged => {}
+            Act::Seen => self.mark_seen(),
+            Act::TellChanges => self.tell_changes(true),
         }
+    }
+
+    // ---- what changed ---------------------------------------------------------------
+
+    /// Has the comparison worked out again, on another thread. `stamp` says
+    /// the reader has the repository in front of them as it is now.
+    fn refresh_changes(&mut self, stamp: bool) {
+        let Some(engine) = &self.engine else { return };
+        self.changes_turn += 1;
+        self.changes_stamp = stamp;
+        self.changes_due = Some(crate::changed::start(engine.root.clone(), engine.db.clone(), self.seen.seen.clone(), self.since, self.changes_turn));
+    }
+
+    /// Takes a comparison that has been worked out.
+    fn take_changes(&mut self, ready: Ready) {
+        if self.changes_stamp
+            && let (Some(now), Some(engine)) = (ready.now, &self.engine)
+        {
+            // Only the time differs between two looks at the same thing.
+            let same = self.seen.latest.as_ref().is_some_and(|l| l.head == now.head && l.dirty == now.dirty);
+            self.seen.latest = Some(now);
+            if !same || self.seen.seen.is_none() {
+                self.seen.save(&engine.db);
+            }
+        }
+        let loaded = ready.loaded.map(Arc::new);
+        self.changes = loaded.clone();
+        self.changed_of.clear();
+        self.guide.set_changed(loaded);
+        if !self.guide.changed_lit {
+            self.changes_mix.retarget(0.0, Duration::from_millis(220), Instant::now());
+        }
+        // Whatever was said of another change is not said of this one.
+        let of = self.change_key();
+        if of != self.told_of {
+            self.told_of = of;
+            self.guide.set_told(None, false);
+            self.tell_changes(false);
+        }
+        if self.drawer.is_open() && self.play.is_none() && !self.drawer.walking() {
+            self.show_code();
+        }
+    }
+
+    /// What the model would be sent about the change, and a fingerprint of it.
+    fn change_asked(&self) -> Option<(String, String, u64)> {
+        let loaded = self.changes.as_ref().filter(|c| !c.changes.files.is_empty())?;
+        let digest = recon_core::changes::digest(&loaded.changes, recon_ai::cards::CHANGE_TOKENS);
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&loaded.named, &digest).hash(&mut h);
+            h.finish()
+        };
+        Some((loaded.named.clone(), digest, key))
+    }
+
+    fn change_key(&self) -> Option<u64> {
+        self.change_asked().map(|a| a.2)
+    }
+
+    /// Asks the model what the change comes to: one request, with the list
+    /// the rail shows and nothing else. Unasked, only an answer kept from
+    /// before is looked for, which costs nothing.
+    pub fn tell_changes(&mut self, asked: bool) {
+        let Some((since, digest, key)) = self.change_asked() else { return };
+        if self.told_ask.is_some_and(|(_, was_asked, of)| of == key && (was_asked || !asked)) {
+            return;
+        }
+        self.now = Instant::now();
+        if asked && self.spent() {
+            return;
+        }
+        let id = if asked {
+            self.chat.requested("What changed")
+        } else {
+            self.quiet_ask += 1;
+            self.quiet_ask - 1
+        };
+        self.told_ask = Some((id, asked, key));
+        if asked {
+            self.guide.set_told(None, true);
+        }
+        self.send(Ask { id, kind: AskKind::Changes { since, digest }, effort: None, allowance: if asked { self.chat.left() } else { None }, kept_only: !asked });
+    }
+
+    /// The request for what the change comes to has ended, with or without an answer.
+    fn told(&mut self, id: u64, text: Option<&str>) -> Option<bool> {
+        let (_, asked, of) = self.told_ask.filter(|t| t.0 == id)?;
+        self.told_ask = None;
+        if Some(of) == self.told_of {
+            let said = text.map(|t| t.replace('`', "").split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
+            if said.is_some() || asked {
+                self.guide.set_told(said, false);
+            }
+        }
+        Some(asked)
+    }
+
+    /// For a script: the comparison asked for last has been worked out.
+    pub fn changes_ready(&self) -> bool {
+        self.engine.is_some() && self.changes_due.is_none()
+    }
+
+    /// For a script: the nth file as the rail lists them.
+    pub fn changed_file(&self, n: usize) -> Option<usize> {
+        self.changes.as_ref()?.order.get(n).copied()
+    }
+
+    /// Compares with the next thing there is to compare with.
+    fn next_since(&mut self) {
+        let Some(loaded) = &self.changes else { return };
+        let at = loaded.choices.iter().position(|c| *c == loaded.since).unwrap_or(0);
+        self.since = loaded.choices.get((at + 1) % loaded.choices.len().max(1)).copied();
+        self.guide.changed_picked = true;
+        self.refresh_changes(self.present);
+    }
+
+    /// Takes the repository as it is now for seen: from here on, "since your
+    /// last visit" means since this moment.
+    pub fn mark_seen(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let Some(now) = recon_core::changes::Visit::now(&engine.root, Some(&crate::changed::keep_for(&engine.db))) else { return };
+        self.seen = Seen { seen: Some(now.clone()), latest: Some(now) };
+        self.seen.save(&engine.db);
+        self.light_changes(false);
+        self.refresh_changes(self.present);
+    }
+
+    /// Lights what has changed on the map, with everything else stepped
+    /// back, or puts the light away.
+    pub fn light_changes(&mut self, on: bool) {
+        self.now = Instant::now();
+        let fade = Duration::from_millis(260);
+        let loaded = self.changes.clone().filter(|c| on && !c.changes.files.is_empty());
+        let Some(loaded) = loaded else {
+            self.guide.light_changed(false);
+            self.changes_mix.retarget(0.0, fade, self.now);
+            return;
+        };
+        self.close_flow();
+        self.choose_domain(None);
+        self.selected = None;
+        let items: Vec<usize> = match &self.scene {
+            Some(scene) => loaded.order.iter().filter_map(|&i| scene.file_item(&loaded.changes.files[i].path)).collect(),
+            None => Vec::new(),
+        };
+        // A change across the whole repository is shown where it is, by the
+        // boxes it is in. A smaller one has its files brought out.
+        if items.len() <= crate::changed::MOST_SHOWN {
+            self.reveal(&items);
+        }
+        self.changed_of.clear();
+        self.guide.light_changed(true);
+        self.changes_mix.retarget(1.0, fade, self.now);
+        let on_map: Vec<usize> = self.scene.as_ref().map(|s| items.iter().map(|&i| s.on_map(i)).collect()).unwrap_or_default();
+        if let Some(span) = self.span_of(&on_map) {
+            self.show_rect(&span, false);
+        }
+        self.relight();
+    }
+
+    /// Opens one changed function in the drawer, with its changed lines
+    /// marked, and shows where it is on the map.
+    pub fn go_change(&mut self, file: usize, sym: usize) {
+        let Some(loaded) = self.changes.clone() else { return };
+        let Some((f, s)) = loaded.changes.files.get(file).and_then(|f| Some((f, f.syms.get(sym)?))) else { return };
+        self.now = Instant::now();
+        let held = self.scene.as_ref().and_then(|scene| scene.items[scene.file_item(&f.path)?].file);
+        let (Some(held), Some(id)) = (held, s.sym) else {
+            // The index does not have it as it is now: the line will do.
+            self.go_cite(&f.path, s.line);
+            return;
+        };
+        let mut against = loaded.against.clone();
+        if let Some(first) = against.get_mut(0..1) {
+            first.make_ascii_lowercase();
+        }
+        let note = format!("{} {against}", if s.status == recon_core::changes::Status::Added { "New" } else { "Changed" });
+        let shown = self.shown(held, Some(id), format!("{} {}", s.kind.label(), s.name), format!("{}:{}", f.path, s.line), note, Vec::new(), Vec::new());
+        self.close_flow();
+        self.drawer.show(shown, self.now);
+        self.show_place(&f.path, Some(id));
+    }
+
+    /// Works out which items on the map have changed. Done again whenever
+    /// the comparison or the items change.
+    fn ensure_changed(&mut self) {
+        let Some(scene) = &self.scene else { return };
+        let n = scene.items.len();
+        if self.changed_of.len() == n {
+            return;
+        }
+        let mut of = vec![0u8; n];
+        for f in self.changes.iter().flat_map(|c| &c.changes.files) {
+            let Some(item) = scene.file_item(&f.path) else { continue };
+            of[item] = if f.status == recon_core::changes::Status::Added { 1 } else { 2 };
+            let mut at = scene.items[item].parent;
+            while let Some(p) = at.filter(|&p| scene.items[p].parent.is_some()) {
+                if of[p] == 0 {
+                    of[p] = 3;
+                }
+                at = scene.items[p].parent;
+            }
+            // What is inside a new file is new with it.
+            if of[item] == 1 {
+                continue;
+            }
+            for s in &f.syms {
+                if let Some(at) = s.sym.and_then(|id| scene.sym_item(item, id)) {
+                    of[at] = if s.status == recon_core::changes::Status::Added { 1 } else { 2 };
+                }
+            }
+        }
+        self.changed_of = of;
     }
 
     // ---- start here and domains ----------------------------------------------------
@@ -2047,6 +2362,8 @@ impl MapView {
         };
         self.close_flow();
         self.selected = None;
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, fade, self.now);
         let items: Vec<usize> = match &self.scene {
             Some(scene) => self.guide.domains[d].parts.iter().filter_map(|p| scene.file_item(p)).collect(),
             None => Vec::new(),
@@ -2139,6 +2456,8 @@ impl MapView {
         // A path has the map to itself.
         self.guide.choose_domain(None);
         self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guide.set_flow(Some(flow));
         let mut next = Play::new(self.now);
         if self.play.as_ref().is_some_and(|p| !p.leaving) || !play {
@@ -2474,6 +2793,8 @@ impl MapView {
                     cut: src.cut,
                     calls,
                     exits,
+                    changed: self.changes.as_ref().and_then(|c| c.file(&src.path)).map(|f| f.hunks.clone()).unwrap_or_default(),
+                    fresh: self.changes.as_ref().and_then(|c| c.file(&src.path)).is_some_and(|f| f.status == recon_core::changes::Status::Added),
                     aside: false,
                     walk_of: Some(Place { path: src.path.clone(), file: Some(file), sym, name: walk_name, line: if sym.is_some() { src.start } else { 0 } }),
                     next: None,
@@ -2488,6 +2809,8 @@ impl MapView {
                 cut: 0,
                 calls: Vec::new(),
                 exits: Vec::new(),
+                changed: Vec::new(),
+                fresh: false,
                 aside: false,
                 walk_of: None,
                 next: None,
@@ -2711,6 +3034,7 @@ impl MapView {
             || self.settle.active(now)
             || self.lit_mix.active(now)
             || self.domain_mix.active(now)
+            || self.changes_mix.active(now)
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.drawer.animating(now)
             || self.chat.animating(now)
@@ -2859,6 +3183,9 @@ impl MapView {
         self.ensure_domains();
         let dom_mix = self.domain_mix.value(now) * (1.0 - flow_mix);
         let dom = self.domain_lit.filter(|_| dom_mix > 0.001).map(|d| d as u8);
+        // What has changed, lit from the rail in the same way.
+        self.ensure_changed();
+        let chg_mix = self.changes_mix.value(now) * (1.0 - flow_mix);
 
         // What to draw: every placed item that is on screen, parents first.
         struct Draw {
@@ -2930,12 +3257,22 @@ impl MapView {
             }
             current = play.at.get(play.step).and_then(|&n| play.stops.get(n)).map(|s| s.item);
         }
+        let changed = |item: usize| -> u8 { self.changed_of.get(item).copied().unwrap_or(0) };
         let fade = |item: usize| -> f32 {
             let tests = if scene.items[item].tests { 0.62 } else { 1.0 };
             let dim = if lit.is_none() || near[item] { 1.0 } else { lerp(1.0, 0.32, lit_mix) };
             let aside = if reach.get(item).is_some_and(|r| r.is_some()) { 1.0 } else { lerp(1.0, 0.36, flow_mix) };
             let other = if dom.is_some_and(|d| self.domain_of.get(item) != Some(&d)) { lerp(1.0, 0.34, dom_mix) } else { 1.0 };
-            tests * dim * aside * other
+            let same = if chg_mix > 0.001 && changed(item) == 0 { lerp(1.0, 0.34, chg_mix) } else { 1.0 };
+            tests * dim * aside * other * same
+        };
+        // The colour an item wears for having changed.
+        let change_tint = |item: usize| -> Option<u32> {
+            match changed(item) {
+                1 => Some(NEW),
+                2 | 3 => Some(CHANGED),
+                _ => None,
+            }
         };
         // The colour an item wears for its domain, when it carries the mark.
         let marked = |item: usize| -> Option<(u32, bool)> {
@@ -2962,7 +3299,10 @@ impl MapView {
                     let border = match (selected, marked(d.item)) {
                         (true, _) => col(ACCENT, d.alpha),
                         (false, Some((tint, true))) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.75 * dom_mix), d.alpha),
-                        _ => col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha),
+                        _ => match change_tint(d.item).filter(|_| chg_mix > 0.001) {
+                            Some(tint) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.6 * chg_mix), d.alpha),
+                            None => col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha),
+                        },
                     };
                     window.paint_quad(quad(
                         bounds_of(&d.r),
@@ -3060,6 +3400,8 @@ impl MapView {
                         col(blend(CARD_BORDER, *tint, 0.55 * lit_mix), alpha)
                     } else if let Some((tint, true)) = marked(d.item) {
                         col(blend(CARD_BORDER, tint, 0.8 * dom_mix), alpha)
+                    } else if let Some(tint) = change_tint(d.item).filter(|_| chg_mix > 0.001) {
+                        col(blend(CARD_BORDER, tint, 0.8 * chg_mix), alpha)
                     } else {
                         col(CARD_BORDER, alpha)
                     };
@@ -3082,6 +3424,12 @@ impl MapView {
                         let share = (it.loc as f32 / scene.sibling_max(d.item) as f32).clamp(0.02, 1.0);
                         let room = d.r.w - (TEXT_LEFT + TEXT_RIGHT) * d.s;
                         plain(window, d.r.x + TEXT_LEFT * d.s, d.r.y + d.r.h - 6.5 * d.s, room * share, 1.6 * d.s, col(lang(it.lang), alpha * 0.4));
+                    }
+                    // A dot in the corner of what has changed, or holds something that has.
+                    if let Some(tint) = change_tint(d.item) {
+                        let size = (6.0 * d.s).max(2.5);
+                        let r = Rect { x: d.r.x + d.r.w - size - 6.0 * d.s, y: d.r.y + 6.0 * d.s, w: size, h: size };
+                        window.paint_quad(quad(bounds_of(&r), px(size / 2.0), col(tint, alpha * if changed(d.item) == 3 { 0.6 } else { 0.95 }), px(0.0), col(tint, 0.0), BorderStyle::Solid));
                     }
                 }
             });
@@ -3710,6 +4058,9 @@ impl MapView {
                 if self.timeline_ask == Some(id) {
                     self.timeline_failed(why.clone());
                 }
+                if self.told(id, None) == Some(false) {
+                    return;
+                }
                 self.chat.on_event(AiEvent::Failed { ask: id, why });
                 self.ask_ended(id);
             }
@@ -3867,6 +4218,9 @@ impl MapView {
                     continue;
                 }
                 AiEvent::Absent { ask } => {
+                    if self.told(*ask, None).is_some() {
+                        continue;
+                    }
                     // What was kept about this item is about code that has changed since.
                     if let Some((key, _)) = self.card_asks.remove(ask)
                         && self.notes.cards.remove(&key).is_some()
@@ -3876,6 +4230,10 @@ impl MapView {
                     continue;
                 }
                 AiEvent::Done { ask, text, stopped, .. } => {
+                    // Looked up without being asked for: the chat was never told of it.
+                    if self.told(*ask, (!*stopped).then_some(text.as_str())) == Some(false) {
+                        continue;
+                    }
                     if let Some((key, asked)) = self.card_asks.remove(ask) {
                         if !*stopped && !text.trim().is_empty() && self.notes.cards.get(&key) != Some(text) {
                             self.notes.cards.insert(key, text.clone());
@@ -3932,6 +4290,12 @@ impl MapView {
                     // The timeline says why itself, where it was asked for.
                     if self.timeline_ask == Some(*ask) {
                         self.timeline_failed(why.clone());
+                    }
+                    match self.told(*ask, None) {
+                        Some(false) => continue,
+                        // Why it failed is in the chat, which is where to look.
+                        Some(true) => self.chat.set_open(true, self.now),
+                        None => {}
                     }
                     if self.start_ask == Some(*ask) || self.domains_ask == Some(*ask) {
                         self.ask_ended(*ask);
@@ -4083,6 +4447,10 @@ impl MapView {
     /// Does what a click in the chat column asked for.
     pub fn chat_hit(&mut self, hit: Hit) {
         self.now = Instant::now();
+        // A place an answer cites is shown on the map, which the timeline is over.
+        if self.timeline.is_open() && matches!(hit, Hit::Cite { .. } | Hit::Map(_)) {
+            self.show_timeline(false);
+        }
         match hit {
             Hit::Cite { path, line } => self.go_cite(&path, line),
             Hit::Sent(msg) => self.inspect(msg),
@@ -4198,6 +4566,8 @@ impl MapView {
         self.close_flow();
         self.guide.choose_domain(None);
         self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guesses = vec![false; hops.len()];
         self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched: 0 });
         self.play = Some(Play::new(self.now));
@@ -4284,6 +4654,8 @@ impl MapView {
             cut: 0,
             calls: heads,
             exits: Vec::new(),
+            changed: Vec::new(),
+            fresh: false,
             aside: true,
             walk_of: None,
             next: None,

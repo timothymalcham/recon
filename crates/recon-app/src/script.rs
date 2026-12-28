@@ -43,6 +43,12 @@
 //! `milestone:<n>` picks the nth milestone and `timepart:<m>,<p>` goes to
 //! the pth part of the mth.
 //!
+//! For what changed: `changes` waits for the comparison, `changes:light`
+//! lights it on the map or puts the light away, `changes:since` compares
+//! with the next thing, `changes:seen` marks all of it as seen and
+//! `changes:tell` asks the model what it comes to. `changed:<n>` opens the
+//! nth listed file and `changed:<n>.<m>` reads its mth function.
+//!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
 //! `type` call the view directly and skip both.
@@ -306,6 +312,31 @@ impl Script {
                 "domain" => {
                     view.choose_domain(arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1)));
                     self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "changes" => {
+                    // Waits for the comparison, then does what was asked with it.
+                    if !view.changes_ready() {
+                        return None;
+                    }
+                    match arg {
+                        "" => {}
+                        "light" => view.act(crate::guide::Act::LightChanges),
+                        "since" => view.act(crate::guide::Act::Since),
+                        "seen" => view.mark_seen(),
+                        "tell" => view.tell_changes(true),
+                        other => eprintln!("script: changes:{other} is not a step"),
+                    }
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 500);
+                }
+                "changed" => {
+                    // `changed:<n>` opens the nth listed file; `changed:<n>.<m>` reads its mth function.
+                    let (file, sym) = arg.split_once('.').map(|(f, s)| (f, s.parse::<usize>().ok())).unwrap_or((arg, None));
+                    match (view.changed_file(file.parse::<usize>().unwrap_or(1).saturating_sub(1)), sym) {
+                        (Some(i), Some(m)) => view.act(crate::guide::Act::ChangedSym(i, m.saturating_sub(1))),
+                        (Some(i), None) => view.act(crate::guide::Act::Changed(i)),
+                        _ => eprintln!("script: no changed file {arg:?}"),
+                    }
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 500);
                 }
                 "goto" => {
                     let (path, line) = arg.rsplit_once(':').map(|(p, l)| (p, l.parse().unwrap_or(0))).unwrap_or((arg, 0));

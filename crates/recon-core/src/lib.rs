@@ -1,6 +1,7 @@
 //! Recon's code-intelligence engine: index a repository into SQLite and query it.
 
 pub mod atlas;
+pub mod changes;
 pub mod history;
 pub mod index;
 pub mod lang;

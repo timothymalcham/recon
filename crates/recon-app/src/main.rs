@@ -4,6 +4,7 @@
 //! that was open last, and failing that asks for one.
 
 mod canvas;
+mod changed;
 mod chat;
 mod drawer;
 mod engine;
