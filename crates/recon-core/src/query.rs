@@ -293,7 +293,7 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
             "SELECT d.id, COALESCE(p.name, ''), d.name, f.path, d.start_line, MIN(e.prov)
              FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
              LEFT JOIN symbols p ON p.id = d.parent_id
-             WHERE e.src_sym = ?1 AND e.kind IN (1, 2) AND d.kind IN (2, 3) AND d.id != ?1
+             WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND d.id != ?1
              GROUP BY d.id ORDER BY MIN(e.line)",
         )?;
         let rows = stmt.query_map([id], |r| {
@@ -488,7 +488,8 @@ pub enum Start {
 /// Paths from `start` to the boundaries it can reach, most trustworthy first.
 /// The walk is bounded in depth and size, prefers resolved calls over name
 /// matches, never enters test code, and reports each boundary function once,
-/// by its cheapest path.
+/// by its cheapest path. A component that is rendered is entered as a
+/// function that is called is: `<Form />` runs `Form`.
 pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
@@ -504,9 +505,9 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         Start::File(file) => -file,
     };
     let mut callees = c.prepare_cached(
-        "SELECT e.dst_sym, MIN(e.prov), MIN(e.line)
+        "SELECT e.dst_sym, MIN(e.prov), MIN(e.line), MIN(e.kind) = 4
          FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
-         WHERE e.src_sym = ?1 AND e.kind IN (1, 2) AND d.kind IN (2, 3) AND f.flags & 2 = 0
+         WHERE e.src_sym = ?1 AND e.kind IN (1, 2, 4) AND d.kind IN (2, 3) AND f.flags & 2 = 0
          GROUP BY e.dst_sym",
     )?;
     let mut marks = c.prepare_cached("SELECT kind, lib, line FROM boundaries WHERE src_sym = ?1 ORDER BY kind")?;
@@ -515,11 +516,11 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
     // and through the classes it extends. The last column says which of the
     // two a row is.
     let mut members = c.prepare_cached(
-        "SELECT s.id, 2, s.start_line, 0 FROM symbols k JOIN files f ON f.id = k.file_id
+        "SELECT s.id, 2, s.start_line, 0, 0 FROM symbols k JOIN files f ON f.id = k.file_id
          JOIN symbols s ON s.id BETWEEN f.sym_base AND f.sym_base + f.sym_count - 1
          WHERE k.id = ?1 AND s.parent_id = k.id AND s.kind = 3 AND f.flags & 2 = 0
          UNION ALL
-         SELECT e.dst_sym, MIN(e.prov), MIN(e.line), 1
+         SELECT e.dst_sym, MIN(e.prov), MIN(e.line), 1, 0
          FROM edges e JOIN symbols d ON d.id = e.dst_sym JOIN files f ON f.id = d.file_id
          WHERE e.src_sym = ?1 AND e.kind = 5 AND d.kind = 8 AND f.flags & 2 = 0
          GROUP BY e.dst_sym",
@@ -529,10 +530,11 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         classes.insert(origin);
     }
 
-    // Cheapest-first walk. node → (cost, came from, provenance and line of that step).
-    let mut best: HashMap<i64, (u32, Option<i64>, u8, u32)> = HashMap::new();
+    // Cheapest-first walk. node → (cost, came from, provenance and line of
+    // that step, whether it is a render).
+    let mut best: HashMap<i64, (u32, Option<i64>, u8, u32, bool)> = HashMap::new();
     let mut heap = BinaryHeap::new();
-    best.insert(origin, (0, None, 0, 0));
+    best.insert(origin, (0, None, 0, 0, false));
     heap.push(Reverse((0u32, origin)));
     let mut ends: Vec<(u32, i64, Vec<(Boundary, String, u32)>)> = Vec::new();
     let mut visited = 0;
@@ -556,22 +558,22 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         if cost >= MAX_COST || visited >= MAX_VISITED {
             continue;
         }
-        let next: Vec<(i64, u8, u32)> = if classes.contains(&node) {
+        let next: Vec<(i64, u8, u32, bool)> = if classes.contains(&node) {
             let found: Vec<(i64, u8, u32, bool)> =
                 members.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             classes.extend(found.iter().filter(|f| f.3).map(|f| f.0));
-            found.into_iter().map(|f| (f.0, f.1, f.2)).collect()
+            found.into_iter().map(|f| (f.0, f.1, f.2, false)).collect()
         } else {
-            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+            callees.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        for (dst, prov, line) in next {
+        for (dst, prov, line, rendered) in next {
             // A step up to a base class costs one more, so that a class's own
             // method is the path taken when both lead to the same place.
             let step = if prov >= Prov::Heuristic as u8 { GUESS_COST } else { 1 } + classes.contains(&dst) as u32;
             let total = cost + step;
-            let slot = best.entry(dst).or_insert((u32::MAX, None, 0, 0));
+            let slot = best.entry(dst).or_insert((u32::MAX, None, 0, 0, false));
             if total < slot.0 {
-                *slot = (total, Some(node), prov, line);
+                *slot = (total, Some(node), prov, line, rendered);
                 heap.push(Reverse((total, dst)));
             }
         }
@@ -589,15 +591,15 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         let mut hops = Vec::new();
         let mut cur = Some(end);
         while let Some(node) = cur {
-            let (_, from, prov, via_line) = best[&node];
+            let (_, from, prov, via_line, rendered) = best[&node];
             let hop = if node < 0 {
                 let path: String = c.query_row("SELECT path FROM files WHERE id = ?1", [-node], |r| r.get(0))?;
-                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov, via_line, rendered: false }
+                Hop { sym: None, name: "(file scope)".into(), path, line: 1, prov, via_line, rendered }
             } else {
                 label.query_row([node], |r| {
                     let (owner, name): (String, String) = (r.get(0)?, r.get(1)?);
                     let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
-                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line, rendered: false })
+                    Ok(Hop { sym: Some(node), name, path: r.get(2)?, line: r.get(3)?, prov, via_line, rendered })
                 })?
             };
             hops.push(hop);
@@ -626,12 +628,11 @@ pub struct Way {
 /// cheapest way there. `targets` are functions, methods or classes.
 ///
 /// This is the walk of `flows` run backwards from all the targets at once,
-/// with the same steps at the same costs. It differs in two things. A walk
+/// with the same steps at the same costs. It differs in one thing. A walk
 /// forward stops where the code leaves the process, because that is where a
 /// flow ends; here a function that leaves the process is passed through,
-/// since what it calls afterwards still runs. And a component that is
-/// rendered counts as run by what renders it, which a flow does not follow.
-/// Libraries are not listed: a library is entered wherever its callers choose.
+/// since what it calls afterwards still runs. Libraries are not listed: a
+/// library is entered wherever its callers choose.
 pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -791,7 +792,8 @@ pub fn flows_text(store: &Store, what: &str, limit: usize) -> Result<String> {
         let touches: Vec<String> = f.boundaries.iter().map(|(k, lib, _)| format!("{} ({lib})", k.label())).collect();
         out.push_str(&format!("→ {}\n", touches.join(", ")));
         for (i, h) in f.hops.iter().enumerate() {
-            out.push_str(&format!("{}{}  {}:{}{}\n", "  ".repeat(i + 1), h.name, h.path, h.line, prov_mark(h.prov.max(1))));
+            let how = if h.rendered { "  (rendered)" } else { "" };
+            out.push_str(&format!("{}{}  {}:{}{}{how}\n", "  ".repeat(i + 1), h.name, h.path, h.line, prov_mark(h.prov.max(1))));
         }
     }
     Ok(out)

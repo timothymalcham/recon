@@ -554,6 +554,55 @@ class Plain(Base):
 }
 
 #[test]
+fn a_path_goes_on_through_what_a_page_renders() {
+    let repo = build(
+        "rendered",
+        &[
+            ("web/package.json", r#"{ "name": "web", "dependencies": { "next": "15.0.0" } }"#),
+            (
+                "web/app/orders/page.tsx",
+                r#"import { OrderList } from "../../parts/OrderList";
+
+export default function Page() {
+  return (
+    <main>
+      <OrderList />
+    </main>
+  );
+}
+"#,
+            ),
+            (
+                "web/parts/OrderList.tsx",
+                r#"import { loadOrders } from "./orders";
+
+export function OrderList() {
+  const orders = loadOrders();
+  return <ul>{orders}</ul>;
+}
+"#,
+            ),
+            ("web/parts/orders.ts", "export function loadOrders() {\n  return fetch(\"https://orders.example.com\");\n}\n"),
+            // A file of tests beside the code is test code, and no path enters it.
+            ("web/parts/tests.ts", "import { loadOrders } from \"./orders\";\n\nexport function check() {\n  return loadOrders();\n}\n"),
+        ],
+    );
+    let entry = query::entries(&repo.store).unwrap().into_iter().find(|e| e.name == "/orders").unwrap();
+    let flows = query::flows(&repo.store, query::Start::Function(entry.sym.unwrap()), 4).unwrap();
+    let flow = flows.first().expect("the page reaches the network through what it renders");
+    assert_eq!(flow.hops.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Page", "OrderList", "loadOrders"]);
+    assert_eq!(flow.hops.iter().map(|h| (h.rendered, h.via_line)).collect::<Vec<_>>(), [(false, 0), (true, 6), (false, 4)]);
+    assert_eq!(flow.name_matched, 0);
+    let text = query::flows_text(&repo.store, "/orders", 4).unwrap();
+    assert!(text.contains("OrderList  web/parts/OrderList.tsx:3  (rendered)"), "{text}");
+    // The call tree below the page has the component in it too.
+    let tree = query::trace(&repo.store, "Page", 3, 2000).unwrap();
+    assert!(tree.contains("OrderList") && tree.contains("loadOrders"), "{tree}");
+    let tests: i64 = repo.store.conn.query_row("SELECT COUNT(*) FROM files WHERE flags & 2 != 0 AND path = 'web/parts/tests.ts'", [], |r| r.get(0)).unwrap();
+    assert_eq!(tests, 1);
+}
+
+#[test]
 fn routes_follow_an_edit() {
     let api = |path: &str| format!("from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get(\"{path}\")\ndef a():\n    return 1\n");
     let repo = build("edit", &[("api.py", &api("/a"))]);
