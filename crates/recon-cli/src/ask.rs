@@ -207,6 +207,19 @@ pub fn start(root: &Path, db: &Path, common: &Common) -> Result<()> {
     Ok(())
 }
 
+/// Says what a change comes to.
+pub fn changes(root: &Path, db: &Path, since: String, found: &recon_core::changes::Changes, common: &Common) -> Result<()> {
+    let repo = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let digest = recon_core::changes::digest(found, recon_ai::cards::CHANGE_TOKENS);
+    if common.dry {
+        dry(&[("instructions", recon_ai::broker::NARRATOR), ("message", &recon_ai::cards::changes_prompt(&repo, &since, &digest))]);
+        return Ok(());
+    }
+    let session = session(root, db, common)?;
+    run(&session, 1, Kind::Changes { since, digest }, common)?;
+    Ok(())
+}
+
 /// Groups the map's parts into domains.
 pub fn domains(root: &Path, db: &Path, common: &Common) -> Result<()> {
     let root = root.canonicalize()?;

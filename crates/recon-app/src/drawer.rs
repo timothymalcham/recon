@@ -75,6 +75,10 @@ pub struct Shown {
     pub calls: Vec<u32>,
     /// Line numbers where the function leaves the process.
     pub exits: Vec<u32>,
+    /// Runs of lines that differ from what the reader is comparing with.
+    pub changed: Vec<(u32, u32)>,
+    /// The whole file is new, so the lines are marked as new and not as changed.
+    pub fresh: bool,
     /// Not code from the repository: what was sent to the model.
     pub aside: bool,
     /// What a walkthrough of this code would be asked about. None when it
@@ -437,6 +441,10 @@ impl Drawer {
                     let mid = (n as f32 + 0.5) * LINE_H;
                     ((mid - top).min(top + height - mid) / (LINE_H * 0.5) + 1.0).clamp(0.0, 1.0)
                 });
+                // A thin bar down the edge of the lines that have changed.
+                if shown.changed.iter().any(|(a, b)| number >= *a && number <= *b) {
+                    fill(window, &Rect { x: body.x + 1.0, y: y - 1.0, w: 2.5, h: LINE_H }, col(if shown.fresh { NEW } else { CHANGED }, 0.85));
+                }
                 if let Some(color) = mark {
                     if lit.is_none() {
                         fill(window, &Rect { x: body.x + 1.0, y: y - 1.0, w: full, h: LINE_H }, col(color, 0.13));
@@ -529,6 +537,11 @@ impl Drawer {
             shown.calls,
             shown.exits
         );
+        if !shown.changed.is_empty() {
+            let last = shown.start + shown.lines.len().saturating_sub(1) as u32;
+            let here: Vec<String> = shown.changed.iter().filter(|(a, b)| *a <= last && *b >= shown.start).map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect();
+            out.push_str(&format!(" | changed lines {}", here.join(", ")));
+        }
         if self.asking {
             out.push_str("\nwalk: asked for");
         }

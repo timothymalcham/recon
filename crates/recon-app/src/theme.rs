@@ -99,6 +99,12 @@ pub const PANEL: u32 = 0x0d0f12;
 /// The guide rail and the code drawer.
 pub const RAIL: u32 = 0x0f1115;
 
+/// What is new since the point compared with, what is different, and what
+/// is gone. Three of the domain hues, so both palettes already have them.
+pub const NEW: u32 = 0x8fc98f;
+pub const CHANGED: u32 = 0xe0a56b;
+pub const GONE: u32 = 0xd98a94;
+
 pub fn col(hex: u32, alpha: f32) -> Hsla {
     let mut color: Hsla = rgb(resolve(hex)).into();
     color.a = alpha;

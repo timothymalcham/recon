@@ -83,6 +83,9 @@ pub enum Kind {
     Start,
     /// The map's parts grouped into areas of responsibility.
     Domains,
+    /// What a change comes to. `since` says what it is compared with, and
+    /// `digest` is the change as the index and git describe it.
+    Changes { since: String, digest: String },
 }
 
 pub struct Ask {
@@ -328,6 +331,10 @@ impl Worker {
                 let (prompt, _) = cards::walk_prompt(&store, &self.root, &self.repo, &place, from)?;
                 drop(store);
                 self.narrate(ask.id, "walk", prompt, ask.effort, ask.kept_only).map(|_| ())
+            }
+            Kind::Changes { since, digest } => {
+                let prompt = cards::changes_prompt(&self.repo, &since, &digest);
+                self.narrate(ask.id, "changes", prompt, ask.effort, ask.kept_only).map(|_| ())
             }
             Kind::Start => {
                 let store = Store::open_reader(&self.db)?;
@@ -715,6 +722,12 @@ impl Worker {
                     .join("\n");
                 (text, prompt, Vec::new(), Vec::new())
             }
+            Kind::Changes { since, digest } => (
+                format!("What the change since {since} does taken as a whole, the places most worth reading to understand it, and what it newly reaches outside the process, in the few sentences this stand-in would write."),
+                cards::changes_prompt(&self.repo, since, digest),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
         let label = match &ask.kind {
             Kind::Chat { .. } => "chat",
@@ -723,6 +736,7 @@ impl Worker {
             Kind::Walk { .. } => "walk",
             Kind::Start => "start",
             Kind::Domains => "domains",
+            Kind::Changes { .. } => "changes",
         };
         let key = cards::fingerprint(label, "stand-in", &message);
         let kept = self.stood_in.get(&key).cloned().filter(|_| label != "chat");

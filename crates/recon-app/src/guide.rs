@@ -4,14 +4,18 @@
 //! paths come from the index. "Start here" and the domains are the model's,
 //! asked for by the reader, shown as given and marked as such.
 
+use std::sync::Arc;
+
 use gpui::{App, Bounds, ContentMask, SharedString, Window, point, px, size};
 use recon_ai::cards::{Domain, Suggested};
 use recon_core::project::EntryKind;
 use recon_core::query::{EntryPoint, Flow, Hit};
 use recon_core::resolve::boundary::Boundary;
 
+use crate::changed::{Loaded, Since, tint};
 use crate::geom::Rect;
 use crate::pen::{Face, Pen};
+use recon_core::changes::Status;
 use crate::theme::*;
 
 pub const RAIL_W: f32 = 276.0;
@@ -21,6 +25,8 @@ const FIND_H: f32 = 44.0;
 const PAD: f32 = 18.0;
 /// How many of a kind of entry point are listed before "Show all".
 const FIRST: usize = 8;
+/// How many of a changed file's functions and types are listed.
+const MOST_SYMS: usize = 18;
 /// How many paths are worked out from one start.
 pub const MAX_FLOWS: usize = 12;
 
@@ -46,8 +52,23 @@ pub enum Act {
     Part(usize, usize),
     /// Start from the nth function found by name.
     Pick(usize),
+    /// Compare with the next thing there is to compare with.
+    Since,
+    /// List what is different in the nth changed file, and show it on the map.
+    Changed(usize),
+    /// Read one changed function: the file, then the function in it.
+    ChangedSym(usize, usize),
+    /// Light what has changed on the map, or put the light away.
+    LightChanges,
+    /// List every changed file.
+    AllChanged,
+    /// Take everything as it is now for seen.
+    Seen,
+    /// Ask the model what the change comes to.
+    TellChanges,
 }
 
+#[derive(Clone, Copy)]
 enum Look {
     Section,
     /// Something to click that asks for something.
@@ -64,6 +85,10 @@ enum Look {
     Note,
     All,
     Deeper,
+    /// What the code is compared with, and a way to another comparison.
+    Switch,
+    ChangedFile { status: Status, chosen: bool, code: bool },
+    ChangedSym { status: Status },
 }
 
 struct Row {
@@ -113,6 +138,20 @@ pub struct Guide {
     /// Entries from here on are functions the reader picked to start from,
     /// not entry points the index found.
     picks_from: usize,
+    /// What has changed, once it has been worked out. None where there is
+    /// no git repository to compare with.
+    pub changed: Option<Arc<Loaded>>,
+    /// The changed file whose functions are listed, by its path.
+    pub changed_open: Option<String>,
+    changed_all: bool,
+    /// What has changed is lit on the map.
+    pub changed_lit: bool,
+    /// The reader chose what to compare with: the section stays at the top
+    /// even when that comes to nothing.
+    pub changed_picked: bool,
+    /// What the model said the change comes to.
+    pub told: Option<String>,
+    asking_told: bool,
 }
 
 const KINDS: [(EntryKind, &str); 4] =
@@ -224,6 +263,139 @@ impl Guide {
             self.domain = domain;
             self.stale = true;
         }
+    }
+
+    /// Takes a comparison. The file that was open stays open if it is still in it.
+    pub fn set_changed(&mut self, changed: Option<Arc<Loaded>>) {
+        if let Some(open) = &self.changed_open
+            && !changed.as_ref().is_some_and(|c| c.file(open).is_some())
+        {
+            self.changed_open = None;
+        }
+        if changed.as_ref().is_none_or(|c| c.changes.files.is_empty()) {
+            self.changed_lit = false;
+        }
+        self.changed = changed;
+        self.stale = true;
+    }
+
+    pub fn open_changed(&mut self, path: Option<String>) {
+        if self.changed_open != path {
+            self.changed_open = path;
+            self.stale = true;
+        }
+    }
+
+    pub fn light_changed(&mut self, on: bool) {
+        if self.changed_lit != on {
+            self.changed_lit = on;
+            self.stale = true;
+        }
+    }
+
+    pub fn set_told(&mut self, told: Option<String>, asking: bool) {
+        if self.told != told || self.asking_told != asking {
+            (self.told, self.asking_told) = (told, asking);
+            self.stale = true;
+        }
+    }
+
+    /// The rows of "What changed". Each row's `y` is the gap above it.
+    fn changed_rows(&self, pen: &Pen, room: f32, window: &mut Window) -> Vec<Row> {
+        let Some(loaded) = &self.changed else { return Vec::new() };
+        let changes = &loaded.changes;
+        let mut out: Vec<Row> = Vec::new();
+        let mut add = |gap: f32, h: f32, act: Option<Act>, look: Look, first: SharedString, second: SharedString| out.push(Row { y: gap, h, act, look, first, second });
+        let faint = Look::Body { indent: 2.0, faint: true };
+        add(0.0, 30.0, None, Look::Section, "WHAT CHANGED".into(), loaded.since.short().into());
+        let other = loaded.choices.len() > 1;
+        add(0.0, 25.0, other.then_some(Act::Since), Look::Switch, pen.fit(&loaded.said, Face::Plain, 12.0, room - 52.0, window), if other { "switch" } else { "" }.into());
+        if changes.files.is_empty() {
+            add(0.0, 20.0, None, faint, "Nothing has changed.".into(), "".into());
+            return out;
+        }
+        let files = if changes.files.len() == 1 { "1 file".to_string() } else { format!("{} files", changes.files.len()) };
+        for line in pen.wrap(&format!("{files}. {}.", loaded.summary().trim_end_matches('.')), Face::Plain, 11.5, room - 4.0, window) {
+            add(0.0, 17.0, None, Look::Body { indent: 2.0, faint: false }, line, "".into());
+        }
+        if !changes.routes.is_empty() {
+            let more = changes.routes.len().saturating_sub(4);
+            let named = changes.routes.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            let said = if more > 0 { format!("Routes: {named} and {more} more.") } else { format!("Routes: {named}.") };
+            for line in pen.wrap(&said, Face::Plain, 11.5, room - 4.0, window).into_iter().take(4) {
+                add(0.0, 17.0, None, Look::Body { indent: 2.0, faint: false }, pen.fit(&line, Face::Plain, 11.5, room - 4.0, window), "".into());
+            }
+        }
+        // What the model makes of it, when it has been asked.
+        match &self.told {
+            _ if self.asking_told => add(6.0, 22.0, None, faint, "Reading the change\u{2026}".into(), "".into()),
+            Some(told) => {
+                let mut gap = 6.0;
+                for line in pen.wrap(told, Face::Plain, 11.5, room - 4.0, window).into_iter().take(14) {
+                    let line = pen.fit(&line, Face::Plain, 11.5, room - 4.0, window);
+                    add(std::mem::take(&mut gap), 17.0, None, Look::Body { indent: 2.0, faint: false }, line, "".into());
+                }
+                add(0.0, 18.0, None, faint, "The model's reading of the list below.".into(), "".into());
+            }
+            None => add(4.0, 25.0, Some(Act::TellChanges), Look::Link, "Say what this comes to".into(), "".into()),
+        }
+        add(0.0, 24.0, Some(Act::LightChanges), Look::All, if self.changed_lit { "Stop showing it on the map" } else { "Show it on the map" }.into(), "".into());
+        let limit = if self.changed_all || loaded.order.len() <= FIRST + 2 { loaded.order.len() } else { FIRST };
+        let mut gap = 4.0;
+        for (n, &i) in loaded.order.iter().enumerate() {
+            let f = &changes.files[i];
+            let chosen = self.changed_open.as_deref() == Some(f.path.as_str());
+            if n >= limit && !chosen {
+                continue;
+            }
+            let count: SharedString = format!("+{} \u{2212}{}", f.added, f.removed).into();
+            let count_w = pen.width(&count, Face::Plain, 10.5, window);
+            // The end of a path says more than its start.
+            let name = pen.fit_end(&f.path, Face::Plain, 12.0, room - 30.0 - count_w, window);
+            add(std::mem::take(&mut gap), 25.0, f.code.then_some(Act::Changed(i)), Look::ChangedFile { status: f.status, chosen, code: f.code }, name, count);
+            if !chosen {
+                continue;
+            }
+            if let Some(was) = &f.was {
+                add(0.0, 17.0, None, Look::Body { indent: 20.0, faint: true }, pen.fit_end(&format!("was {was}"), Face::Plain, 11.0, room - 24.0, window), "".into());
+            }
+            if f.rough {
+                for line in pen.wrap("It was already being edited then, so this is everything since the commit.", Face::Plain, 11.0, room - 24.0, window) {
+                    add(0.0, 16.0, None, Look::Body { indent: 20.0, faint: true }, line, "".into());
+                }
+            }
+            if f.syms.is_empty() {
+                let why = if f.status == Status::Removed { "The file is gone." } else { "No function or type in it is different." };
+                add(0.0, 18.0, None, Look::Body { indent: 20.0, faint: true }, why.into(), "".into());
+            }
+            for (k, s) in f.syms.iter().enumerate().take(MOST_SYMS) {
+                let act = (s.status != Status::Removed).then_some(Act::ChangedSym(i, k));
+                let name = pen.fit(&format!("{} {}", s.kind.label(), s.name), Face::Plain, 11.5, room - 78.0, window);
+                add(0.0, 22.0, act, Look::ChangedSym { status: s.status }, name, s.status.label().into());
+                // Where its changed lines leave the process.
+                if let Some((kind, lib, _)) = s.reaches.first() {
+                    let reach = pen.fit(&format!("\u{2192} {} \u{00b7} {lib}", kind.label()), Face::Plain, 10.5, room - 40.0, window);
+                    add(0.0, 16.0, act, Look::Body { indent: 34.0, faint: true }, reach, "".into());
+                }
+            }
+            if f.syms.len() > MOST_SYMS {
+                add(0.0, 18.0, None, Look::Body { indent: 20.0, faint: true }, format!("and {} more", f.syms.len() - MOST_SYMS).into(), "".into());
+            }
+            gap = 6.0;
+        }
+        if loaded.order.len() > limit {
+            add(0.0, 26.0, Some(Act::AllChanged), Look::All, format!("Show all {}", loaded.order.len()).into(), "".into());
+        }
+        if loaded.since == Since::Visit {
+            add(0.0, 26.0, Some(Act::Seen), Look::All, "Mark all of it as seen".into(), "".into());
+        }
+        out
+    }
+
+    /// Whether "What changed" goes above everything else. It does when it
+    /// has something in it, or the reader has been choosing what to compare with.
+    fn changed_first(&self) -> bool {
+        self.changed.as_ref().is_some_and(|c| !c.changes.files.is_empty()) || self.changed_picked
     }
 
     pub fn set_lead(&mut self, lead: Option<usize>) {
@@ -356,6 +528,17 @@ impl Guide {
             self.height = y + 16.0;
             self.rows = rows;
             return;
+        }
+        let changed = self.changed_rows(pen, room, window);
+        let changed_first = self.changed_first();
+        if changed_first {
+            for row in &changed {
+                y += row.y;
+                push(row.h, row.act, row.look, row.first.clone(), row.second.clone(), &mut y);
+            }
+            if !changed.is_empty() {
+                y += 8.0;
+            }
         }
         // Where to start: the model's suggestion, once it has been asked for.
         push(30.0, None, Look::Section, "START HERE".into(), if self.start.is_some() { "suggested" } else { "" }.into(), &mut y);
@@ -514,6 +697,12 @@ impl Guide {
             }
             y += 6.0;
         }
+        if !changed_first {
+            for row in &changed {
+                y += row.y;
+                push(row.h, row.act, row.look, row.first.clone(), row.second.clone(), &mut y);
+            }
+        }
         self.height = y + 16.0;
         self.rows = rows;
     }
@@ -536,6 +725,10 @@ impl Guide {
         let act = self.rows.get(self.row_at(rail, x, y)?)?.act?;
         if let Act::All(group) = act {
             self.all[group] = true;
+            self.stale = true;
+        }
+        if act == Act::AllChanged {
+            self.changed_all = true;
             self.stale = true;
         }
         Some(act)
@@ -709,6 +902,34 @@ impl Guide {
                         let color = if hovered { col(ACCENT, 1.0) } else { col(ACCENT, 0.75) };
                         pen.text(&row.first, Face::Plain, x + 54.0, top + 5.0, 11.5, color, window, cx);
                     }
+                    Look::Switch => {
+                        if hovered {
+                            band(0.0, 0.5, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 2.0, top + 5.0, 12.0, col(TEXT, 0.9), window, cx);
+                        if !row.second.is_empty() {
+                            let w = pen.width(&row.second, Face::Plain, 10.5, window);
+                            pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 6.5, 10.5, col(ACCENT, if hovered { 1.0 } else { 0.75 }), window, cx);
+                        }
+                    }
+                    Look::ChangedFile { status, chosen, code } => {
+                        if chosen || hovered {
+                            band(0.0, if chosen { 0.95 } else { 0.5 }, window);
+                        }
+                        round(window, &Rect { x: x + 3.0, y: top + 9.0, w: 7.0, h: 7.0 }, 3.5, col(tint(status), if code { 0.95 } else { 0.5 }));
+                        pen.text(&row.first, Face::Plain, x + 20.0, top + 4.5, 12.0, col(TEXT, if chosen { 1.0 } else if code { 0.9 } else { 0.55 }), window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.5, window);
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 6.5, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+                    }
+                    Look::ChangedSym { status } => {
+                        if hovered {
+                            band(14.0, 0.45, window);
+                        }
+                        let gone = status == Status::Removed;
+                        pen.text(&row.first, Face::Plain, x + 20.0, top + 3.5, 11.5, if gone { col(TEXT_FAINT, 1.0) } else { col(TEXT, if hovered { 0.95 } else { 0.78 }) }, window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.0, window);
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 5.0, 10.0, col(tint(status), 0.9), window, cx);
+                    }
                 }
             }
             // How far down the list is, when it is longer than the rail.
@@ -737,6 +958,25 @@ impl Guide {
             let named: Vec<String> =
                 self.domains.iter().enumerate().map(|(d, dom)| format!("{}{} ({})", if self.domain == Some(d) { ">" } else { "" }, dom.name, dom.parts.len())).collect();
             out.push(format!("  domains: {}", named.join(", ")));
+        }
+        if let Some(loaded) = &self.changed {
+            let c = &loaded.changes;
+            out.push(format!(
+                "  changed ({}{}{}): {} files, {} | {}",
+                loaded.since.short(),
+                if self.changed_lit { ", lit" } else { "" },
+                if self.changed_first() { "" } else { ", at the foot" },
+                c.files.len(),
+                loaded.summary(),
+                loaded.order.iter().take(6).map(|&i| format!("{} {} +{} -{}", c.files[i].status.label(), c.files[i].path, c.files[i].added, c.files[i].removed)).collect::<Vec<_>>().join(", ")
+            ));
+            if let Some(f) = self.changed_open.as_ref().and_then(|p| loaded.file(p)) {
+                let syms: Vec<String> = f.syms.iter().take(8).map(|s| format!("{} {}{}", s.status.label(), s.name, s.reaches.first().map(|r| format!(" -> {}", r.0.label())).unwrap_or_default())).collect();
+                out.push(format!("  changed in {}: {}", f.path, syms.join(", ")));
+            }
+            if let Some(told) = &self.told {
+                out.push(format!("  the change, as told: {told}"));
+            }
         }
         let Some(chosen) = self.chosen else { return out };
         out.push(format!("  from {} ({} flows)", self.entries[chosen].name, self.flows.len()));

@@ -48,6 +48,27 @@ enum Cmd {
     /// List where execution starts: programs, declared commands, library roots,
     /// and the routes of a web application.
     Entries { path: PathBuf },
+    /// What is different from an earlier commit: the functions and types
+    /// that are new, changed or gone, and what the changed lines reach.
+    /// Reads git and the index; sends nothing anywhere.
+    Changes {
+        path: PathBuf,
+        /// A commit, branch or tag. Omitted compares with the last commit.
+        #[arg(long)]
+        since: Option<String>,
+        /// Compare with where this branch left the main branch.
+        #[arg(long)]
+        branch: bool,
+        /// How many files to list.
+        #[arg(long, default_value_t = 40)]
+        files: usize,
+        /// Have the model say what the change comes to. One request with no
+        /// tools; kept until the change is a different one.
+        #[arg(long)]
+        sum: bool,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
     /// Show the paths from an entry point or function to code that leaves the
     /// process (database, network, filesystem, queue, process).
     Flows {
@@ -339,6 +360,27 @@ fn main() -> Result<()> {
                 println!("{:<8} {}  {}:{}  ({})", e.kind.label(), e.name, e.path, e.line, e.detail);
             }
             println!("-- {} entry points", found.len());
+        }
+        Cmd::Changes { path, since, branch, files, sum, model } => {
+            let root = path.canonicalize()?;
+            // Read only: an index that is not there is done without, not made.
+            let store = Store::open_reader(&db_for(&cli.db, &path)).ok();
+            let t = Instant::now();
+            let since = match since {
+                Some(s) => s,
+                None if branch => recon_core::changes::branch_point(&root).unwrap_or_else(|| "HEAD".to_string()),
+                None => "HEAD".to_string(),
+            };
+            let found = recon_core::changes::compare(&root, store.as_ref(), &since)?;
+            if sum {
+                drop(store);
+                let since = format!("the commit \"{}\"", recon_core::changes::describe(&root, &found.base));
+                return ask::changes(&root, &db_for(&cli.db, &path), since, &found, &model.common());
+            }
+            println!("since {}", recon_core::changes::describe(&root, &found.base));
+            let out = recon_core::changes::text(&found, files);
+            print!("{out}");
+            println!("-- {:.1} ms, ≈{} tokens", t.elapsed().as_secs_f64() * 1000.0, query::approx_tokens(&out));
         }
         Cmd::Flows { path, start, limit } => {
             let store = Store::open(&db_for(&cli.db, &path))?;

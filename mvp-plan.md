@@ -121,7 +121,7 @@ Each step of a flow also carries the line in the step before it where the call i
 
 ## Interface
 
-Left: the **guide rail** (Start here, Entry points, Flows, Domains). Centre: the **canvas**. Right: **chat**. A **code drawer** slides in when you drill down.
+Left: the **guide rail** (What changed, Start here, Entry points, Flows, Domains). Centre: the **canvas**. Right: **chat**. A **code drawer** slides in when you drill down.
 
 Principles for the calm feel:
 
@@ -669,12 +669,47 @@ Not done, and not checked:
 - A kept "Start here" or domains answer for a repository whose endings changed is asked for again the next time it is wanted, since what is sent changed.
 - Light theme, and zed, were not looked at again.
 
+**Phase 9. What changed.** **Built, and checked by tests, from the command line on this repository, ripgrep and vscode, and by script in the app on the FastAPI template. One request was sent to the model. Nobody has used it by hand.** The reader this is for is someone whose code is being written while they are not looking. The question is "what is different from when I last understood this", and the answer should be in functions and where they lead, not in line numbers.
+
+How it works:
+
+- **The comparison** (`recon-core/src/changes.rs`). Git says which files differ from a commit and on which lines; files git has never been told about count as new. Each changed file of a language Recon reads is then read twice, as it was at the commit and as it is, and the two lists of symbols are compared by name and kind. A symbol is *new*, *removed*, or *changed* when the lines that are its own differ. Lines belonging to something declared inside it are not its own, and neither are the comments and attributes written above a member, so adding a documented method does not make its class "changed". Blank lines are ignored, and moving a function within a file changes nothing. Git is run as a program and only asked to read; no library was added.
+- **What the index adds.** For each new or changed function still in the index: the repository functions called on its changed lines, and the ways out of the process on them (database, network, files, another program, the reply). A route is part of the change when the line that declares it changed, its file is new, or the function that answers it is new.
+- **Three things to compare with.** The last commit ("not yet committed"), where the branch left the main one, and **your last visit**.
+- **A visit** is the commit that was checked out plus a fingerprint of every file that differed from it, kept in `<index>.seen.json`. Code files that were being edited are also kept as they were, compressed, in `<index>.seen/`, up to 4 MB a visit, so the next visit is compared with what was actually on screen and not with the commit. A file that was mid-edit then and reads the same now is not listed. One that was put back to what the commit has, or was new then and is gone, is listed, though git sees no difference. Where nothing was kept, the file is compared with the commit and says so.
+- **When a visit ends.** Opening a repository after 30 minutes away, or coming back to the window after 30 minutes away, makes what was last looked at the thing compared with. "Mark all of it as seen" does it at once. What "last looked at" means is the repository as it was the last time the index caught up while the window was in front, or when the window was left.
+- **In the app.** A section at the top of the rail when there is anything in it, at the foot when there is not: what it is compared with and a switch to the next comparison, counts, the routes, and the files, most changed first, tests after other code. A file opens to its functions, each with where its changed lines leave the process. Clicking a file shows it on the map; clicking a function opens it in the drawer with a bar down the lines that changed. Boxes that changed carry a dot, green for new and amber for changed, as does every box holding one. "Show it on the map" steps everything else back, as a domain does, and brings the files out if there are 24 or fewer. The comparison is worked out on another thread after every index and whenever the window comes forward.
+- **The model's part** is one request with no tools: what the commits say, then the list above cut to about 1,500 tokens, asking for three to five sentences. It is asked for by the reader and kept until the change is a different one; without being asked, only a kept answer is looked for, which sends nothing.
+- `recon changes <repo> [--since <commit>] [--branch] [--sum [--dry]]` prints the same thing.
+
+Checked:
+
+- 95 tests pass, 15 of them new. Seven build a git repository in a temp folder and cover: each kind of change to a function and a file, a moved file, what the index adds and what it leaves out (a route whose file changed but which did not), a visit compared with what it kept, the same with nothing kept, a file put back, commits made since the visit, and letting go of kept files no visit refers to.
+- Cost, from the command line. This repository against its first commit: 68 files, 870 functions and types, 0.20 s, 22 MB at peak. ripgrep with nothing changed: 74 ms. vscode with a function added to 800 files: 2.0 s, 40 MB; 600 files are compared in detail and the other 200 as whole files. The kept copies for the test below were 20 to 32 KB.
+- In the app, by script with the stand-in, on the FastAPI template: a first launch, then an edit that adds a route file, changes one function, adds one that calls `httpx`, removes one and touches the README. The next launch listed five files, the route, `items_report` reaching the database, `save` the filesystem and `audit` the network; lit them on the map; and opened a function with its lines marked. After a further edit to two files that were already mid-edit, the launch after that listed only those two, one with `+4 −0` and the single new function, which is the visit's kept copy at work. An edit made while the app was open appeared without doing anything. Switching the comparison, the summary, "Mark all of it as seen" and the light theme were each looked at.
+- One request to the model (Codex 0.180.0, 538 tokens in, 115 out, 7 s) on that change. It named the new route and its database and file access, the network call behind `audit`, the removed function, and said of the one function the list gave no detail on that the index does not show what it does.
+
+Found and fixed on the way: comparing a mid-edit file with the commit, which was the first design, listed everything since the commit as new again at every visit. With an agent leaving work uncommitted for days that is the usual case, not the odd one, so the kept copies were added before anything else was built on it.
+
+Not done, and not checked:
+
+- The 30-minute rule was tested as a function and not with a real window left alone. In a scripted run every launch is a visit.
+- A renamed function is one removed and one new. A file moved without git being told is one removed and one new as well.
+- The index keeps one line for each function a function calls, and one for each kind of way out. A second call to something already called, added on another line, is not listed among the calls on changed lines.
+- What removed code called or reached is not known: the index is of the code as it is.
+- Two commits are not compared with each other. It is always the files as they are now against an earlier point.
+- Past 600 changed code files the rest are compared as whole files, and past 3,000 files no changed lines are worked out. Neither limit was reached on a real change.
+- A removed file has no box, so the map says nothing of it; the rail lists it. An open box that holds a change has no dot, only a tinted border while the change is lit.
+- The command and the app word the comparison differently in what they send, so an answer kept by one is not found by the other.
+- Submodules and git worktrees were not tried. Without `git` on the path, or outside a repository, there is no section.
+- cal.com, django and zed were not opened in the app for this.
+
 ## Left out on purpose
 
 In rough order of when to revisit:
 
 1. **The frameworks not yet read, and which table a path ends in.** axum and actix, tRPC, Django REST framework routers.
-2. **What changed.** A map diff since your last visit or between commits. This is the most direct answer to "I don't understand what the agent just built". File hashes already support it.
+2. **More of what changed.** Phase 9 compares the files as they are with an earlier point. Still to do: two commits compared with each other, a renamed function followed as one function, and what the removed code used to reach.
 3. More receiver typing: closures, generics with trait bounds, interfaces and locals in TypeScript, attributes set in `__init__` in Python. (Typed parameters, and what a class's constructor was given, were done in Phase 8.)
 4. Compiler-grade precision (rust-analyzer or SCIP) for call edges.
 5. Other model routes: Claude, direct API keys, Recon as an MCP server for outside agents.
