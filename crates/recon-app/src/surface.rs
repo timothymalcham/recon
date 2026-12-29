@@ -1,5 +1,5 @@
-//! The surfaces everything is drawn on. Each has a light top edge and a dark
-//! bottom one, and a well sunk into a surface has them the other way round.
+//! The surfaces everything is drawn on. Each stands on the one under it, with
+//! a light top edge and a dark bottom one.
 
 use gpui::{BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Hsla, PathBuilder, Pixels, Window, point, px, quad, size, transparent_black};
 
@@ -38,14 +38,24 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
     }
 }
 
-/// A well sunk into the surface around it.
-pub fn well(window: &mut Window, r: &Rect, radius: f32) {
-    sunk(window, r, radius, 1.0);
+/// How tall a button is.
+pub const BUTTON_H: f32 = 30.0;
+
+/// Something to press, which comes up to meet the pointer. All of them look
+/// the same, so that what can be pressed is known by its look.
+pub fn button(window: &mut Window, r: &Rect, over: bool, alpha: f32) {
+    raise(window, r, if over { L4 } else { L3 }, 6.0, alpha);
 }
 
-/// The same, partly there.
-pub fn sunk(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
-    edged(window, r, radius, col(L0, alpha), col(LOW, alpha), col(top_of(L2), alpha));
+/// A line round the inside of something.
+pub fn outline(window: &mut Window, r: &Rect, radius: f32, width: f32, color: Hsla) {
+    window.paint_quad(quad(bounds(r), px(radius), transparent_black(), px(width), color, BorderStyle::Solid));
+}
+
+/// The mark on something that goes somewhere, or with `down`, that lists something.
+pub fn chevron(window: &mut Window, x: f32, y: f32, down: bool, color: Hsla) {
+    let line = if down { [(x - 3.5, y - 1.75), (x, y + 1.75), (x + 3.5, y - 1.75)] } else { [(x - 1.75, y - 3.5), (x + 1.75, y), (x - 1.75, y + 3.5)] };
+    strokes(window, 1.3, &[&line], color);
 }
 
 /// The shadow under something that stands clear of what is around it.

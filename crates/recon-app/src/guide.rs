@@ -17,30 +17,44 @@ use recon_core::resolve::boundary::Boundary;
 
 use crate::canvas::{BAR_H, MINI};
 use crate::changed::{Loaded, Since};
+use crate::entered::{Entered, Key};
 use crate::geom::Rect;
 use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{clipped, cross, dot, raise, round, rule, scrollbar, shadow, strokes, sunk, well};
+use crate::surface::{clipped, cross, dot, raise, ring, round, rule, scrollbar, shadow, strokes};
 use crate::theme::*;
 
 /// A page's cards are at least this wide, and lie as the blocks of the map do.
-const COLUMN: f32 = 270.0;
-const SIDE: f32 = 12.0;
-const TOP: f32 = 8.0;
-const GAP: f32 = 6.0;
+const COLUMN: f32 = 280.0;
+/// The names on a table's page and on that of what changed need this much.
+const WIDE: f32 = 380.0;
+const SIDE: f32 = 16.0;
+const TOP: f32 = 14.0;
+const GAP: f32 = 10.0;
 /// The space over the first row of a card and under the last.
-const PAD: f32 = 6.0;
-/// The box to find things in, and the list of a route's paths.
+const PAD: f32 = 10.0;
+/// What is found is listed at least this wide, and so are a route's paths.
 const FIND_W: f32 = 520.0;
 /// The map drawn small is no wider than this.
 const SMALL_W: f32 = 300.0;
-const WAYS_W: f32 = 340.0;
+/// What is said of a route or a program after its name has this much room,
+/// and is said at all if the page is then no longer than so many windows.
+const SAID_W: f32 = 280.0;
+const SCREENS: f32 = 4.0;
+/// A name longer than this is cut.
+const LONGEST: f32 = 460.0;
+/// The columns of how many functions read a table and how many write it.
+const READ_W: f32 = 66.0;
+const WRITE_W: f32 = 62.0;
+const WAYS_W: f32 = 400.0;
 /// Rows are set in from the edges by this much, and what is in them by more.
 const INSET: f32 = 6.0;
-const LEFT: f32 = 14.0;
-const RIGHT: f32 = 14.0;
+const LEFT: f32 = 16.0;
+const RIGHT: f32 = 16.0;
 /// The column a route's method is in.
-const VERB: f32 = 46.0;
-const ROW: f32 = 24.0;
+const VERB: f32 = 50.0;
+const ROW: f32 = 28.0;
+/// The name of a card, over its rows.
+const HEAD_H: f32 = 32.0;
 /// How many of the tables and of the routes a search finds are listed: few
 /// enough that what is under them is seen. More letters find the rest.
 const FOUND: (usize, usize) = (5, 12);
@@ -107,14 +121,12 @@ pub enum Tab {
     Changes,
 }
 
-/// What opens a page from the map: its name, how much there is, and the
-/// names of some of it.
+/// What opens a page from the map: its name, and how much there is on it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Door {
     pub tab: Tab,
     pub title: &'static str,
     pub count: String,
-    pub names: String,
 }
 
 /// The whole map drawn small, for a page to show where in the code it is
@@ -142,7 +154,6 @@ enum Look {
     Ways { indent: f32 },
     /// Another path from the chosen entry point.
     Way { chosen: bool, writes: bool, indent: f32 },
-    TableHeads,
     Table,
     /// Running text, small or not.
     Text { small: bool, indent: f32 },
@@ -161,6 +172,9 @@ struct Row {
     first: SharedString,
     second: SharedString,
     third: SharedString,
+    /// What is said after the name of an entry point: how far in, what it
+    /// reaches, whether that is a write, and what is written of it.
+    said: Option<(f32, SharedString, bool, SharedString)>,
 }
 
 /// Rows with where each goes, and how far down them the reader is.
@@ -224,7 +238,9 @@ pub struct Guide {
     groups: Vec<Group>,
     /// The entry points from which something in a database can be changed,
     /// each by its name and file.
-    writers: HashSet<(String, String)>,
+    writers: HashSet<Key>,
+    /// What each entry point does and reaches, as far as it has been read.
+    pub entered: HashMap<Key, Entered>,
     page: Sheet,
     /// How far down the list of tables the reader was when one was opened.
     left_at: f32,
@@ -246,6 +262,8 @@ pub struct Guide {
     /// has the keyboard while it is.
     pub find: crate::chat::Input,
     pub finding: bool,
+    /// Where that box is, as last drawn.
+    pub field: Rect,
     results: Sheet,
     /// Which of the things found Return goes to.
     picked: usize,
@@ -276,6 +294,78 @@ pub struct Guide {
 
 const KINDS: [(EntryKind, &str); 3] = [(EntryKind::Binary, "Programs"), (EntryKind::Script, "Commands"), (EntryKind::Library, "Libraries")];
 
+/// What an end that is not a table comes to, in words.
+fn end_said(kind: Boundary, lib: &str) -> String {
+    match kind {
+        Boundary::Database => format!("uses a database ({lib})"),
+        Boundary::Network => format!("calls the network ({lib})"),
+        Boundary::Filesystem => format!("uses files ({lib})"),
+        Boundary::Queue => format!("uses a queue ({lib})"),
+        Boundary::Process => format!("runs another program ({lib})"),
+        Boundary::Response => "sends the reply".to_string(),
+    }
+}
+
+/// What a flow comes to in the end, a short line for each thing, what it
+/// writes first, and whether each is a write to a database.
+pub fn endings(flow: &Flow) -> Vec<(String, bool)> {
+    const TABLES: usize = 3;
+    let mut tables: Vec<_> = flow.tables.iter().collect();
+    tables.sort_by_key(|t| t.access & WRITES == 0);
+    let mut out: Vec<(String, bool)> =
+        tables.iter().take(TABLES).map(|t| (sentence(&tables_said(std::slice::from_ref(*t), 1)), t.access & WRITES != 0)).collect();
+    if tables.len() > TABLES {
+        let more = &tables[TABLES..];
+        out.push((format!("And {} more {}", more.len(), if more.len() == 1 { "table" } else { "tables" }), more.iter().any(|t| t.access & WRITES != 0)));
+    }
+    for (kind, lib, _) in &flow.boundaries {
+        if *kind == Boundary::Database && !flow.tables.is_empty() {
+            continue;
+        }
+        let said = (sentence(&end_said(*kind, lib)), false);
+        if !out.contains(&said) {
+            out.push(said);
+        }
+    }
+    // The reply is what every route comes to; it is only said when there is nothing else.
+    if out.len() > 1 {
+        out.retain(|e| e.0 != "Sends the reply");
+    }
+    out
+}
+
+/// What all the paths from one start come to, in a line: the tables written,
+/// those read, and what else there is. And whether it writes to a table.
+pub fn ends_said(flows: &[Flow]) -> (String, bool) {
+    const EACH: usize = 2;
+    let mut tables: Vec<(&str, u8)> = Vec::new();
+    for t in flows.iter().flat_map(|f| &f.tables) {
+        match tables.iter_mut().find(|o| o.0.eq_ignore_ascii_case(&t.name)) {
+            Some(o) => o.1 |= t.access,
+            None => tables.push((&t.name, t.access)),
+        }
+    }
+    let mut parts = Vec::new();
+    let writes = tables.iter().any(|t| t.1 & WRITES != 0);
+    for (verb, of) in [("writes", WRITES), ("reads", READS), ("uses", 0)] {
+        // One that is written is most often read first, which goes without saying.
+        let these: Vec<&str> = tables.iter().filter(|t| if of == WRITES { t.1 & WRITES != 0 } else { t.1 == of }).map(|t| t.0).collect();
+        if !these.is_empty() {
+            let more = if these.len() > EACH { format!(" and {} more", these.len() - EACH) } else { String::new() };
+            parts.push(format!("{verb} {}{more}", these[..these.len().min(EACH)].join(", ")));
+        }
+    }
+    let mut kinds: Vec<Boundary> = flows.iter().flat_map(|f| &f.boundaries).map(|b| b.0).filter(|k| *k != Boundary::Response).collect();
+    kinds.sort_by_key(|k| *k as u8);
+    kinds.dedup();
+    for kind in kinds.into_iter().filter(|k| *k != Boundary::Database || tables.is_empty()) {
+        // Which library it is by is said on the path.
+        let said = end_said(kind, "");
+        parts.push(said.trim_end_matches(" ()").to_string());
+    }
+    (sentence(&parts.join(", ")), writes)
+}
+
 /// What a flow reaches, in a few words that follow an arrow: "writes
 /// Booking", "calls the network (axios)". And whether it writes to a table.
 pub fn touches(flow: &Flow) -> (String, bool) {
@@ -284,12 +374,7 @@ pub fn touches(flow: &Flow) -> (String, bool) {
     for (kind, lib, _) in &flow.boundaries {
         let said = match kind {
             Boundary::Database if !flow.tables.is_empty() => tables_said(&flow.tables, 2),
-            Boundary::Database => format!("uses a database ({lib})"),
-            Boundary::Network => format!("calls the network ({lib})"),
-            Boundary::Filesystem => format!("uses files ({lib})"),
-            Boundary::Queue => format!("uses a queue ({lib})"),
-            Boundary::Process => format!("runs another program ({lib})"),
-            Boundary::Response => "sends the reply".to_string(),
+            _ => end_said(*kind, lib),
         };
         if !parts.contains(&said) {
             parts.push(said);
@@ -336,14 +421,25 @@ fn verb_of(name: &str) -> (&str, &str) {
     }
 }
 
+/// What is left of a route's path once its heading has said how it starts.
+fn own_part<'a>(path: &'a str, prefix: &str) -> &'a str {
+    match path.strip_prefix(prefix).unwrap_or(path) {
+        "" => "/",
+        rest => rest,
+    }
+}
+
 /// Divides routes by how their paths start. A start many share is divided
 /// again by what follows it, and the odd ones out are listed together.
 pub fn group_routes(paths: &[(usize, &str)]) -> Vec<Group> {
     fn next<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
         let rest = path.strip_prefix(prefix)?.strip_prefix('/')?;
         let part = rest.split('/').next()?;
-        // A part that stands for a value says nothing of where the route belongs.
-        (!part.is_empty() && !part.starts_with([':', '[', '{', '<', '*'])).then_some(part)
+        // A part that stands for a value says nothing of where the route
+        // belongs, but for one out of the settings, as in
+        // `/{settings.API_V1_STR}/users`: that is the same for every request.
+        let fixed = part.starts_with('{') && (part.contains('.') || !part.contains(char::is_lowercase));
+        (!part.is_empty() && (fixed || !part.starts_with([':', '[', '{', '<', '*']))).then_some(part)
     }
     fn divide(items: &[(usize, &str)], prefix: &str, out: &mut Vec<Group>, odd: &mut Vec<usize>) {
         let mut parts: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
@@ -361,7 +457,7 @@ pub fn group_routes(paths: &[(usize, &str)]) -> Vec<Group> {
             let name = format!("{prefix}/{part}");
             if of.len() < FEW {
                 here.extend(of.iter().map(|o| o.0));
-            } else if of.len() > LARGE {
+            } else if of.len() > LARGE || part.starts_with('{') {
                 divide(&of, &name, out, odd);
             } else {
                 out.push(Group { name: name.clone(), prefix: name, items: of.iter().map(|o| o.0).collect() });
@@ -699,20 +795,13 @@ impl Guide {
 
     /// The pages there is something on, as the map offers them.
     pub fn doors(&self) -> Vec<Door> {
-        let some = |names: &mut dyn Iterator<Item = &str>| names.take(60).collect::<Vec<_>>().join(", ");
         let mut out = Vec::new();
         if !self.groups.is_empty() {
             let (routes, others) = self.counted();
-            // A few programs are told by name, and many routes by how they start.
-            let names = if self.groups.len() == 1 || routes == 0 {
-                some(&mut self.groups.iter().flat_map(|g| &g.items).map(|&i| self.entries[i].name.as_str()))
-            } else {
-                some(&mut self.groups.iter().map(|g| g.name.as_str()))
-            };
-            out.push(Door { tab: Tab::Entries, title: self.name_of(Tab::Entries), count: if others > routes { routes + others } else { routes }.to_string(), names });
+            out.push(Door { tab: Tab::Entries, title: self.name_of(Tab::Entries), count: if others > routes { routes + others } else { routes }.to_string() });
         }
         if !self.tables.is_empty() {
-            out.push(Door { tab: Tab::Tables, title: "Tables", count: self.tables.len().to_string(), names: some(&mut self.tables.iter().map(|t| t.name.as_str())) });
+            out.push(Door { tab: Tab::Tables, title: "Tables", count: self.tables.len().to_string() });
         }
         if let Some(loaded) = &self.changed {
             let files = &loaded.changes.files;
@@ -726,7 +815,7 @@ impl Guide {
                 1 => format!("1 file {since}"),
                 n => format!("{n} files {since}"),
             };
-            out.push(Door { tab: Tab::Changes, title: "Changes", count, names: some(&mut loaded.order.iter().map(|&i| files[i].path.rsplit('/').next().unwrap_or(""))) });
+            out.push(Door { tab: Tab::Changes, title: "Changes", count });
         }
         out
     }
@@ -734,6 +823,19 @@ impl Guide {
     /// What the bar says of the page that is up: the words, and whether they
     /// are about writing to a database.
     pub fn facts(&self) -> Vec<(String, bool)> {
+        // What the pointer is on, in full: its row may have had to be cut.
+        if let Some(i) = self.page.hover.and_then(|n| match self.page.rows.get(n)?.act? {
+            Act::Entry(i) => Some(i),
+            _ => None,
+        }) {
+            let e = &self.entries[i];
+            let mut out = vec![(e.name.clone(), false)];
+            if let Some(known) = self.known(e) {
+                out.extend([(known.touch.clone(), known.writes), (known.does.clone(), false)].into_iter().filter(|s| !s.0.is_empty()));
+            }
+            out.push((format!("{}:{}", e.path, e.line), false));
+            return out;
+        }
         let count = |n: usize, one: &str, many: &str| format!("{} {}", crate::scene::commas(n as u64), if n == 1 { one } else { many });
         match self.tab {
             Tab::Entries => {
@@ -742,7 +844,7 @@ impl Guide {
                 if routes > 0 {
                     out.push((count(routes, "route", "routes"), false));
                 }
-                if self.page.rows.iter().any(|r| matches!(r.look, Look::Route { writes: true, .. })) {
+                if self.page.rows.iter().any(|r| matches!(r.look, Look::Route { writes: true, .. }) && r.said.is_none()) {
                     out.push(("\u{25cf} Writes data".into(), true));
                 }
                 if others > 0 {
@@ -752,7 +854,7 @@ impl Guide {
             }
             Tab::Tables => match self.table.and_then(|t| self.tables.get(t)) {
                 Some(table) => vec![(count(table.users, "function touches it", "functions touch it"), false)],
-                None => vec![(count(self.tables.len(), "table", "tables, most used first"), false)],
+                None => vec![(format!("{}, with how many functions read and write each", count(self.tables.len(), "table", "tables, most used first")), false)],
             },
             _ => Vec::new(),
         }
@@ -768,11 +870,61 @@ impl Guide {
 
     // ---- what is listed ----------------------------------------------------------
 
-    /// Lays the page out in columns across `width`.
-    fn build(&self, pen: &Pen, width: f32, window: &mut Window) -> Sheet {
+    /// What has been read of an entry point.
+    fn known(&self, e: &EntryPoint) -> Option<&Entered> {
+        self.entered.get(&(e.name.clone(), e.path.clone()))
+    }
+
+    /// More has been read of what the entry points do.
+    pub fn read_on(&mut self) {
+        self.page.stale = true;
+    }
+
+    /// The columns of the page of routes and programs: how many, and how far
+    /// in what is said of each starts, or 0 where only names are listed. They
+    /// are as wide as the names need, since a name that has been cut may be
+    /// the same as another's; what is said after a very long one starts later.
+    fn columns(&self, pen: &Pen, room: f32, h: f32, window: &mut Window) -> (usize, f32) {
+        let mut names: Vec<f32> = Vec::new();
+        for group in &self.groups {
+            for &i in &group.items {
+                let name = &self.entries[i].name;
+                let (name, before) = if self.entries[i].kind == EntryKind::Route { (own_part(verb_of(name).1, &group.prefix), VERB) } else { (name.as_str(), 0.0) };
+                names.push(before + pen.width(&name.to_string().into(), Face::Plain, BODY, window));
+            }
+        }
+        names.sort_by(f32::total_cmp);
+        let width = |n: usize| LEFT + names.get(n).map_or(0.0, |w| w.min(LONGEST)) + 24.0;
+        let (own, longest) = (width(names.len() * 9 / 10), width(names.len().saturating_sub(1)));
+        let fit = |w: f32| ((room / (w + GAP)) as usize).max(1);
+        let rows: usize = self.groups.iter().map(|g| g.items.len()).sum();
+        let all = rows as f32 * ROW + self.groups.len() as f32 * (HEAD_H + PAD * 2.0 + GAP);
+        // No more columns than it takes, so that there is room for the words.
+        let most = fit(own + SAID_W);
+        let cols = ((all / (h - TOP * 2.0).max(1.0)).ceil() as usize).clamp(1, most);
+        if all / cols as f32 <= h * SCREENS && own + SAID_W * 0.6 <= room { (cols, own) } else { (fit((longest + RIGHT).max(COLUMN)), 0.0) }
+    }
+
+    /// Lays the page out in columns across `width`, in a window `h` tall.
+    fn build(&self, pen: &Pen, width: f32, h: f32, window: &mut Window) -> Sheet {
         let room = width - SIDE * 2.0 + GAP;
-        let cols = ((room / (COLUMN + GAP)) as usize).max(1);
-        let mut list = List::new(pen, (room / cols as f32 - GAP).floor(), cols);
+        let (cols, at) = match self.tab {
+            Tab::Entries => self.columns(pen, room, h, window),
+            Tab::Tables if self.table.is_none() => {
+                let name_w = self.tables.iter().map(|t| pen.width(&t.name.clone().into(), Face::Plain, BODY, window)).fold(0.0, f32::max).min(LONGEST);
+                let own = (LEFT + name_w + 24.0 + READ_W + WRITE_W + RIGHT).max(COLUMN);
+                (((room / (own + GAP)) as usize).clamp(1, self.tables.len().div_ceil(12).max(1)), 0.0)
+            }
+            _ => (((room / (WIDE + GAP)) as usize).max(1), 0.0),
+        };
+        let each = (room / cols as f32 - GAP).floor();
+        // A number far from the name it is about is read against another.
+        let each = match self.tab {
+            Tab::Tables if self.table.is_none() => each.min(480.0),
+            _ => each,
+        };
+        let mut list = List::new(pen, each, cols);
+        list.at = at;
         match self.tab {
             Tab::Map => {}
             Tab::Entries => self.list_entries(&mut list, window),
@@ -790,7 +942,7 @@ impl Guide {
         let entries: Vec<usize> = named.iter().copied().chain(placed).collect();
         let tables: Vec<usize> = (0..self.tables.len()).filter(|&t| self.tables[t].name.to_lowercase().contains(wanted)).collect();
         if !tables.is_empty() {
-            list.label("Tables, reads and writes", tables.len());
+            list.label("Tables", tables.len());
             for &t in tables.iter().take(FOUND.0) {
                 self.table_row(t, list, window);
             }
@@ -830,14 +982,39 @@ impl Guide {
         if e.kind != EntryKind::Route {
             let name = list.pen.fit_end(&e.name, Face::Plain, BODY, room - indent, window);
             list.push(ROW, Some(act), Look::Place { chosen, indent }, name, "".into(), "".into());
+            self.say(e, indent, list, window);
             return;
         }
         let (verb, path) = verb_of(&e.name);
-        let rest = path.strip_prefix(prefix).unwrap_or(path);
+        let rest = own_part(path, prefix);
         let told = list.pen.fit(&self.told(i), Face::Plain, SMALL, 60.0, window);
         let told_w = if told.is_empty() { 0.0 } else { list.pen.width(&told, Face::Plain, SMALL, window) + 8.0 };
-        let name = list.pen.fit_middle(if rest.is_empty() { "/" } else { rest }, Face::Plain, BODY, room - LEFT - VERB - told_w, window);
+        let name = list.pen.fit_middle(rest, Face::Plain, BODY, room - told_w - LEFT - VERB, window);
         list.push(ROW, Some(act), Look::Route { chosen, writes }, name, verb.to_string().into(), told);
+        self.say(e, LEFT + VERB, list, window);
+    }
+
+    /// Says on the row just listed what the entry point does and reaches, if
+    /// there is a column for it. `before` is how far in its name starts.
+    fn say(&self, e: &EntryPoint, before: f32, list: &mut List, window: &mut Window) {
+        if list.at == 0.0 {
+            return;
+        }
+        let known = self.known(e);
+        let Some((name, told)) = list.rows.last().map(|r| (r.first.clone(), r.third.clone())) else { return };
+        let told_w = list.pen.width(&told, Face::Plain, SMALL, window);
+        let at = list.at.max(before + list.pen.width(&name, Face::Plain, BODY, window) + 24.0);
+        let room = (list.width - RIGHT - at - if told_w > 0.0 { told_w + 12.0 } else { 0.0 }).max(0.0);
+        let (touch, does) = known.map(|k| (k.touch.as_str(), k.does.as_str())).unwrap_or_default();
+        // With nothing else to say of it, where it is.
+        let does = if known.is_some() && touch.is_empty() && does.is_empty() { e.path.as_str() } else { does };
+        let touch: SharedString = if room < 60.0 { "".into() } else { list.pen.fit(touch, Face::Plain, SMALL, room, window) };
+        let left = room - if touch.is_empty() { 0.0 } else { list.pen.width(&touch, Face::Plain, SMALL, window) + 16.0 };
+        // A word or two of a sentence says nothing.
+        let does: SharedString = if left < 90.0 { "".into() } else { list.pen.fit(does, Face::Plain, SMALL, left, window) };
+        if let Some(row) = list.rows.last_mut() {
+            row.said = Some((at, touch, known.is_some_and(|k| k.writes), does));
+        }
     }
 
     /// What tells an entry point from another of the same name, if there is one.
@@ -920,9 +1097,9 @@ impl Guide {
 
     fn table_row(&self, t: usize, list: &mut List, window: &mut Window) {
         let table = &self.tables[t];
-        let count = |n: usize| -> SharedString { if n == 0 { "\u{2013}".into() } else { n.to_string().into() } };
-        let name = list.pen.fit(&table.name, Face::Plain, BODY, list.width - LEFT - RIGHT - 92.0, window);
-        list.push(ROW, Some(Act::Table(t)), Look::Table, name, count(table.readers), count(table.writers));
+        let count = |n: usize, verb: &str| -> SharedString { if n == 0 { "".into() } else { format!("{n} {verb}").into() } };
+        let name = list.pen.fit(&table.name, Face::Plain, BODY, list.width - LEFT - RIGHT - READ_W - WRITE_W - 12.0, window);
+        list.push(ROW, Some(Act::Table(t)), Look::Table, name, count(table.readers, "read"), count(table.writers, "write"));
     }
 
     fn list_tables(&self, list: &mut List, window: &mut Window) {
@@ -935,7 +1112,6 @@ impl Guide {
         let each = self.tables.len().div_ceil(list.cols).max(12);
         for from in (0..self.tables.len()).step_by(each) {
             list.begin("", 0, window);
-            list.push(ROW, None, Look::TableHeads, "Functions that touch it".into(), "Read".into(), "Write".into());
             for t in from..(from + each).min(self.tables.len()) {
                 self.table_row(t, list, window);
             }
@@ -1046,7 +1222,7 @@ impl Guide {
             return list.end();
         }
         let against = list.pen.fit(&loaded.said, Face::Plain, BODY, room - 46.0, window);
-        list.push(26.0, other.then_some(Act::Since), Look::Link, against, switch, "".into());
+        list.push(30.0, other.then_some(Act::Since), Look::Link, against, switch, "".into());
         let files = if changes.files.len() == 1 { "1 file".to_string() } else { format!("{} files", changes.files.len()) };
         list.text(&format!("{files}. {}.", loaded.summary().trim_end_matches('.')), true, window);
         match &self.told {
@@ -1124,27 +1300,27 @@ impl Guide {
 
     // ---- the pointer ---------------------------------------------------------------
 
-    /// Where the box to find things in is, with what it found under it.
-    fn find_panel(&self, whole: &Rect) -> Rect {
-        let w = FIND_W.min(whole.w - 48.0);
-        let listed = if self.find.text.trim().is_empty() { 0.0 } else { self.results.height.min(whole.h * 0.6) };
-        Rect { x: (whole.x + (whole.w - w) / 2.0).round(), y: whole.y + BAR_H + 12.0, w, h: 44.0 + listed }
+    /// Where what was found is listed: under the box, and wider than it if
+    /// the box is short.
+    fn found_rect(&self, whole: &Rect) -> Rect {
+        let w = FIND_W.max(self.field.w).min(whole.w - SIDE * 2.0);
+        let x = (self.field.x + (self.field.w - w) / 2.0).clamp(whole.x + SIDE, whole.x + whole.w - SIDE - w).round();
+        Rect { x, y: whole.y + BAR_H + 4.0, w, h: (self.results.height + PAD).min(whole.h * 0.7) }
     }
 
-    /// Where what is typed in it goes.
-    pub fn find_rect(&self, whole: &Rect) -> Rect {
-        let r = self.find_panel(whole);
-        Rect { x: r.x + 8.0, y: r.y + 8.0, w: r.w - 16.0, h: 28.0 }
+    /// There is something typed to be found, and so a list of it.
+    fn listing(&self) -> bool {
+        self.finding && !self.find.text.trim().is_empty()
     }
 
     /// Something is up over the page or the map that is put away by a click beside it.
     pub fn over(&self) -> bool {
-        self.finding || self.ways_open
+        self.listing() || self.ways_open
     }
 
-    /// Whether a point is on what is up.
+    /// Whether a point is on what is up, or on the box to type in.
     pub fn on_over(&self, whole: &Rect, x: f32, y: f32) -> bool {
-        if self.finding { self.find_panel(whole).contains(x, y) } else { self.ways_open && self.ways.body.contains(x, y) }
+        if self.finding { self.field.contains(x, y) || self.listing() && self.found_rect(whole).contains(x, y) } else { self.ways_open && self.ways.body.contains(x, y) }
     }
 
     fn sheet(&mut self) -> &mut Sheet {
@@ -1166,12 +1342,9 @@ impl Guide {
         sheet.hover = at.and_then(|(x, y)| sheet.at(x, y));
     }
 
-    pub fn click(&mut self, whole: &Rect, x: f32, y: f32) -> Option<Act> {
-        if self.finding {
-            let find = self.find_rect(whole);
-            if find.contains(x, y) && x > find.x + find.w - 28.0 {
-                return Some(Act::ClearFind);
-            }
+    pub fn click(&mut self, x: f32, y: f32) -> Option<Act> {
+        if self.finding && self.field.contains(x, y) {
+            return (x > self.field.x + self.field.w - 30.0).then_some(Act::ClearFind);
         }
         self.sheet().act_at(x, y)
     }
@@ -1188,7 +1361,7 @@ impl Guide {
     pub fn paint_page(&mut self, pen: &Pen, area: &Rect, full: f32, rise: f32, alpha: f32, small: &Small, window: &mut Window, cx: &mut App) {
         // Once the map is what is shown, the page is left as it was while it goes.
         if self.tab != Tab::Map && (self.page.stale || self.page.width != full) {
-            let new = self.build(pen, full, window);
+            let new = self.build(pen, full, area.h, window);
             self.page.take(new);
         }
         self.page.body = *area;
@@ -1228,8 +1401,8 @@ impl Guide {
         if self.ways.stale || self.ways.rows.is_empty() {
             let mut list = List::new(pen, WAYS_W, 1);
             list.y = PAD;
-            self.list_ways(22.0, &mut list, window);
-            let height = list.y + 2.0;
+            self.list_ways(24.0, &mut list, window);
+            let height = list.y + PAD - 4.0;
             self.ways.take(Sheet { rows: list.rows, height, width: WAYS_W, ..Sheet::default() });
         }
         let x = x.min(area.x + area.w - WAYS_W - 12.0).max(area.x + 12.0);
@@ -1241,51 +1414,59 @@ impl Guide {
         self.paint_list(pen, &self.ways, None, window, cx);
     }
 
-    /// Draws the box to find things in, over everything, and what it found.
+    /// Lists what was found, over everything.
     pub fn paint_find(&mut self, pen: &Pen, whole: &Rect, window: &mut Window, cx: &mut App) {
         let wanted = self.find.text.trim().to_lowercase();
-        let width = self.find_panel(whole).w;
-        if self.results.stale || self.results.width != width {
-            let mut list = List::new(pen, width, 1);
-            if !wanted.is_empty() {
-                self.list_found(&wanted, &mut list, window);
-            }
-            let height = list.y;
-            self.results.take(Sheet { rows: list.rows, height, width, ..Sheet::default() });
-        }
-        let r = self.find_panel(whole);
-        crate::surface::fill(window, whole, col(SHADOW, 0.3));
-        shadow(window, &r, 8.0, 1.0);
-        raise(window, &r, L2, 8.0, 1.0);
-        self.paint_field(pen, &self.find_rect(whole), window, cx);
         if wanted.is_empty() {
             return;
         }
-        self.results.body = Rect { y: r.y + 40.0, h: r.h - 44.0, ..r };
+        let width = self.found_rect(whole).w;
+        if self.results.stale || self.results.width != width {
+            let mut list = List::new(pen, width, 1);
+            self.list_found(&wanted, &mut list, window);
+            let height = list.y;
+            self.results.take(Sheet { rows: list.rows, height, width, ..Sheet::default() });
+        }
+        let r = self.found_rect(whole);
+        shadow(window, &r, 8.0, 1.0);
+        raise(window, &r, L2, 8.0, 1.0);
+        self.results.body = Rect { h: r.h - 2.0, ..r };
         self.results.scroll_by(0.0);
         let marked = (0..self.results.rows.len()).filter(|&n| self.results.rows[n].act.is_some()).nth(self.picked);
         self.paint_list(pen, &self.results, marked, window, cx);
     }
 
-    fn paint_field(&self, pen: &Pen, r: &Rect, window: &mut Window, cx: &mut App) {
-        well(window, r, 6.0);
-        crate::surface::ring(window, r, 6.0, 1.0);
-        let (gx, gy) = (r.x + 13.0, r.y + 13.0);
+    /// Draws the box to find things in, which is in the bar.
+    pub fn paint_field(&mut self, pen: &Pen, r: &Rect, over: bool, window: &mut Window, cx: &mut App) {
+        self.field = *r;
+        raise(window, r, if self.finding || over { L3 } else { L2 }, 6.0, 1.0);
+        if self.finding {
+            ring(window, r, 6.0, 1.0);
+        }
+        let (gx, gy) = (r.x + 15.0, r.y + 14.0);
         window.paint_quad(gpui::quad(crate::surface::bounds(&Rect { x: gx - 4.5, y: gy - 4.5, w: 9.0, h: 9.0 }), gpui::px(4.5), gpui::transparent_black(), gpui::px(1.3), col(SOFT, 1.0), gpui::BorderStyle::Solid));
         strokes(window, 1.3, &[&[(gx + 3.3, gy + 3.3), (gx + 6.5, gy + 6.5)]], col(SOFT, 1.0));
-        cross(window, r.x + r.w - 14.0, r.y + 14.0, col(SOFT, 1.0));
-        let (x, y) = (r.x + 26.0, r.y + 5.0);
+        let (x, y) = (r.x + 30.0, r.y + 6.0);
+        if self.finding {
+            cross(window, r.x + r.w - 15.0, r.y + 15.0, col(SOFT, 1.0));
+        } else {
+            pen.text_to(&"\u{2318}F".into(), Face::Plain, r.x + r.w - 11.0, r.y + 7.0, SMALL, col(SOFT, 1.0), window, cx);
+        }
         if self.find.text.is_empty() {
-            round(window, &Rect { x, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
+            if self.finding {
+                round(window, &Rect { x, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
+            }
             let what = match (self.has_routes(), self.tables.is_empty()) {
                 (true, false) => "Find a route, table or function",
                 (true, true) => "Find a route or function",
                 _ => "Find a program or function",
             };
-            pen.text(&what.into(), Face::Plain, x + 3.0, y, BODY, col(SOFT, 1.0), window, cx);
+            let what: SharedString = what.into();
+            let what = if pen.width(&what, Face::Plain, BODY, window) > r.w - 30.0 - 36.0 { "Find".into() } else { what };
+            pen.text(&what, Face::Plain, x + 3.0, y, BODY, col(SOFT, 1.0), window, cx);
             return;
         }
-        let room = Rect { x, y: r.y, w: r.w - 26.0 - 28.0, h: r.h };
+        let room = Rect { x, y: r.y, w: r.w - 30.0 - 30.0, h: r.h };
         let before: SharedString = self.find.text[..self.find.cursor].to_string().into();
         let caret = pen.width(&before, Face::Plain, BODY, window);
         // Text longer than the box is slid along so that the caret shows.
@@ -1319,7 +1500,6 @@ impl Guide {
             }
             Look::Map => {
                 let r = Rect { x: x + LEFT, y, w: (w - LEFT - RIGHT).min(SMALL_W), h: row.h - 8.0 };
-                sunk(window, &r, 6.0, alpha);
                 let (kx, ky) = (r.w / small.size.0.max(1.0), r.h / small.size.1.max(1.0));
                 for (c, tint, writes) in &small.cells {
                     let c = Rect { x: r.x + c.x * kx, y: r.y + c.y * ky, w: (c.w * kx).max(1.0), h: (c.h * ky).max(1.0) };
@@ -1330,8 +1510,8 @@ impl Guide {
                 }
             }
             Look::Label => {
-                pen.text(&row.first, Face::Plain, x + LEFT, y + 10.0, SMALL, soft, window, cx);
-                pen.text_to(&row.second, Face::Plain, right, y + 10.0, SMALL, soft, window, cx);
+                pen.text(&row.first, Face::Plain, x + LEFT, y + 14.0, SMALL, soft, window, cx);
+                pen.text_to(&row.second, Face::Plain, right, y + 14.0, SMALL, soft, window, cx);
             }
             Look::Ways { indent } => {
                 pen.text(&row.first, Face::Plain, x + indent, sy, SMALL, soft, window, cx);
@@ -1340,7 +1520,10 @@ impl Guide {
             Look::Route { writes, .. } => {
                 pen.text(&row.second, Face::Plain, x + LEFT, sy, SMALL, soft, window, cx);
                 pen.text(&row.first, Face::Plain, x + LEFT + VERB, ty, BODY, text, window, cx);
+                // The dot is for a write that is not told in words.
+                let writes = writes && row.said.is_none();
                 pen.text_to(&row.third, Face::Plain, if writes { right - 14.0 } else { right }, sy, SMALL, soft, window, cx);
+                self.paint_said(pen, row, x, sy, alpha, window, cx);
                 if writes {
                     dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                 }
@@ -1348,6 +1531,7 @@ impl Guide {
             Look::Place { indent, .. } => {
                 pen.text(&row.first, Face::Plain, x + indent, ty, BODY, text, window, cx);
                 pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
+                self.paint_said(pen, row, x, sy, alpha, window, cx);
             }
             Look::Way { chosen, writes, indent } => {
                 if chosen {
@@ -1359,16 +1543,10 @@ impl Guide {
                     dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                 }
             }
-            Look::TableHeads => {
-                pen.text(&row.first, Face::Plain, x + LEFT, sy, SMALL, soft, window, cx);
-                pen.text_to(&row.second, Face::Plain, right - 44.0, sy, SMALL, soft, window, cx);
-                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, soft, window, cx);
-            }
             Look::Table => {
                 pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
-                pen.text_to(&row.second, Face::Plain, right - 44.0, sy, SMALL, soft, window, cx);
-                let none = row.third.as_ref() == "\u{2013}";
-                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, if none { soft } else { col(crate::theme::WRITES, alpha) }, window, cx);
+                pen.text_to(&row.second, Face::Plain, right - WRITE_W, sy, SMALL, soft, window, cx);
+                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, col(crate::theme::WRITES, alpha), window, cx);
             }
             Look::Text { small: little, indent } => {
                 let (size, ink) = if little { (SMALL, soft) } else { (BODY, text) };
@@ -1398,12 +1576,20 @@ impl Guide {
         }
     }
 
+    /// What an entry point reaches and does, in the column after its name.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_said(&self, pen: &Pen, row: &Row, x: f32, y: f32, alpha: f32, window: &mut Window, cx: &mut App) {
+        let Some((at, touch, writes, does)) = &row.said else { return };
+        let w = pen.text(touch, Face::Plain, x + at, y, SMALL, col(if *writes { crate::theme::WRITES } else { TEXT }, alpha), window, cx);
+        pen.text(does, Face::Plain, x + at + if w > 0.0 { w + 16.0 } else { 0.0 }, y, SMALL, col(SOFT, alpha), window, cx);
+    }
+
     /// What is listed as text, for a script.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![format!("guide: {} entry points, tab {:?}", self.picks_from.min(self.entries.len()), self.tab)];
         out.push(format!("  groups: {}", self.groups.iter().map(|g| format!("{} ({})", g.name, g.items.len())).collect::<Vec<_>>().join(", ")));
         let sheet = if self.finding { &self.results } else if self.ways_open { &self.ways } else { &self.page };
-        let rows: Vec<String> = sheet.rows.iter().filter(|r| r.act.is_some()).take(14).map(|r| format!("{} {} {}", r.second, r.first, r.third).trim().to_string()).collect();
+        let rows: Vec<String> = sheet.rows.iter().filter(|r| r.act.is_some()).take(14).map(|r| format!("{} {} {}{}", r.second, r.first, r.third, r.said.as_ref().map(|s| format!("[{}] {}", s.1, s.3)).unwrap_or_default()).trim().to_string()).collect();
         out.push(format!("  listed: {} rows on {} cards | {}", sheet.rows.len(), sheet.cards.len(), rows.join(" | ")));
         out.push(format!("  write a database: {}", self.writers.len()));
         if !self.picks().is_empty() {
@@ -1470,6 +1656,8 @@ struct List<'a> {
     /// How wide a row is, and how many go side by side.
     width: f32,
     cols: usize,
+    /// How far in what is said of an entry point starts, or 0 if nothing is.
+    at: f32,
     pen: &'a Pen,
     /// The first row of the card being put together.
     from: usize,
@@ -1485,7 +1673,7 @@ struct Card {
 
 impl<'a> List<'a> {
     fn new(pen: &'a Pen, width: f32, cols: usize) -> List<'a> {
-        List { rows: Vec::new(), y: 0.0, width, cols, pen, from: 0, cards: Vec::new() }
+        List { rows: Vec::new(), y: 0.0, width, cols, at: 0.0, pen, from: 0, cards: Vec::new() }
     }
 
     /// Begins a card, with a name on it unless that is empty.
@@ -1494,7 +1682,7 @@ impl<'a> List<'a> {
         self.y = PAD - 2.0;
         if !name.is_empty() {
             let name = self.pen.fit_end(name, Face::Strong, BODY, self.width - LEFT - RIGHT - 34.0, window);
-            self.push(26.0, None, Look::Title, name, count.to_string().into(), "".into());
+            self.push(HEAD_H, None, Look::Title, name, count.to_string().into(), "".into());
         }
     }
 
@@ -1545,12 +1733,12 @@ impl<'a> List<'a> {
     }
 
     fn push(&mut self, h: f32, act: Option<Act>, look: Look, first: SharedString, second: SharedString, third: SharedString) {
-        self.rows.push(Row { x: 0.0, y: self.y, w: self.width, h, act, look, first, second, third });
+        self.rows.push(Row { x: 0.0, y: self.y, w: self.width, h, act, look, first, second, third, said: None });
         self.y += h;
     }
 
     fn label(&mut self, name: &str, count: usize) {
-        self.push(30.0, None, Look::Label, name.to_string().into(), count.to_string().into(), "".into());
+        self.push(36.0, None, Look::Label, name.to_string().into(), count.to_string().into(), "".into());
     }
 
     fn text(&mut self, text: &str, small: bool, window: &mut Window) {
@@ -1589,12 +1777,12 @@ mod tests {
         }
         let sheet = list.flow();
         // The second is two columns wide, and the last two go under the first.
-        assert_eq!(sheet.cards.iter().map(|c| (c.x, c.w)).collect::<Vec<_>>(), vec![(12.0, 270.0), (288.0, 546.0), (12.0, 270.0), (12.0, 270.0)]);
+        assert_eq!(sheet.cards.iter().map(|c| (c.x, c.w)).collect::<Vec<_>>(), vec![(16.0, 270.0), (296.0, 550.0), (16.0, 270.0), (16.0, 270.0)]);
         assert!(sheet.cards[2].y > sheet.cards[0].y && sheet.cards[3].y > sheet.cards[2].y);
         // Every row is on the card it was put on, and none lies over another.
         let long = &sheet.rows[10..10 + LARGE + 10];
-        assert!(long.iter().all(|r| r.x >= 288.0 && r.x + r.w <= 834.0 && r.y + r.h <= sheet.cards[1].y + sheet.cards[1].h));
-        assert_eq!(long.iter().filter(|r| r.x == 288.0).count(), 17);
+        assert!(long.iter().all(|r| r.x >= 296.0 && r.x + r.w <= 846.0 && r.y + r.h <= sheet.cards[1].y + sheet.cards[1].h));
+        assert_eq!(long.iter().filter(|r| r.x == 296.0).count(), 17);
         for (n, a) in long.iter().enumerate() {
             assert!(long[n + 1..].iter().all(|b| a.x != b.x || a.y + a.h <= b.y));
         }
@@ -1648,6 +1836,29 @@ mod tests {
         assert_eq!(all, (0..paths.len()).collect::<Vec<_>>());
         // A handful is not divided at all.
         assert_eq!(group_routes(&given[41..43]).iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["All routes"]);
+    }
+
+    #[test]
+    fn a_start_out_of_the_settings_is_a_start_like_any_other() {
+        let paths = ["/{settings.API_V1_STR}/users/", "/{settings.API_V1_STR}/users/{user_id}", "/{settings.API_V1_STR}/users/me", "/{id}/a", "/{id}/b", "/{id}/c"];
+        let given: Vec<(usize, &str)> = paths.into_iter().enumerate().collect();
+        let groups = group_routes(&given);
+        assert_eq!(groups.iter().map(|g| (g.name.as_str(), g.items.len())).collect::<Vec<_>>(), [("/{settings.API_V1_STR}/users", 3), ("Other routes", 3)]);
+        assert_eq!(own_part(paths[1], &groups[0].prefix), "/{user_id}");
+        assert_eq!(own_part("/me", "/me"), "/");
+    }
+
+    #[test]
+    fn what_a_path_ends_in_is_said_a_line_for_each_thing() {
+        let table = |name: &str, access: u8| recon_core::query::Touch { name: name.into(), access, line: 1 };
+        let mut f = flow(Boundary::Database, "sqlite3");
+        f.boundaries.push((Boundary::Filesystem, "std::fs".into(), 2));
+        f.tables = vec![table("master", READS), table("meta", READS | WRITES)];
+        assert_eq!(endings(&f), [("Reads and writes meta".to_string(), true), ("Reads master".to_string(), false), ("Uses files (std::fs)".to_string(), false)]);
+        f.tables.extend([table("a", READS), table("b", READS), table("c", READS)]);
+        assert_eq!(endings(&f)[3], ("And 2 more tables".to_string(), false));
+        assert_eq!(ends_said(&[f]), ("Writes meta, reads master, a and 2 more, uses files".to_string(), true));
+        assert_eq!(ends_said(&[flow(Boundary::Response, "")]), (String::new(), false));
     }
 
     #[test]

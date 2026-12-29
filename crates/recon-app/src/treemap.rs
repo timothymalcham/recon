@@ -4,18 +4,22 @@
 use crate::geom::Rect;
 use crate::scene::{Part, View};
 
-const SIDE: f32 = 12.0;
-const TOP: f32 = 8.0;
+const SIDE: f32 = 16.0;
+const TOP: f32 = 14.0;
 /// The height of a heading, and the space between blocks.
-const LABEL: f32 = 18.0;
-const GAP: f32 = 6.0;
+const LABEL: f32 = 26.0;
+const GAP: f32 = 10.0;
 /// A heading's blocks are never squeezed flatter than this.
-const FLAT: f32 = 44.0;
+const FLAT: f32 = 52.0;
 /// A part gets a cell of its own if it would be at least this many square pixels.
-const ROOM: f32 = 3600.0;
+const ROOM: f32 = 4200.0;
 /// The least width and height of a block, and of a part of one, with its name in it.
-const NAMED: (f32, f32) = (72.0, 26.0);
-const PART: (f32, f32) = (56.0, 22.0);
+const NAMED: (f32, f32) = (84.0, 34.0);
+const PART: (f32, f32) = (64.0, 30.0);
+/// How tall the part of a block with its name in it is, over its parts.
+pub const HEAD: f32 = 38.0;
+/// A name longer than this may be cut.
+const LONG: f32 = 160.0;
 /// A block is divided into this many at most: more are not read, only looked at.
 const MOST: usize = 30;
 
@@ -28,8 +32,6 @@ pub struct Cell {
     pub size: u64,
     /// For what is left of a block: how many things that is.
     pub count: usize,
-    /// For a block: it has room for its name in the large size.
-    pub big: bool,
     /// For a block: its parts are drawn in it.
     pub open: bool,
 }
@@ -99,9 +101,10 @@ fn snapped(r: Rect) -> Rect {
     Rect { x, y, w: ((r.x + r.w).round() - x).max(0.0), h: ((r.y + r.h).round() - y).max(0.0) }
 }
 
-/// How tall the heading of a block is, by whether it is a large one.
-pub fn head(big: bool) -> f32 {
-    if big { 32.0 } else { 26.0 }
+/// The width a cell needs for a name in it to be read whole, near enough: the
+/// map is laid out without measuring text.
+fn wide(name: &str) -> f32 {
+    (name.chars().count() as f32 * 7.0 + 20.0).min(LONG)
 }
 
 /// Lays a view out in a space this wide and tall.
@@ -127,27 +130,34 @@ pub fn plan(view: &View, w: f32, h: f32) -> Plan {
         let area = Rect { x: SIDE, y, w: w - SIDE * 2.0 + GAP, h: tall + GAP };
         let mut order: Vec<usize> = (0..band.blocks.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(band.blocks[i].size));
-        // What is too small to be read is drawn larger, by as little as gives it room for a name.
-        let mut least = total * 0.004;
-        let mut rects = Vec::new();
-        for _ in 0..10 {
-            let sizes: Vec<f32> = order.iter().map(|&i| (band.blocks[i].size as f32).max(least)).collect();
-            rects = squarify(&sizes, &area);
-            if rects.iter().all(|r| r.w - GAP >= NAMED.0 && r.h - GAP >= NAMED.1) {
+        // What is too small to be read is drawn larger, by as little as gives
+        // it room for its name. Where there is no room for all of them, as
+        // many as can be.
+        let mut sizes: Vec<f32> = order.iter().map(|&i| (band.blocks[i].size as f32).max(total * 0.004)).collect();
+        let (mut rects, mut fewest) = (Vec::new(), usize::MAX);
+        for _ in 0..24 {
+            let tried = squarify(&sizes, &area);
+            let short = |(&i, r): (&usize, &Rect)| r.w - GAP < NAMED.0.max(wide(&band.blocks[i].name) + 10.0) || r.h - GAP < NAMED.1;
+            let cut: Vec<usize> = order.iter().zip(&tried).enumerate().filter(|(_, at)| short(*at)).map(|(n, _)| n).collect();
+            if cut.len() < fewest {
+                (rects, fewest) = (tried, cut.len());
+            }
+            // Past this the map would no longer show what is large and what is not.
+            if cut.is_empty() || sizes.iter().sum::<f32>() > total * 1.3 {
                 break;
             }
-            least *= 1.35;
+            for n in cut {
+                sizes[n] *= 1.25;
+            }
         }
         for (&i, r) in order.iter().zip(rects) {
             let block = &band.blocks[i];
             let r = snapped(Rect { w: r.w - GAP, h: r.h - GAP, ..r });
-            let big = r.w > 220.0 && r.h > 150.0;
-            let open = !block.kids.is_empty() && r.h > 62.0 && r.w > 60.0;
-            out.cells.push(Cell { part: block.part, block: None, rect: r, size: block.size, count: block.holds.len(), big, open });
+            let open = !block.kids.is_empty() && r.h > HEAD + PART.1 + 14.0 && r.w > NAMED.0;
+            out.cells.push(Cell { part: block.part, block: None, rect: r, size: block.size, count: block.holds.len(), open });
             if open {
                 let at = out.cells.len();
-                let top = head(big);
-                parts(block, Rect { x: r.x + 4.0, y: r.y + top, w: r.w - 8.0, h: r.h - top - 4.0 }, &mut out.cells);
+                parts(block, Rect { x: r.x + 6.0, y: r.y + HEAD, w: r.w - 12.0, h: r.h - HEAD - 6.0 }, &mut out.cells);
                 // None had room.
                 out.cells[at - 1].open = out.cells.len() > at;
             }
@@ -161,18 +171,18 @@ pub fn plan(view: &View, w: f32, h: f32) -> Plan {
 /// true size for all the rest.
 fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
     let unit = area.w * area.h / block.size.max(1) as f32;
-    let cell = |part, r: Rect, size, count| Cell { part, block: Some(block.part), rect: snapped(Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }), size, count, big: false, open: false };
+    let cell = |part, r: Rect, size, count| Cell { part, block: Some(block.part), rect: snapped(Rect { x: r.x + 2.0, y: r.y + 2.0, w: r.w - 4.0, h: r.h - 4.0 }), size, count, open: false };
     let total = block.count.max(block.kids.len());
-    let mut shown = block.kids.iter().take(MOST).take_while(|k| k.size as f32 * unit >= ROOM).count();
+    let mut shown: Vec<usize> = (0..block.kids.len().min(MOST)).take_while(|&k| block.kids[k].size as f32 * unit >= ROOM).collect();
     // Fewer, until each has room for its name.
     loop {
-        let used: u64 = block.kids[..shown].iter().map(|k| k.size).sum();
+        let used: u64 = shown.iter().map(|&k| block.kids[k].size).sum();
         let left = block.size.saturating_sub(used);
-        let count = total - shown;
+        let count = total - shown.len();
         let share = left as f32 / block.size.max(1) as f32;
         let (mut kids, mut over) = (area, None);
         if count > 0 && left > 0 {
-            if shown == 0 {
+            if shown.is_empty() {
                 over = Some(area);
             } else if area.w * share >= PART.0 && area.w > area.h {
                 kids.w -= area.w * share;
@@ -183,21 +193,24 @@ fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
                 over = Some(Rect { y: area.y + kids.h, h, ..area });
             }
         }
-        let sizes: Vec<f32> = block.kids[..shown].iter().map(|k| k.size as f32).collect();
+        let sizes: Vec<f32> = shown.iter().map(|&k| block.kids[k].size as f32).collect();
         let rects = squarify(&sizes, &kids);
-        if shown > 0 && rects.iter().any(|r| r.w < PART.0 || r.h < PART.1) {
-            shown -= 1;
+        // The smallest of those without room for theirs goes in with the rest.
+        let short = |(&k, r): (&usize, &Rect)| r.w - 4.0 < PART.0.max(wide(&block.kids[k].name)) || r.h - 4.0 < PART.1;
+        if let Some(n) = shown.iter().zip(&rects).rposition(short) {
+            shown.remove(n);
             continue;
         }
-        // A block that is nothing but what was too small says how many itself.
-        if let Some(r) = over.filter(|_| shown > 0 || !block.part.rest) {
+        // Where nothing has room, a box that says only how many there are is
+        // a box too many: the block is drawn whole.
+        if let Some(r) = over.filter(|_| !shown.is_empty() || count == 1 && !block.part.rest) {
             // One thing is called by its name.
-            match block.kids.get(shown).filter(|_| count == 1) {
-                Some(kid) => out.push(cell(Part::of(kid.item), r, kid.size, 0)),
+            match block.kids.iter().enumerate().find(|(k, _)| count == 1 && !shown.contains(k)) {
+                Some((_, kid)) => out.push(cell(Part::of(kid.item), r, kid.size, 0)),
                 None => out.push(cell(Part::rest(block.part.item), r, left, count)),
             }
         }
-        out.extend(block.kids.iter().zip(rects).map(|(kid, r)| cell(Part::of(kid.item), r, kid.size, 0)));
+        out.extend(shown.iter().map(|&k| &block.kids[k]).zip(rects).map(|(kid, r)| cell(Part::of(kid.item), r, kid.size, 0)));
         return;
     }
 }
@@ -244,6 +257,24 @@ mod tests {
             for c in plan.cells.iter().filter(|c| c.block.is_some()) {
                 let b = plan.cell(c.block.unwrap()).unwrap().rect;
                 assert!(c.rect.x >= b.x && c.rect.y >= b.y && c.rect.x + c.rect.w <= b.x + b.w && c.rect.y + c.rect.h <= b.y + b.h, "{c:?} in {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_with_its_own_cell_has_room_for_its_name() {
+        let mut view = view();
+        let long = ["a_very_long_name_of_a_file.rs", "another_name_that_is_long.rs", "short.rs"];
+        for (kid, name) in view.bands[0].blocks[0].kids.iter_mut().zip(long) {
+            kid.name = name.into();
+        }
+        for w in [420.0, 712.0, 1192.0] {
+            let plan = plan(&view, w, 560.0);
+            let first = &view.bands[0].blocks[0];
+            for c in plan.cells.iter().filter(|c| c.block == Some(first.part) && !c.part.rest) {
+                let kid = first.kids.iter().find(|k| k.item == c.part.item).unwrap();
+                // On whole pixels, which may take one off.
+                assert!(c.rect.w + 1.0 >= wide(&kid.name), "{} in {:?}", kid.name, c.rect);
             }
         }
     }

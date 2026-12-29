@@ -1,6 +1,8 @@
 //! What the map says of each part besides its name and size: what it is for,
-//! in its own words, or failing that what is in it. The files are read on a
-//! thread, for what is on the map and no more, and nothing is asked of the model.
+//! in its own words. It is written on the map only where there is room for all
+//! of it, and otherwise said under the map when the part is pointed at. The
+//! files are read on a thread, for what is on the map and no more, and
+//! nothing is asked of the model.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,20 +15,22 @@ use recon_core::{about, atlas};
 
 use crate::canvas::MapView;
 use crate::geom::ease;
-use crate::pen::{BODY, Face, Pen, SMALL};
+use crate::pen::{Face, SMALL};
 use crate::scene::{Kind, Part};
-use crate::treemap::Cell;
+use crate::treemap::HEAD;
 
 /// How long a line takes to appear once it has been read.
 const FADE: Duration = Duration::from_millis(200);
 /// How many names are read of what is in a part that says nothing of itself.
 const NAMES: usize = 12;
-/// A cell has to be this wide and tall to be given more than its name and size.
-const ROOM: (f32, f32) = (84.0, 62.0);
+/// A cell has to be this wide and tall to be given more than its name.
+const ROOM: (f32, f32) = (110.0, 64.0);
 /// Lines longer than this are hard to read, however wide the cell is.
 const MEASURE: f32 = 340.0;
-/// Under the name and the size.
-const TOP: f32 = 42.0;
+/// Under the name.
+const TOP: f32 = 30.0;
+/// What takes more lines than this is not a note any more.
+const LINES: usize = 6;
 
 #[derive(Clone, Default, PartialEq)]
 struct Said {
@@ -46,7 +50,7 @@ enum Want {
 #[derive(Clone, Default)]
 pub(crate) struct Blurb {
     pub lines: Vec<(f32, f32, SharedString)>,
-    /// For a block with parts in it: said after its name, in the room there is.
+    /// For a block with parts in it: said after its name, if there is room.
     pub headline: Option<SharedString>,
     since: Option<Instant>,
 }
@@ -64,8 +68,6 @@ pub(crate) struct Abouts {
     asked: HashSet<String>,
     known: HashMap<String, (Said, Instant)>,
     due: Vec<Receiver<Vec<(String, Said)>>>,
-    /// For each block, the names of those it uses.
-    uses: HashMap<Part, Vec<String>>,
     pub blurbs: HashMap<Part, Blurb>,
     pub stale: bool,
     fresh_until: Option<Instant>,
@@ -85,6 +87,11 @@ impl Abouts {
     /// What a part says it is for, if that is known.
     pub fn of(&self, key: &str) -> Option<&SharedString> {
         self.known.get(key)?.0.about.as_ref()
+    }
+
+    /// The largest things in a part, by name.
+    pub fn names(&self, key: &str) -> &[String] {
+        self.known.get(key).map_or(&[], |k| &k.0.names)
     }
 }
 
@@ -114,6 +121,7 @@ fn read(root: PathBuf, db: PathBuf, wants: Vec<(String, Want, Vec<String>)>) -> 
                 about::of_symbol(path, &open.1, line)
             }
         };
+        names.retain(|n| telling(n));
         out.push((key, Said { about: said.map(Into::into), names }));
     }
     out
@@ -121,12 +129,9 @@ fn read(root: PathBuf, db: PathBuf, wants: Vec<(String, Want, Vec<String>)>) -> 
 
 impl MapView {
     /// Has what is on the map read, where it has not been.
-    pub(crate) fn ask_abouts(&mut self, moved: bool) {
+    pub(crate) fn ask_abouts(&mut self) {
         let (Some(scene), Some(engine)) = (&self.scene, &self.engine) else { return };
         self.abouts.stale = true;
-        if moved {
-            self.abouts.uses = scene.uses(&self.shown);
-        }
         let mut wants = Vec::new();
         for part in self.plan.cells.iter().map(|c| c.part).chain(self.selected).filter(|p| !p.rest && p.item != 0) {
             let item = &scene.items[part.item];
@@ -184,43 +189,27 @@ impl MapView {
         }
         let Some(scene) = &self.scene else { return };
         let (pen, abouts) = (&self.pen, &self.abouts);
-        let drawn: HashSet<Part> = self.plan.cells.iter().map(|c| c.part).collect();
         let mut blurbs = HashMap::new();
-        for cell in &self.plan.cells {
-            let left = if cell.block.is_some() { 7.0 } else { 10.0 };
-            if cell.part.rest {
-                // What is left over is told by name, as far as there is room.
-                let Some(block) = self.shown.block(cell.block.unwrap_or(cell.part)).filter(|_| !cell.open) else { continue };
-                let names: Vec<&str> = block.kids.iter().filter(|k| !drawn.contains(&Part::of(k.item))).map(|k| k.name.as_str()).filter(|n| telling(n)).collect();
-                blurbs.insert(cell.part, Blurb { lines: listed(pen, &names, cell, left, window), ..Blurb::default() });
-                continue;
-            }
-            let known = abouts.known.get(&scene.items[cell.part.item].key);
-            let (about, names) = known.map(|(said, _)| (said.about.clone(), said.names.as_slice())).unwrap_or_default();
-            let since = known.map(|k| k.1);
+        for cell in self.plan.cells.iter().filter(|c| !c.part.rest) {
+            let Some((said, since)) = abouts.known.get(&scene.items[cell.part.item].key) else { continue };
+            let Some(about) = &said.about else { continue };
+            let since = Some(*since);
             if cell.block.is_none() && cell.open {
-                let uses = abouts.uses.get(&cell.part).map(|names| {
-                    let few = names.len().min(3);
-                    let more = if names.len() > few { format!(" and {} more", names.len() - few) } else { String::new() };
-                    format!("Uses {}{more}", names[..few].join(", ")).into()
-                });
-                // Not both at once: until it has been read, neither is said.
-                let headline = about.or(uses).filter(|_| known.is_some());
-                blurbs.insert(cell.part, Blurb { headline, since, ..Blurb::default() });
+                blurbs.insert(cell.part, Blurb { headline: Some(about.clone()), since, ..Blurb::default() });
                 continue;
             }
             let (w, h) = (cell.rect.w, cell.rect.h);
             if w < ROOM.0 || h < ROOM.1 {
                 continue;
             }
-            let top = if cell.block.is_some() { TOP } else { 30.0 };
-            let most = ((h - top - 4.0) / SMALL.line).floor().max(0.0) as usize;
+            let (left, top) = if cell.block.is_some() { (10.0, TOP) } else { (12.0, HEAD) };
             let room = (w - left * 2.0).min(MEASURE);
-            let lines = match about {
-                // A narrow cell needs more lines to say the same.
-                Some(about) => cut(pen, &about, room, most.min(if w < 130.0 { 7 } else { 4 }), window),
-                None => cut(pen, &names.iter().filter(|n| telling(n)).map(|n| n.as_str()).collect::<Vec<_>>().join(", "), room, most.min(if w < 130.0 { 4 } else { 3 }), window),
-            };
+            let lines = pen.wrap(about, Face::Plain, SMALL, room, window);
+            // All of it or none: half a sentence says nothing.
+            let most = (((h - top - 8.0) / SMALL.line).floor().max(0.0) as usize).min(LINES);
+            if lines.len() > most || lines.iter().any(|l| pen.width(l, Face::Plain, SMALL, window) > room) {
+                continue;
+            }
             let lines = lines.into_iter().enumerate().map(|(n, line)| (left, top + n as f32 * SMALL.line, line)).collect();
             blurbs.insert(cell.part, Blurb { lines, since, headline: None });
         }
@@ -228,56 +217,10 @@ impl MapView {
     }
 }
 
-/// Whether a name says anything: every Python package has one of these.
+/// Whether a name says anything of what it is in: every Python package has
+/// one of these, everything has tests, and a letter is a type's own.
 fn telling(name: &str) -> bool {
-    name != "__init__.py" && !name.ends_with("/__init__.py")
-}
-
-/// Text on so many lines at most, with an ellipsis where it goes on.
-fn cut(pen: &Pen, text: &str, room: f32, most: usize, window: &mut Window) -> Vec<SharedString> {
-    let mut lines = pen.wrap(text, Face::Plain, SMALL, room, window);
-    if lines.len() > most {
-        let rest = lines[most.saturating_sub(1)..].join(" ");
-        lines.truncate(most);
-        if let Some(last) = lines.last_mut() {
-            *last = pen.fit(&rest, Face::Plain, SMALL, room, window);
-        }
-    }
-    // One word can be wider than the cell.
-    lines.iter().map(|l| pen.fit(l, Face::Plain, SMALL, room, window)).collect()
-}
-
-/// Names in as many columns as there is room for, or after the cell's own
-/// name where it is only a strip.
-fn listed(pen: &Pen, names: &[&str], cell: &Cell, left: f32, window: &mut Window) -> Vec<(f32, f32, SharedString)> {
-    let (w, h) = (cell.rect.w, cell.rect.h);
-    if names.is_empty() || w < 80.0 {
-        return Vec::new();
-    }
-    const ROW: f32 = 17.0;
-    let rows = ((h - TOP - 4.0) / ROW).floor().max(0.0) as usize;
-    if rows == 0 {
-        let from = left + pen.width(&format!("{} more", cell.count).into(), Face::Plain, if h > TOP { BODY } else { SMALL }, window) + 14.0;
-        let room = w - from - left;
-        if h > TOP || h < 20.0 || room < 90.0 || cell.block.is_none() {
-            return Vec::new();
-        }
-        return vec![(from, 1.0, pen.fit(&names.join(", "), Face::Plain, SMALL, room, window))];
-    }
-    let widest = names.iter().take(40).map(|n| pen.width(&n.to_string().into(), Face::Plain, SMALL, window)).fold(60.0, f32::max);
-    let room = w - left * 2.0;
-    // Columns of one or two names waste a shallow box: they run on instead.
-    if rows <= 2 {
-        let some = names.iter().take(40).copied().collect::<Vec<_>>().join(", ");
-        return cut(pen, &some, room, rows, window).into_iter().enumerate().map(|(n, line)| (left, TOP + n as f32 * SMALL.line, line)).collect();
-    }
-    // Two columns with a long name cut are better than one column.
-    let across = ((room + 14.0) / (widest.min(100.0) + 14.0)).floor().max(1.0);
-    let each = ((room + 14.0) / across - 14.0).min(widest);
-    names
-        .iter()
-        .take(rows * across as usize)
-        .enumerate()
-        .map(|(n, name)| (left + (n / rows) as f32 * (each + 14.0), TOP + (n % rows) as f32 * ROW, pen.fit(name, Face::Plain, SMALL, each, window)))
-        .collect()
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let bare = last.strip_prefix("impl ").unwrap_or(last);
+    bare.chars().count() > 2 && !["__init__.py", "tests", "test", "__tests__", "tests.rs", "tests.py"].contains(&last)
 }

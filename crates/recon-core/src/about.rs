@@ -185,7 +185,20 @@ fn readme(text: &str) -> Option<String> {
             if aside { "" } else { l.trim_start_matches("> ") }
         })
         .collect();
-    paragraphs(&kept.join("\n")).take(3).find_map(|p| sentence(&p))
+    paragraphs(&kept.join("\n")).take(3).find_map(|p| sentence(&p).filter(|s| !tells_how(s)))
+}
+
+/// A README often opens with what to do, which says nothing of what the thing is.
+fn tells_how(said: &str) -> bool {
+    const DO: [&str; 24] = [
+        "add", "build", "check", "clone", "copy", "create", "download", "first", "follow", "go", "install", "launch", "make", "open", "please", "read", "refer", "run", "see", "set", "start", "to", "use", "you",
+    ];
+    /// What an instruction may start with before it says what to do, as in
+    /// "From the project root, start the server".
+    const LEAD: [&str; 12] = ["after", "before", "for", "from", "if", "in", "inside", "next", "now", "once", "then", "with"];
+    let first = |s: &str| s.trim().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
+    let does = |s: &str| DO.contains(&first(s).as_str());
+    does(said) || LEAD.contains(&first(said).as_str()) && said.split_once(',').is_some_and(|(_, rest)| does(rest))
 }
 
 fn paragraphs(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -317,6 +330,8 @@ mod tests {
     fn a_readme_is_read_past_its_title_and_badges() {
         let text = "# Thing\n\n[![ci](x)](y)\n<p align=\"center\">\n\nA [small](http://x) tool, e.g. for **maps**. It has more.\n";
         assert_eq!(readme(text).as_deref(), Some("A small tool, e.g. for maps"));
+        assert_eq!(readme("# App\n\nRun the backend locally and connect it to PostgreSQL.\n"), None);
+        assert_eq!(readme("# App\n\nSee the docs for how to start it.\n\nKeeps everyone's calendars together.\n").as_deref(), Some("Keeps everyone's calendars together"));
         assert_eq!(readme("# Next\n\nThis is a Next.js project bootstrapped with create-next-app.\n"), None);
     }
 

@@ -22,7 +22,7 @@ use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
 use crate::flow::Play;
 use crate::geom::{Rect, Tween};
-use crate::guide::{Act, Door, Guide, MAX_FLOWS, Tab, sentence, touches};
+use crate::guide::{Act, Door, Guide, MAX_FLOWS, Tab, endings, sentence, touches};
 use crate::pen::Pen;
 use crate::saved::{self, Saved};
 use crate::scene::{Kind, Near, Part, Scene, View, commas, compact};
@@ -37,8 +37,10 @@ use crate::way::Way;
 pub const MOTION: Duration = Duration::from_millis(320);
 /// How many of the files on the map have their functions read, to be drawn in them.
 const FILES_READ: usize = 24;
-/// The strip above the map that says where the reader is.
-pub const BAR_H: f32 = 40.0;
+/// The strip above the map that says where the reader is, and the one under
+/// it that says what they are looking at.
+pub const BAR_H: f32 = 52.0;
+pub const FOOT_H: f32 = 42.0;
 /// The panel on the right, which code and the chat share.
 pub const SIDE_W: f32 = 480.0;
 /// The size the whole map is laid out at for the small one beside a path,
@@ -46,7 +48,7 @@ pub const SIDE_W: f32 = 480.0;
 pub const MINI: (f32, f32) = (172.0, 118.0);
 pub const MINI_SCALE: f32 = 6.0;
 /// The row over the map of what opens the routes, the tables and what changed.
-pub const DOORS_H: f32 = 72.0;
+pub const DOORS_H: f32 = 50.0;
 
 /// The map on its way from one part of the code to another.
 pub(crate) struct Turn {
@@ -69,12 +71,14 @@ pub(crate) enum How {
     Out(Rect),
 }
 
-/// A door as the map has it: where, and the names in it cut to its lines.
+/// A door as the map has it: where, once that has been worked out, and how
+/// much there is behind it as far as there is room to say.
 #[derive(Clone)]
 pub(crate) struct DoorCard {
     pub door: Door,
     pub rect: Rect,
-    pub lines: Option<Vec<SharedString>>,
+    pub count: SharedString,
+    pub placed: bool,
 }
 
 /// Why some of the map is lit and the rest stepped back.
@@ -212,6 +216,8 @@ pub struct MapView {
     /// by it, and how often it uses it.
     pub(crate) touched: HashMap<Part, (u64, u64)>,
     pub(crate) abouts: crate::about::Abouts,
+    /// What the routes and programs do, as it is read.
+    entered: crate::entered::Reading,
     /// The reader has asked to be shown the folders to open one.
     wants_folder: bool,
     /// How far a pinch has got towards going in or coming out.
@@ -414,6 +420,7 @@ impl MapView {
             lit_stale: false,
             touched: HashMap::new(),
             abouts: Default::default(),
+            entered: Default::default(),
             wants_folder: false,
             pinched: 0.0,
             guide: Guide::default(),
@@ -481,6 +488,7 @@ impl MapView {
         self.touched.clear();
         self.abouts = Default::default();
         self.guide = Guide::default();
+        self.entered.again();
         self.offers_stale = true;
         self.page_mix = Tween::fixed(0.0);
         self.marking = None;
@@ -584,6 +592,10 @@ impl MapView {
             cx.notify();
         }
         if self.drain_abouts() {
+            cx.notify();
+        }
+        if self.entered.take(&mut self.guide.entered) {
+            self.guide.read_on();
             cx.notify();
         }
         if self.stage() != Stage::Idle || self.drain_ai() {
@@ -751,6 +763,8 @@ impl MapView {
         // since the index may have given it another id; one that is gone is dropped.
         let picks: Vec<(String, String, u32)> = self.guide.picks().iter().map(|e| (e.name.clone(), e.path.clone(), e.line)).collect();
         self.guide.set_entries(entries, &repo);
+        // What is known of them is shown until it has been read again.
+        self.entered.again();
         let writers = self.reader().and_then(|r| query::writers(r).ok()).unwrap_or_default();
         self.guide.set_writers(writers.into_iter().map(|e| (e.name, e.path)).collect());
         let tables = self.reader().and_then(|r| query::tables(r).ok()).unwrap_or_default();
@@ -795,6 +809,13 @@ impl MapView {
     pub(crate) fn area(&self) -> Rect {
         let bar = self.bar_rect();
         Rect { y: BAR_H, h: (self.whole.h - BAR_H).max(1.0), ..bar }
+    }
+
+    /// The part of that over the line that says what is on it, which a path
+    /// goes without.
+    pub(crate) fn map_area(&self) -> Rect {
+        let area = self.area();
+        Rect { h: (area.h - FOOT_H).max(1.0), ..area }
     }
 
     /// How wide that is once the panel has moved.
@@ -847,7 +868,7 @@ impl MapView {
             return;
         }
         // Laid out for the room there will be once the panel has moved.
-        let (w, h) = (self.area_w(), (self.whole.h - BAR_H).max(1.0));
+        let (w, h) = (self.area_w(), self.map_area().h);
         let new = std::mem::take(&mut self.offers_stale);
         if new {
             self.offers = self.guide.doors();
@@ -856,7 +877,7 @@ impl MapView {
         let room = (w, h - strip, self.whole);
         if self.stale.is_none() && self.plan_for == room {
             if new {
-                self.doors = self.doors_in(w, strip);
+                self.doors = self.doors_in(strip);
             }
             return;
         }
@@ -868,12 +889,12 @@ impl MapView {
         laid.cells.iter_mut().for_each(|c| c.rect.y += strip);
         laid.heads.iter_mut().for_each(|h| h.2 += strip);
         let old = std::mem::replace(&mut self.plan, laid);
-        let doors = self.doors_in(w, strip);
+        let doors = self.doors_in(strip);
         let doors = std::mem::replace(&mut self.doors, doors);
         self.plan_for = room;
         self.lit_stale = true;
         let blurbs = std::mem::take(&mut self.abouts.blurbs);
-        self.ask_abouts(stale.is_some());
+        self.ask_abouts();
         let before = self.before.take();
         if self.playing() || !same_window || old.cells.is_empty() || crate::geom::reduced() {
             self.turn = None;
@@ -893,14 +914,13 @@ impl MapView {
         self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, blurbs, doors, how, start: self.now });
     }
 
-    /// The doors side by side over the whole map, or none over a part of it.
-    fn doors_in(&self, w: f32, strip: f32) -> Vec<DoorCard> {
+    /// The doors over the whole map, or none over a part of it. How wide each
+    /// is goes by its words, which are measured when it is first drawn.
+    fn doors_in(&self, strip: f32) -> Vec<DoorCard> {
         if strip == 0.0 {
             return Vec::new();
         }
-        let each = (w - 24.0 + 6.0) / self.offers.len().max(1) as f32;
-        let at = |n: usize| (12.0 + each * n as f32).round();
-        self.offers.iter().enumerate().map(|(n, door)| DoorCard { door: door.clone(), rect: Rect { x: at(n), y: 8.0, w: at(n + 1) - 6.0 - at(n), h: strip - 8.0 }, lines: None }).collect()
+        self.offers.iter().map(|door| DoorCard { door: door.clone(), rect: Rect { x: 0.0, y: 14.0, w: 0.0, h: strip - 14.0 }, count: "".into(), placed: false }).collect()
     }
 
     /// The cell a part of the code is drawn in: its own if there is room for
@@ -1319,15 +1339,14 @@ impl MapView {
             return out;
         }
         // What the pointer is on, since not every name has room on the map.
-        if let Some(part) = self.hover.filter(|_| self.selected.is_none()) {
+        if let Some(part) = self.selected.or(self.hover) {
             let size = self.plan.cell(part).map(|c| c.size).unwrap_or(0);
             let name = if part.rest { self.shown.block(part).map(|b| b.name.clone()).unwrap_or_else(|| "The rest".into()) } else { scene.items[part.item].title.clone() };
             let mut out = vec![(format!("{name}, {} lines", commas(size)), false)];
-            out.extend(self.abouts.of(&scene.items[part.item].key).filter(|_| !part.rest).map(|said| (said.to_string(), false)));
+            out.extend(self.noted(part).map(|said| (said, false)));
             return out;
         }
         match &self.lit {
-            _ if self.selected.is_some() => Vec::new(),
             Some((Lit::Table, _)) => {
                 let (writes, reads, unknown) = self.guide.table_files();
                 let mut out = Vec::new();
@@ -1357,6 +1376,19 @@ impl MapView {
                 }
             }
         }
+    }
+
+    /// What a part is for, or failing that what is in it, by name.
+    fn noted(&self, part: Part) -> Option<String> {
+        const NAMES: usize = 8;
+        let list = |names: Vec<&str>| (!names.is_empty()).then(|| format!("Holds {}", names.join(", ")));
+        if part.rest {
+            let block = self.shown.block(part).or_else(|| self.shown.block_of(part))?;
+            // Those that have a cell of their own are not in this one.
+            return list(block.kids.iter().filter(|k| self.plan.cell(Part::of(k.item)).is_none()).map(|k| k.name.as_str()).take(NAMES).collect());
+        }
+        let key = &self.scene.as_ref()?.items[part.item].key;
+        self.abouts.of(key).map(|said| said.to_string()).or_else(|| list(self.abouts.names(key).iter().map(String::as_str).take(NAMES).collect()))
     }
 
     // ---- input -------------------------------------------------------------------
@@ -1771,8 +1803,11 @@ impl MapView {
 
     /// What a point is over.
     fn press_at(&self, x: f32, y: f32) -> Press {
+        if self.guide.on_over(&self.whole, x, y) {
+            return Press::Over;
+        }
         if self.guide.over() {
-            return if self.guide.on_over(&self.whole, x, y) { Press::Over } else { Press::Beside };
+            return Press::Beside;
         }
         if let Some((_, hot)) = self.hot.iter().rev().find(|(r, _)| r.contains(x, y)) {
             return Press::Hot(*hot);
@@ -1787,6 +1822,10 @@ impl MapView {
         }
         if self.playing() || !area.contains(x, y) {
             return Press::Map(None);
+        }
+        // On what is said of the map, which is nothing to press.
+        if !self.map_area().contains(x, y) {
+            return Press::Beside;
         }
         if self.guide.tab != Tab::Map {
             return Press::Page;
@@ -1816,6 +1855,10 @@ impl MapView {
         self.press = Some(press);
         if press != Press::Side {
             self.chat.typing = false;
+        }
+        // Nothing has been typed to be found, so there is nothing to put away.
+        if press != Press::Over && self.guide.finding && !self.guide.over() {
+            self.guide.clear_find();
         }
         // A click beside what is up puts it away, and does nothing else.
         if press == Press::Beside {
@@ -1870,8 +1913,7 @@ impl MapView {
         self.now = Instant::now();
         match press {
             Press::Page | Press::Over => {
-                let whole = self.whole;
-                if let Some(act) = self.guide.click(&whole, x, y) {
+                if let Some(act) = self.guide.click(x, y) {
                     self.act(act);
                 }
             }
@@ -1901,25 +1943,14 @@ impl MapView {
         }
     }
 
-    /// A click on a block selects it. A click on something in a block that is
-    /// selected goes to that; twice looks into it.
+    /// A click selects what is clicked, whatever that is, or lets go of it if
+    /// it is selected. Twice looks into it.
     fn click_part(&mut self, part: Part, twice: bool) {
-        let block = self.plan.cell(part).and_then(|c| c.block);
-        // The small ones are only ever looked into: there is nothing to say of them together.
-        if twice || (part.rest && block.is_none()) {
+        if twice {
             self.open_part(part);
             return;
         }
-        let home = self.selected.and_then(|s| self.plan.cell(s)).map(|c| c.block.unwrap_or(c.part));
-        match block {
-            // One of the smaller ones, which have nothing to be said of together.
-            Some(b) if b.rest => self.select(Some(part)),
-            Some(b) if home == Some(b) && part.rest => self.open_part(b),
-            Some(b) if home == Some(b) => self.select(Some(part)),
-            Some(b) => self.select(Some(b)),
-            None if self.selected == Some(part) => self.select(None),
-            None => self.select(Some(part)),
-        }
+        self.select((self.selected != Some(part)).then_some(part));
         if self.code_open() && self.selected.is_some() {
             self.show_code();
         }
@@ -2609,7 +2640,13 @@ impl MapView {
     pub(crate) fn lay_way(&mut self, step: usize, at_once: bool) {
         let (Some(flow), Some(scene), Some(engine)) = (flow_of(&self.pointed, &self.guide), &self.scene, &self.engine) else { return };
         let calls = self.pointed.is_none() || self.pointed_ran.is_some();
-        self.way = Some(Way::new(flow, calls, &self.flow_touch, scene, &self.map, &engine.root));
+        // Of a way to a table or to a change, only what it was asked for is said.
+        let ends = match &self.pointed {
+            None => endings(flow),
+            Some(_) if self.flow_touch.is_empty() => Vec::new(),
+            Some(flow) => vec![(sentence(&self.flow_touch), flow.tables.iter().any(|t| t.access & WRITES != 0) && self.flow_touch.contains("writes "))],
+        };
+        self.way = Some(Way::new(flow, calls, ends, scene, &self.map, &engine.root));
         let mut play = Play::new(flow.hops.len(), self.now);
         if at_once {
             play.mix = Tween::fixed(1.0);
@@ -2873,6 +2910,11 @@ impl MapView {
         }
         if self.turn.as_ref().is_some_and(|t| now.saturating_duration_since(t.start) >= MOTION) {
             self.turn = None;
+        }
+        if self.guide.tab == Tab::Entries
+            && let Some(engine) = &self.engine
+        {
+            self.entered.ask(engine.root.clone(), engine.db.clone(), &self.guide.entries);
         }
         self.lay_out();
         if self.lit_stale {

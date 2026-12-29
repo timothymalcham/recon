@@ -703,7 +703,7 @@ impl EntityInputHandler for MapView {
     }
 
     fn bounds_for_range(&mut self, _range: Range<usize>, _element: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        Some(bounds(&if self.guide.finding { self.guide.find_rect(&self.whole) } else { self.chat.input_rect }))
+        Some(bounds(&if self.guide.finding { self.guide.field } else { self.chat.input_rect }))
     }
 
     fn character_index_for_point(&mut self, _point: gpui::Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {

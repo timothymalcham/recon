@@ -39,9 +39,9 @@ pub struct Way {
     pub lane_of: Vec<usize>,
     pub lanes: Vec<Lane>,
     pub cards: Vec<Card>,
-    /// What the path comes to in the end, and whether that is a write to a database.
-    pub end: SharedString,
-    pub writes: bool,
+    /// What the path comes to in the end, a line for each thing, and whether
+    /// that is a write to a database.
+    pub ends: Vec<(SharedString, bool)>,
     /// How far it has been scrolled, for one larger than the room there is.
     x: Tween,
     y: Tween,
@@ -94,9 +94,9 @@ fn call_of(line: &str, name: &str) -> String {
 }
 
 impl Way {
-    /// `calls` says that each step is known to call the next; `end` is what
-    /// the last one comes to, in a few words.
-    pub fn new(flow: &Flow, calls: bool, end: &str, scene: &Scene, map: &View, root: &Path) -> Way {
+    /// `calls` says that each step is known to call the next; `ends` is what
+    /// the last one comes to.
+    pub fn new(flow: &Flow, calls: bool, ends: Vec<(String, bool)>, scene: &Scene, map: &View, root: &Path) -> Way {
         let mut files: HashMap<&str, Vec<String>> = HashMap::new();
         let mut line_of = |path: &'_ str, line: u32| -> String {
             // Held for as long as the path is put together: a path often
@@ -108,7 +108,6 @@ impl Way {
             let chain = lines[n + 1..].iter().map(|l| l.trim()).take_while(|l| l.starts_with('.')).take(4);
             call_in(&std::iter::once(lines[n].trim_end()).chain(chain).collect::<String>())
         };
-        let writes = flow.tables.iter().any(|t| t.access & WRITES != 0);
         let mut lanes: Vec<Lane> = Vec::new();
         let mut lane_of = Vec::new();
         let mut cards = Vec::new();
@@ -149,13 +148,13 @@ impl Way {
                 guess: hop.prov >= Prov::Heuristic as u8,
             });
         }
-        Way { lane_of, lanes, cards, end: crate::guide::sentence(end).into(), writes, x: Tween::fixed(0.0), y: Tween::fixed(0.0), follow: true, most: (0.0, 0.0) }
+        Way { lane_of, lanes, cards, ends: ends.into_iter().map(|(said, writes)| (said.into(), writes)).collect(), x: Tween::fixed(0.0), y: Tween::fixed(0.0), follow: true, most: (0.0, 0.0) }
     }
 
     /// Where everything goes in a space this wide and tall, before it is
     /// scrolled, and how far it is scrolled now.
     pub fn place(&mut self, step: usize, w: f32, h: f32, now: Instant) -> (Lanes, (f32, f32)) {
-        let laid = lanes::lay(&self.lane_of, w, h);
+        let laid = lanes::lay(&self.lane_of, self.ends.len(), w, h);
         self.most = ((laid.size.0 - w).max(0.0), (laid.size.1 - h).max(0.0));
         if std::mem::take(&mut self.follow)
             && let Some(card) = laid.cards.get(step)
@@ -166,8 +165,10 @@ impl Way {
                 near.clamp(0.0, most)
             };
             let glide = moving(Duration::from_millis(320));
-            // What it ends in and the bar at the foot need room under the last card.
-            let (tx, ty) = (to(self.x.target(), card.x, card.w, w, self.most.0), to(self.y.target(), card.y, card.h, h - 70.0, self.most.1));
+            // What it ends in is read with the last card, and the bar at the
+            // foot is over what is behind it.
+            let tall = card.h + if step + 1 == laid.cards.len() { lanes::tail(self.ends.len()) } else { 0.0 };
+            let (tx, ty) = (to(self.x.target(), card.x, card.w, w, self.most.0), to(self.y.target(), card.y, tall, h - 70.0, self.most.1));
             for (tween, to) in [(&mut self.x, tx), (&mut self.y, ty)] {
                 if tween.target() != to {
                     tween.retarget(to, glide, now);

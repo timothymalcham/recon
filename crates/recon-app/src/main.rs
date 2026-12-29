@@ -9,6 +9,7 @@ mod changed;
 mod chat;
 mod drawer;
 mod engine;
+mod entered;
 mod flow;
 mod geom;
 mod guide;

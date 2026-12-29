@@ -431,25 +431,6 @@ impl Scene {
         self.names(&parts)
     }
 
-    /// For each block of a view, the names of the others it uses, most used first.
-    pub fn uses(&self, view: &View) -> HashMap<Part, Vec<String>> {
-        let mut out: HashMap<Part, Vec<String>> = HashMap::new();
-        let names: HashMap<usize, &str> = view.blocks().filter(|b| !b.part.rest && b.part.item < self.atlas.nodes.len()).map(|b| (b.part.item, b.name.as_str())).collect();
-        if names.is_empty() {
-            return out;
-        }
-        let mut rep: Vec<u32> = (0..self.atlas.nodes.len() as u32).collect();
-        for &i in names.keys() {
-            self.stand_for(i, i, &mut rep);
-        }
-        let mut links: Vec<(u64, usize, usize)> = self.atlas.lift(&rep).into_iter().map(|l| (l.weight, l.from as usize, l.to as usize)).filter(|l| l.1 != l.2 && names.contains_key(&l.1) && names.contains_key(&l.2)).collect();
-        links.sort_by_key(|&(weight, from, to)| (std::cmp::Reverse(weight), from, to));
-        for (_, from, to) in links {
-            out.entry(Part::of(from)).or_default().push(names[&to].to_string());
-        }
-        out
-    }
-
     /// What the map shows when looking into a part of the code.
     pub fn view(&self, focus: Part) -> View {
         let of = focus.item;
@@ -792,8 +773,6 @@ mod tests {
         let mut within: Vec<(&str, (u64, u64))> = near.within.iter().map(|(p, sums)| (scene.items[p.item].key.as_str(), *sums)).collect();
         within.sort();
         assert!(matches!(within[..], [("db/a.py", (1.., 0)), ("web/a.py", (0, 1..))]), "{within:?}");
-        let uses = scene.uses(&view);
-        assert_eq!((uses[&lib].as_slice(), uses.get(&Part::of(scene.find("db").unwrap()))), (["db".to_string()].as_slice(), None));
         assert_eq!(scene.largest(lib.item, 5)[0], "a.py");
         // Inside a file, one function lights the others.
         let file = scene.file_item("lib/a.py").unwrap();

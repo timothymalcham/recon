@@ -27,29 +27,30 @@ pub struct Tint(usize);
 
 /// The dark value and the light one.
 const PALETTE: [(u32, u32); 19] = [
-    (0x0a0b0c, 0xcdd1d8),
-    (0x141518, 0xe0e3e8),
-    (0x1f2125, 0xf0f2f5),
-    (0x2b2d32, 0xf9fafb),
+    (0x0a0b0c, 0xbfc5ce),
+    (0x141518, 0xd3d8df),
+    (0x1f2125, 0xe3e7ec),
+    (0x2b2d32, 0xf2f4f7),
     (0x393c42, 0xffffff),
-    (0x26282d, 0xf6f7f8),
-    (0x363940, 0xfcfcfd),
+    (0x26282d, 0xe9ecf0),
+    (0x363940, 0xf4f6f8),
     (0x494d55, 0xffffff),
     (0x5e636d, 0xffffff),
-    (0x050607, 0xb3b8c1),
+    (0x050607, 0xa7aeb9),
     (0xeceef1, 0x15171b),
-    (0xabb0b9, 0x4b515b),
+    (0xabb0b9, 0x434953),
     (0x7bf1a8, 0x00c950),
     (0x7bf1a8, 0x15171b),
-    (0xf0a24e, 0xb04100),
+    (0xf0a24e, 0x9a3800),
     (0x33271a, 0xf7e4cd),
     (0x5c616b, 0x7d848f),
     (0x000000, 0x141923),
     (0xf0a24e, 0xe06a00),
 ];
 
-/// The surfaces, lowest first: the well the map lies in, the panels, what
-/// stands on a panel, what is picked or can be pressed, what is on top.
+/// The surfaces, lowest first: the ground, the panels, what stands on a
+/// panel, what is picked or can be pressed, what is on top. Nothing is ever
+/// sunk into what is around it.
 pub const L0: Tint = Tint(0);
 pub const L1: Tint = Tint(1);
 pub const L2: Tint = Tint(2);
@@ -74,6 +75,11 @@ pub const WIRE: Tint = Tint(16);
 pub const SHADOW: Tint = Tint(17);
 /// The same as [`WRITES`] where it is a dot or a wire and not words.
 pub const WRITES_MARK: Tint = Tint(18);
+
+/// How far back something steps while something else is picked out.
+pub const BACK: f32 = 0.4;
+/// And how far back its words do, which are still to be read.
+pub const BACK_INK: f32 = 0.7;
 
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
@@ -127,6 +133,37 @@ mod tests {
             for level in [L1, L2, L3, L4] {
                 assert!(light(both(top_of(level))[look]) >= light(both(level)[look]));
                 assert!(light(both(LOW)[look]) < light(both(level)[look]));
+            }
+        }
+    }
+
+    /// One colour with so much of it over another.
+    fn over(top: u32, under: u32, alpha: f32) -> u32 {
+        [16, 8, 0].iter().fold(0, |all, s| {
+            let part = |c: u32| ((c >> s) & 0xff) as f32;
+            all | ((part(top) * alpha + part(under) * (1.0 - alpha)).round() as u32) << s
+        })
+    }
+
+    #[test]
+    fn what_has_stepped_back_can_still_be_read() {
+        for look in 0..2 {
+            let of = |tint: Tint| both(tint)[look];
+            let block = over(of(L1), of(L0), BACK);
+            let part = over(of(L2), block, BACK);
+            for under in [block, part] {
+                let ratio = contrast(over(of(TEXT), under, BACK_INK), under);
+                assert!(ratio >= 4.5, "{ratio:.2} on {under:06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_surface_is_told_from_the_one_under_it() {
+        for (low, high) in [(L0, L1), (L1, L2), (L2, L3), (L3, L4)] {
+            for look in 0..2 {
+                let step = contrast(both(low)[look], both(high)[look]);
+                assert!(step >= 1.07, "{low:?} {high:?}: {step:.2}");
             }
         }
     }

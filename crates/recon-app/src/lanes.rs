@@ -3,14 +3,22 @@
 
 use crate::geom::Rect;
 
-pub const CARD_H: f32 = 68.0;
+pub const CARD_H: f32 = 80.0;
 const GAP: f32 = 10.0;
-const INSET: f32 = 12.0;
+const INSET: f32 = 14.0;
+/// The name of a lane, over its first card.
+const HEAD: f32 = 44.0;
+/// What the path ends in, under the last card: from there to the first line of
+/// it, and each line.
+pub const TO_END: f32 = 24.0;
+pub const END_H: f32 = 20.0;
+/// Room under the lanes for what the path is read with.
+const FOOT: f32 = 76.0;
 /// How far into a card a wire comes down.
 const DROP: f32 = 25.0;
 /// Under these a path is scrolled instead of squeezed further.
 const NARROW: f32 = 188.0;
-const TIGHT: f32 = 84.0;
+const TIGHT: f32 = 100.0;
 
 pub struct Wire {
     pub points: Vec<(f32, f32)>,
@@ -29,19 +37,25 @@ pub struct Lanes {
     pub size: (f32, f32),
 }
 
+/// What is under the last card in its lane.
+pub fn tail(ends: usize) -> f32 {
+    if ends == 0 { INSET } else { TO_END + ends as f32 * END_H + INSET }
+}
+
 /// Lays out steps by the lane each is in, lanes numbered from 0 as they are
-/// first come to.
-pub fn lay(lane_of: &[usize], w: f32, h: f32) -> Lanes {
+/// first come to, with room for so many lines on what the path ends in.
+pub fn lay(lane_of: &[usize], ends: usize, w: f32, h: f32) -> Lanes {
     let n = lane_of.len().max(1) as f32;
     let cols = lane_of.iter().max().map_or(1, |m| m + 1);
     let gaps = GAP * (cols - 1) as f32;
-    let lane_w = ((w - 24.0 - gaps) / cols as f32).clamp(NARROW, 400.0).floor();
+    let lane_w = ((w - INSET * 2.0 - gaps) / cols as f32).clamp(NARROW, 400.0).floor();
     let wide = lane_w * cols as f32 + gaps;
     let left = ((w - wide) / 2.0).max(INSET).floor();
-    let pitch = ((h - 12.0 - CARD_H - 48.0 - 44.0) / n).clamp(TIGHT, 112.0).floor();
-    let tall = 48.0 + pitch * n + 36.0;
-    let lanes: Vec<Rect> = (0..cols).map(|c| Rect { x: left + c as f32 * (lane_w + GAP), y: 12.0, w: lane_w, h: tall }).collect();
-    let cards: Vec<Rect> = lane_of.iter().enumerate().map(|(i, &c)| Rect { x: lanes[c].x + INSET, y: 56.0 + i as f32 * pitch, w: lane_w - 24.0, h: CARD_H }).collect();
+    let last = CARD_H + tail(ends);
+    let pitch = ((h - 14.0 - HEAD - last - FOOT) / (n - 1.0).max(1.0)).clamp(TIGHT, 120.0).floor();
+    let tall = HEAD + pitch * (n - 1.0) + last;
+    let lanes: Vec<Rect> = (0..cols).map(|c| Rect { x: left + c as f32 * (lane_w + GAP), y: 14.0, w: lane_w, h: tall }).collect();
+    let cards: Vec<Rect> = lane_of.iter().enumerate().map(|(i, &c)| Rect { x: lanes[c].x + INSET, y: 14.0 + HEAD + i as f32 * pitch, w: lane_w - INSET * 2.0, h: CARD_H }).collect();
     let wires = cards
         .windows(2)
         .enumerate()
@@ -58,7 +72,7 @@ pub fn lay(lane_of: &[usize], w: f32, h: f32) -> Lanes {
         .collect();
     let last = cards.last().copied().unwrap_or_default();
     let end = (last.x + DROP, last.y + last.h + 18.0);
-    Lanes { lanes, cards, wires, end, size: (left + wide + INSET, 12.0 + tall + 68.0) }
+    Lanes { lanes, cards, wires, end, size: (left + wide + INSET, 14.0 + tall + FOOT) }
 }
 
 /// The part of a wire's length up to `t`, from its start.
@@ -86,7 +100,7 @@ mod tests {
 
     #[test]
     fn steps_go_down_the_page_each_in_its_lane() {
-        let l = lay(&[0, 0, 1, 1, 2], 1192.0, 860.0);
+        let l = lay(&[0, 0, 1, 1, 2], 4, 1192.0, 860.0);
         assert_eq!((l.lanes.len(), l.cards.len(), l.wires.len()), (3, 5, 4));
         assert!(l.cards.windows(2).all(|c| c[1].y >= c[0].y + c[0].h), "a card covers the one before it");
         for (card, lane) in l.cards.iter().zip([0, 0, 1, 1, 2]) {
@@ -100,11 +114,12 @@ mod tests {
 
     #[test]
     fn a_long_path_is_scrolled_and_not_squeezed() {
-        let l = lay(&[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6], 712.0, 600.0);
+        let l = lay(&[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6], 1, 712.0, 600.0);
         assert!(l.size.0 > 712.0 && l.size.1 > 600.0);
         assert!(l.lanes.iter().all(|r| r.w >= NARROW));
         assert!(l.cards.windows(2).all(|c| c[1].y - c[0].y >= TIGHT));
-        let one = lay(&[0], 712.0, 600.0);
+        let one = lay(&[0], 3, 712.0, 600.0);
+        assert!(one.end.1 + 3.0 * END_H <= one.lanes[0].y + one.lanes[0].h, "what it ends in is in the lane");
         assert!(one.wires.is_empty() && one.end.1 > one.cards[0].y + CARD_H);
     }
 

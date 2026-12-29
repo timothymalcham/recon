@@ -13,12 +13,12 @@ use recon_core::query::Place;
 
 use crate::geom::{Rect, Tween};
 use crate::pen::{BODY, Face, Pen, SMALL, TITLE};
-use crate::surface::{clipped, fill, raise, round, rule, scrollbar, strokes};
+use crate::surface::{BUTTON_H, button, clipped, fill, round, rule, scrollbar, strokes};
 use crate::theme::*;
 
 /// At most this many lines of one function are read: as far as a walkthrough reaches.
 pub const MAX_LINES: usize = recon_ai::cards::WALK_REACH;
-const LINE_H: f32 = 19.0;
+const LINE_H: f32 = 20.0;
 /// Where the code starts, after the line numbers.
 const GUTTER: f32 = 46.0;
 /// How long the band of light takes to move from one step to the next.
@@ -86,6 +86,22 @@ pub struct Shown {
 }
 
 impl Shown {
+    /// Takes the room off the left of the code that says nothing: what every
+    /// line is set in by, and half of each further step in of four or more.
+    /// In a panel this narrow that is the difference between a line and three.
+    fn draw_in(lines: &mut [SharedString]) {
+        let inset = |l: &str| l.len() - l.trim_start_matches(' ').len();
+        let own = |l: &&SharedString| !l.trim().is_empty();
+        let all = lines.iter().filter(own).map(|l| inset(l)).min().unwrap_or(0);
+        // The stars down a comment are set in by one more than it is.
+        let step = lines.iter().filter(own).filter(|l| !l.trim_start().starts_with('*')).map(|l| inset(l) - all).filter(|&n| n > 0).min().unwrap_or(0);
+        for line in lines.iter_mut().filter(|l| !l.trim().is_empty()) {
+            let by = inset(line) - all;
+            let by = if step >= 4 { by / 4 * 2 + by % 4 } else { by };
+            *line = format!("{}{}", " ".repeat(by), line.trim_start_matches(' ')).into();
+        }
+    }
+
     /// Code as it is drawn: tabs as four spaces, very long lines cut.
     pub fn tidy(line: &str) -> SharedString {
         let mut out = line.replace('\t', "    ");
@@ -148,7 +164,10 @@ impl Default for Drawer {
 }
 
 impl Drawer {
-    pub fn show(&mut self, shown: Shown) {
+    pub fn show(&mut self, mut shown: Shown) {
+        if !shown.aside {
+            Shown::draw_in(&mut shown.lines);
+        }
         self.tones = match shown.walk_of.as_ref().and_then(|p| crate::syntax::family_of(&p.path)) {
             Some(family) if !shown.aside => crate::syntax::tones(&shown.lines, family),
             _ => Vec::new(),
@@ -358,8 +377,8 @@ impl Drawer {
     pub fn paint(&mut self, pen: &Pen, rect: &Rect, none: &str, now: Instant, window: &mut Window, cx: &mut App) {
         self.hits.clear();
         let Some(shown) = &self.shown else {
-            for (i, line) in pen.wrap(none, Face::Plain, BODY, rect.w - 24.0, window).iter().enumerate() {
-                pen.text(line, Face::Plain, rect.x + 12.0, rect.y + 14.0 + i as f32 * BODY.line, BODY, col(SOFT, 1.0), window, cx);
+            for (i, line) in pen.wrap(none, Face::Plain, BODY, rect.w - 32.0, window).iter().enumerate() {
+                pen.text(line, Face::Plain, rect.x + 16.0, rect.y + 16.0 + i as f32 * BODY.line, BODY, col(SOFT, 1.0), window, cx);
             }
             return;
         };
@@ -371,36 +390,40 @@ impl Drawer {
         let mut hits: Vec<(Rect, DrawerHit)> = Vec::new();
 
         // The title, and at the end of its line the way into the walkthrough.
-        let left = rect.x + 12.0;
-        let mut room = rect.w - 24.0;
+        let left = rect.x + 16.0;
+        let mut room = rect.w - 32.0;
         if shown.walk_of.is_some() {
             let label: SharedString = if asking { "Writing\u{2026}" } else if walking { "End walkthrough" } else { "Walk through" }.into();
-            let w = pen.width(&label, Face::Plain, BODY, window) + 20.0;
-            let r = Rect { x: rect.x + rect.w - 12.0 - w, y: rect.y + 10.0, w, h: 26.0 };
+            let w = pen.width(&label, Face::Plain, BODY, window) + 24.0;
+            let r = Rect { x: rect.x + rect.w - 16.0 - w, y: rect.y + 16.0, w, h: BUTTON_H };
             if asking {
-                pen.text(&label, Face::Plain, r.x + 10.0, r.y + 4.0, BODY, col(SOFT, 1.0), window, cx);
+                pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(SOFT, 1.0), window, cx);
             } else {
-                raise(window, &r, if self.hover == Some(DrawerHit::Walk) { L4 } else { L3 }, 5.0, 1.0);
-                pen.text(&label, Face::Plain, r.x + 10.0, r.y + 4.0, BODY, col(TEXT, 1.0), window, cx);
+                button(window, &r, self.hover == Some(DrawerHit::Walk), 1.0);
+                pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
                 hits.push((r, DrawerHit::Walk));
             }
             room -= w + 12.0;
         }
         let title = pen.fit(&shown.title, Face::Strong, TITLE, room, window);
-        pen.text(&title, Face::Strong, left, rect.y + 10.0, TITLE, col(TEXT, 1.0), window, cx);
-        let mut y = rect.y + 32.0;
+        pen.text(&title, Face::Strong, left, rect.y + 14.0, TITLE, col(TEXT, 1.0), window, cx);
+        let mut y = rect.y + 40.0;
         // The title is a function's own name, which is code; where it is, and why it is shown, go under it.
-        for (n, line) in [&shown.place, &shown.note].into_iter().filter(|l| !l.is_empty()).enumerate() {
-            let room = if n == 0 { room } else { rect.w - 24.0 };
-            let line = if n == 0 { pen.fit_end(line, Face::Plain, SMALL, room, window) } else { pen.fit(line, Face::Plain, SMALL, room, window) };
-            pen.text(&line, Face::Plain, left, y, SMALL, col(SOFT, 1.0), window, cx);
-            y += SMALL.line;
+        let place = pen.fit_end(&shown.place, Face::Plain, SMALL, room, window);
+        let mut note = pen.wrap(&shown.note, Face::Plain, SMALL, rect.w - 32.0, window);
+        if note.len() > 2 {
+            let rest = note.drain(1..).map(|l| l.to_string()).collect::<Vec<_>>().join(" ");
+            note.push(pen.fit(&rest, Face::Plain, SMALL, rect.w - 32.0, window));
         }
-        let head_h = y + 8.0 - rect.y;
+        for line in std::iter::once(place).chain(note).filter(|l| !l.is_empty()) {
+            pen.text(&line, Face::Plain, left, y, SMALL, col(SOFT, 1.0), window, cx);
+            y += SMALL.line + 2.0;
+        }
+        let head_h = y + 12.0 - rect.y;
 
         // The caption: what the lines in the light do. As tall as the longest
         // note needs, so that the code does not shift from step to step.
-        let note_room = rect.w - 24.0;
+        let note_room = rect.w - 32.0;
         let mut caption = 0.0;
         if let Some(walk) = &mut self.walk {
             if walk.notes.is_empty() || (walk.notes_w - note_room).abs() > 0.5 {
@@ -408,7 +431,7 @@ impl Drawer {
                 walk.notes_w = note_room;
             }
             let lines = walk.notes.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            caption = (38.0 + lines as f32 * LINE_H + 34.0).min((rect.h - head_h) * 0.6);
+            caption = (46.0 + lines as f32 * LINE_H + 40.0).min((rect.h - head_h) * 0.6);
         }
         (self.head_h, self.caption_h) = (head_h, caption);
         let code = self.code_area(rect);
@@ -513,24 +536,24 @@ impl Drawer {
             clipped(window, &under, |window| {
                 let step = &walk.steps[walk.at];
                 let head: SharedString = format!("Step {} of {}", walk.at + 1, walk.steps.len()).into();
-                let w = pen.text(&head, Face::Strong, left, under.y + 11.0, BODY, col(TEXT, 1.0), window, cx);
+                let w = pen.text(&head, Face::Strong, left, under.y + 14.0, BODY, col(TEXT, 1.0), window, cx);
                 let lines = if step.from == step.to { format!("line {}", step.from) } else { format!("lines {} to {}", step.from, step.to) };
-                pen.text(&lines.into(), Face::Plain, left + w + 8.0, under.y + 12.0, SMALL, col(SOFT, 1.0), window, cx);
+                pen.text(&lines.into(), Face::Plain, left + w + 8.0, under.y + 15.0, SMALL, col(SOFT, 1.0), window, cx);
                 // Back and forward, for the mouse.
                 let onward = walk.at + 1 < walk.steps.len() || more.is_some() || next.is_some();
                 for (n, (hit, live)) in [(DrawerHit::Back, walk.at > 0), (DrawerHit::Forward, onward)].into_iter().enumerate() {
-                    let r = Rect { x: under.x + under.w - 70.0 + n as f32 * 30.0, y: under.y + 7.0, w: 28.0, h: 26.0 };
+                    let r = Rect { x: under.x + under.w - 70.0 + n as f32 * 30.0, y: under.y + 8.0, w: 28.0, h: 30.0 };
                     if live && self.hover == Some(hit) {
                         round(window, &r, 5.0, col(L3, 1.0));
                     }
-                    let (mx, my, d) = (r.x + 14.0, r.y + 13.0, if hit == DrawerHit::Back { 2.0 } else { -2.0 });
+                    let (mx, my, d) = (r.x + 14.0, r.y + 15.0, if hit == DrawerHit::Back { 2.0 } else { -2.0 });
                     strokes(window, 1.5, &[&[(mx + d, my - 4.0), (mx - d, my), (mx + d, my + 4.0)]], col(TEXT, if live { 1.0 } else { 0.35 }));
                     if live {
                         hits.push((r, hit));
                     }
                 }
                 for (n, line) in walk.notes.get(walk.at).into_iter().flatten().enumerate() {
-                    pen.text(line, Face::Plain, left, under.y + 38.0 + n as f32 * LINE_H, BODY, col(TEXT, 1.0), window, cx);
+                    pen.text(line, Face::Plain, left, under.y + 46.0 + n as f32 * LINE_H, BODY, col(TEXT, 1.0), window, cx);
                 }
                 let stops_short = walk.at + 1 == walk.steps.len() && step.to + 3 < last_line;
                 let hint = if walk.more_asked {
@@ -545,7 +568,7 @@ impl Drawer {
                     "\u{2190} \u{2192} to step, esc ends it".to_string()
                 };
                 let hint = pen.fit(&hint, Face::Plain, SMALL, note_room, window);
-                pen.text(&hint, Face::Plain, left, under.y + caption - 25.0, SMALL, col(SOFT, 1.0), window, cx);
+                pen.text(&hint, Face::Plain, left, under.y + caption - 28.0, SMALL, col(SOFT, 1.0), window, cx);
             });
         }
         self.hits = hits;
@@ -667,6 +690,20 @@ mod tests {
         assert_eq!(folded("    // one two three four five six", 24).last().map(|r| r.2), Some(7));
         // One long word is cut where it has to be.
         assert_eq!(folded(&"x".repeat(70), 30).iter().map(|r| r.1 - r.0).sum::<usize>(), 70);
+    }
+
+    #[test]
+    fn code_is_drawn_without_the_room_at_its_left_that_all_of_it_has() {
+        let of = |text: &str| {
+            let mut lines: Vec<SharedString> = text.lines().map(|l| l.to_string().into()).collect();
+            Shown::draw_in(&mut lines);
+            lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(of("    fn a() {\n        if b {\n            c();\n\n        }\n    }"), "fn a() {\n  if b {\n    c();\n\n  }\n}");
+        // Set in by two already.
+        assert_eq!(of("  if (a) {\n    b();\n  }"), "if (a) {\n  b();\n}");
+        // The stars of a comment do not make a step of one.
+        assert_eq!(of("/**\n * Says.\n */\na {\n    b\n}"), "/**\n * Says.\n */\na {\n  b\n}");
     }
 
     #[test]

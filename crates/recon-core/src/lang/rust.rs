@@ -378,6 +378,7 @@ fn doc_and_attrs(cx: &Ctx, n: Node) -> (String, bool) {
 
 /// `Vec<T>` → `Vec`, `a::B<T>::c` → `a::B::c`, whitespace removed.
 pub fn strip_generics(s: &str) -> String {
+    let s = referred(s);
     let mut out = String::with_capacity(s.len());
     let mut depth = 0u32;
     for ch in s.chars() {
@@ -391,7 +392,31 @@ pub fn strip_generics(s: &str) -> String {
     while out.ends_with("::") {
         out.truncate(out.len() - 2);
     }
-    out.trim_start_matches('&').trim_start_matches("mut").trim_start_matches("dyn").to_string()
+    out
+}
+
+/// The type a reference is to: `Sink` for `&'a mut Sink`, `Any` for `&dyn Any`.
+fn referred(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if let Some(rest) = s.strip_prefix('\'') {
+                s = rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            }
+        } else if let Some(rest) = ["mut ", "dyn "].iter().find_map(|w| s.strip_prefix(w)) {
+            s = rest;
+        } else {
+            return s;
+        }
+    }
+}
+
+#[test]
+fn a_reference_is_called_by_what_it_is_to() {
+    for (written, name) in [("&'a mut S", "S"), ("&mut Sink<W>", "Sink"), ("&'_ dyn fmt::Any", "fmt::Any"), ("Box<dyn Sink>", "Box"), ("mutex::Mutex<T>", "mutex::Mutex"), ("dynamic", "dynamic")] {
+        assert_eq!(strip_generics(written), name);
+    }
 }
 
 fn split_path(path: &str) -> (&str, &str) {

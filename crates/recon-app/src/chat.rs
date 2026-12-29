@@ -15,15 +15,15 @@ use recon_core::query::Place;
 use crate::geom::Rect;
 use crate::guide::{Act, Guide};
 use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{clipped, fill, raise, round, scrollbar, strokes, well};
+use crate::surface::{button, clipped, fill, raise, ring, round, scrollbar, strokes};
 use crate::theme::*;
 
 const PAD: f32 = 16.0;
 /// The height of a line of an answer.
-const LINE: f32 = 19.0;
+const LINE: f32 = 20.0;
 /// The box to type in, with nothing or one line in it, and what is under it.
-const BOX_H: f32 = 34.0;
-const FOOT_H: f32 = 30.0;
+const BOX_H: f32 = 44.0;
+const FOOT_H: f32 = 36.0;
 /// Characters a second at which an answer is written out, at the least.
 const PACE: f32 = 90.0;
 
@@ -489,7 +489,7 @@ impl Chat {
 
     /// The part of the panel over the box to type in.
     fn body(&self, rect: &Rect) -> Rect {
-        Rect { h: (rect.h - self.input_rect.h.max(BOX_H) - FOOT_H - 6.0).max(0.0), ..*rect }
+        Rect { h: (rect.h - self.input_rect.h.max(BOX_H) - FOOT_H - 12.0).max(0.0), ..*rect }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
@@ -524,10 +524,10 @@ impl Chat {
         let x = rect.x + PAD;
 
         // The typing box is measured first: the messages get what is left.
-        let send_w = pen.width(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, BODY, window) + 18.0;
-        let typed = input_lines(&self.input.text, pen, rect.w - 24.0 - 10.0 - send_w - 14.0, window);
+        let send_w = pen.width(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, BODY, window) + 24.0;
+        let typed = input_lines(&self.input.text, pen, rect.w - 32.0 - 14.0 - send_w - 18.0, window);
         let box_h = (typed.len().clamp(1, 6) as f32) * LINE + BOX_H - LINE;
-        let box_rect = Rect { x: rect.x + 12.0, y: rect.y + rect.h - box_h - FOOT_H, w: rect.w - 24.0, h: box_h };
+        let box_rect = Rect { x: rect.x + 16.0, y: rect.y + rect.h - box_h - FOOT_H, w: rect.w - 32.0, h: box_h };
         self.input_rect = box_rect;
         let body = self.body(rect);
 
@@ -653,10 +653,13 @@ impl Chat {
         hits.retain(|(r, _)| r.y + r.h > body.y && r.y < body.y + body.h);
 
         // The box to type in.
-        well(window, &box_rect, 8.0);
-        let (tx, ty) = (box_rect.x + 10.0, box_rect.y + (BOX_H - LINE) / 2.0);
+        raise(window, &box_rect, L2, 8.0, 1.0);
+        if self.typing {
+            ring(window, &box_rect, 8.0, 1.0);
+        }
+        let (tx, ty) = (box_rect.x + 14.0, box_rect.y + (BOX_H - LINE) / 2.0);
         if self.input.text.is_empty() {
-            let hint = pen.fit(&self.hint, Face::Plain, BODY, box_rect.w - send_w - 24.0, window);
+            let hint = pen.fit(&self.hint, Face::Plain, BODY, box_rect.w - send_w - 32.0, window);
             pen.text(&hint, Face::Plain, tx, ty, BODY, col(SOFT, 1.0), window, cx);
         }
         let first = typed.len().saturating_sub(6);
@@ -674,13 +677,13 @@ impl Chat {
             fill(window, &Rect { x: caret.0, y: caret.1 + 1.0, w: 1.5, h: LINE - 3.0 }, col(ACCENT, 1.0));
         }
         hits.push((box_rect, Hit::Input));
-        let send = Rect { x: box_rect.x + box_rect.w - 5.0 - send_w, y: box_rect.y + box_rect.h - 29.0, w: send_w, h: 24.0 };
+        let send = Rect { x: box_rect.x + box_rect.w - 7.0 - send_w, y: box_rect.y + box_rect.h - 37.0, w: send_w, h: 30.0 };
         let act = if busy { Hit::Stop } else { Hit::Send };
-        raise(window, &send, if hover.as_ref() == Some(&act) { L4 } else { L3 }, 5.0, 1.0);
-        pen.text(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, send.x + 9.0, send.y + 3.0, BODY, col(TEXT, 1.0), window, cx);
+        button(window, &send, hover.as_ref() == Some(&act), 1.0);
+        pen.text(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, send.x + 12.0, send.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
         hits.push((send, act));
 
-        let y = box_rect.y + box_h + 6.0;
+        let y = box_rect.y + box_h + 10.0;
         let spent = if self.total.requests == 0 {
             "Nothing sent yet".to_string()
         } else {
@@ -704,21 +707,21 @@ impl Chat {
     /// before anything has been asked, questions to ask.
     fn intro_rows(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> Vec<Row> {
         let mut rows = Vec::new();
-        let head = |label: &str, again: Option<Act>| Row { h: 22.0, look: Kind::Head(again), lines: vec![label.to_string().into()], hit: None };
-        let gap = || Row { h: 16.0, look: Kind::Gap, lines: Vec::new(), hit: None };
+        let head = |label: &str, again: Option<Act>| Row { h: 26.0, look: Kind::Head(again), lines: vec![label.to_string().into()], hit: None };
+        let gap = || Row { h: 24.0, look: Kind::Gap, lines: Vec::new(), hit: None };
         let mut words = |text: &str, room: f32, most: usize| -> Vec<SharedString> { pen.wrap(&text.replace('`', ""), Face::Plain, BODY, room, window).into_iter().take(most).collect() };
 
         rows.push(head("Start here", guide.start.is_some().then_some(Act::SuggestStart).filter(|_| !guide.asking_start)));
         match &guide.start {
             _ if guide.asking_start => rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Reading the map\u{2026}".into()], hit: None }),
-            None => rows.push(Row { h: 34.0, look: Kind::Button, lines: vec!["Suggest where to start".into()], hit: Some(Hit::Act(Act::SuggestStart)) }),
+            None => rows.push(Row { h: 42.0, look: Kind::Button, lines: vec!["Suggest where to start".into()], hit: Some(Hit::Act(Act::SuggestStart)) }),
             Some(start) => {
                 let lines = words(&start.about, room, 6);
                 rows.push(Row { h: lines.len() as f32 * LINE + 8.0, look: Kind::Text, lines, hit: None });
                 for (i, lead) in start.leads.iter().enumerate() {
                     let mut lines: Vec<SharedString> = vec![lead.spot.name.clone().into()];
                     lines.extend(words(&lead.why, room - 20.0, 3));
-                    rows.push(Row { h: lines.len() as f32 * LINE + 12.0, look: Kind::Lead(guide.lead == Some(i)), lines, hit: Some(Hit::Act(Act::Lead(i))) });
+                    rows.push(Row { h: lines.len() as f32 * LINE + 16.0, look: Kind::Lead(guide.lead == Some(i)), lines, hit: Some(Hit::Act(Act::Lead(i))) });
                 }
             }
         }
@@ -727,7 +730,7 @@ impl Chat {
         if guide.asking_domains {
             rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Sorting the map\u{2026}".into()], hit: None });
         } else if guide.domains.is_empty() {
-            rows.push(Row { h: 34.0, look: Kind::Button, lines: vec!["Group the map into domains".into()], hit: Some(Hit::Act(Act::SuggestDomains)) });
+            rows.push(Row { h: 42.0, look: Kind::Button, lines: vec!["Group the map into domains".into()], hit: Some(Hit::Act(Act::SuggestDomains)) });
         }
         for (d, domain) in guide.domains.iter().enumerate().filter(|_| !guide.asking_domains) {
             let on = guide.domain == Some(d);
@@ -735,10 +738,10 @@ impl Chat {
             if on {
                 lines.extend(words(&domain.about, room - 20.0, 4));
             }
-            rows.push(Row { h: lines.len() as f32 * LINE + if on { 12.0 } else { 7.0 }, look: Kind::Lead(on), lines, hit: Some(Hit::Act(Act::Domain(d))) });
+            rows.push(Row { h: lines.len() as f32 * LINE + if on { 16.0 } else { 12.0 }, look: Kind::Lead(on), lines, hit: Some(Hit::Act(Act::Domain(d))) });
             if on {
                 for (p, part) in domain.parts.iter().enumerate() {
-                    rows.push(Row { h: 24.0, look: Kind::Part, lines: vec![part.clone().into()], hit: Some(Hit::Act(Act::Part(d, p))) });
+                    rows.push(Row { h: 28.0, look: Kind::Part, lines: vec![part.clone().into()], hit: Some(Hit::Act(Act::Part(d, p))) });
                 }
             }
         }
@@ -747,7 +750,7 @@ impl Chat {
             rows.push(head("Ask", None));
             for (n, s) in self.suggestions.iter().enumerate() {
                 let lines = words(s, room - 20.0, 3);
-                rows.push(Row { h: lines.len() as f32 * LINE + 13.0, look: Kind::Button, lines, hit: Some(Hit::Suggest(n)) });
+                rows.push(Row { h: lines.len() as f32 * LINE + 22.0, look: Kind::Button, lines, hit: Some(Hit::Suggest(n)) });
             }
         }
         rows
@@ -776,9 +779,9 @@ impl Chat {
                     }
                 }
                 Kind::Button => {
-                    raise(window, &Rect { h: r.h - 6.0, ..r }, if over { L3 } else { L2 }, 5.0, 1.0);
+                    button(window, &Rect { h: r.h - 8.0, ..r }, over, 1.0);
                     for (i, line) in row.lines.iter().enumerate() {
-                        pen.text(line, Face::Plain, x + 10.0, r.y + 4.0 + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
+                        pen.text(line, Face::Plain, x + 12.0, r.y + 8.0 + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
                     }
                 }
                 Kind::Lead(on) => {
@@ -791,9 +794,9 @@ impl Chat {
                     for (i, line) in row.lines.iter().enumerate() {
                         let (face, tint) = if i == 0 { (Face::Strong, TEXT) } else { (Face::Plain, SOFT) };
                         let line = if i == 0 { pen.fit(line, face, BODY, room - 16.0, window) } else { line.clone() };
-                        pen.text(&line, face, x, r.y + 4.0 + i as f32 * LINE, BODY, col(tint, 1.0), window, cx);
+                        pen.text(&line, face, x, r.y + 7.0 + i as f32 * LINE, BODY, col(tint, 1.0), window, cx);
                     }
-                    let (mx, my) = (r.x + room - 4.0, r.y + 13.0);
+                    let (mx, my) = (r.x + room - 4.0, r.y + 16.0);
                     strokes(window, 1.3, &[&[(mx - 2.0, my - 3.5), (mx + 1.5, my), (mx - 2.0, my + 3.5)]], col(SOFT, 1.0));
                 }
                 Kind::Part => {
@@ -801,7 +804,7 @@ impl Chat {
                         round(window, &Rect { x: x - 10.0, w: room + 20.0, ..r }, 4.0, col(L2, 1.0));
                     }
                     let line = pen.fit_end(&row.lines[0], Face::Plain, BODY, room - 12.0, window);
-                    pen.text(&line, Face::Plain, x + 12.0, r.y + 3.0, BODY, col(TEXT, 1.0), window, cx);
+                    pen.text(&line, Face::Plain, x + 12.0, r.y + 5.0, BODY, col(TEXT, 1.0), window, cx);
                 }
             }
             if let Some(hit) = row.hit {

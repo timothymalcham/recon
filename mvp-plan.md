@@ -123,7 +123,7 @@ Each step of a flow also carries the line in the step before it where the call i
 
 Left: the **guide rail** (What changed, Start here, Entry points, Flows, Domains). Centre: the **canvas**. Right: **chat**. A **code drawer** slides in when you drill down.
 
-**The window was redesigned in Phase 15 and lost its sidebar in Phase 16**, and those entries say what it looks like now. Wherever a section below speaks of the rail, what it held is now a page on the canvas. What follows up to "What GPUI gives us" is how each part was first built. What each part does still holds, except where it sits and how it is drawn.
+**The window was redesigned in Phase 15, lost its sidebar in Phase 16 and was given more room in Phase 17**, and those entries say what it looks like now. Where they differ, the last holds. Wherever a section below speaks of the rail, what it held is now a page on the canvas. What follows up to "What GPUI gives us" is how each part was first built. What each part does still holds, except where it sits and how it is drawn.
 
 Principles for the calm feel:
 
@@ -852,6 +852,24 @@ The column on the left is gone, and the canvas has the whole width. What it list
 Two faults were found on the way. A part that was both selected and under the pointer had the same shade as the parts on it. And the lines added and removed could read "+0 −0" for a file changed since the last visit, because two comparisons running at once shared one scratch file, and because tidying the folder after one took away the file another was reading. Each now has its own and it is left alone while it is new. A test runs several together, and fails without either half of that.
 
 Not done: the moves have not been watched at full speed by hand. A path opened from "Find" or from the chat goes back to the page it was opened over, not to the box or the chat.
+
+**Phase 17. Room, and one meaning for a click.** **Built, and checked by tests and by pictures from scripted runs on cal.com, ripgrep, djangoproject.com, the FastAPI template and Recon itself, dark, light and in the smallest window, with clicks and keys sent through the app's own handlers. No model was called. Nobody has used it by hand.** It answers nine faults found by looking through the window again, and four things asked for with them.
+
+- **The search box is in the middle of the bar.** What it finds drops down under it. ⌘F goes to it. A click elsewhere with nothing typed goes where it was aimed.
+- **Each step of the trail is a button**, but for the last, which is where the reader is.
+- **Nothing is sunk into anything.** Every surface stands on the one under it. The choice between Code and Ask, and those in the settings, are flat words with the chosen one raised.
+- **A line under the map says what is looked at.** What is pointed at or selected is said there in full: its size, what it is for or what it holds, and what can be done with it. The bar has only where the reader is and where they can go.
+- **Routes, Tables and Changes are buttons** over the map, and no longer look like blocks of code.
+- **A click selects what was clicked**, a second lets go of it, and a double click looks inside. A click on a file used to select the package it is in.
+- **The map says less.** One size of name, always whole but for a few in the smallest window: a part without room for its name goes in with "12 more". A description is shown where all of it fits or not at all.
+- **The page of routes says what each one does and what it touches**, from the comment over it and the paths from it, read on a thread the first time the page is opened. Where there are too many for that (cal.com's 362), it is said under the page for the one pointed at. A start that comes from the settings, as in `/{settings.API_V1_STR}/users`, is a heading like any other.
+- **A path ends in one short line for each thing it touches.** The small map only outlines where the reader is.
+- **Uses are said in words**: "Used by canvas.rs 32 times".
+- **Light mode** has wider steps between its surfaces, and tests hold the text that has stepped back to 4.5:1 in both.
+- **Code loses the indentation that all of it has**, and what is left is drawn at two spaces a step.
+- **Descriptions that only say how to run a thing are passed over**, and a Rust `impl` for a reference is called by what it is to. The index is rebuilt once for this.
+
+Not done: at the smallest window size a block with a long name can still have it cut.
 
 ## Left out on purpose
 
