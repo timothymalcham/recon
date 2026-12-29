@@ -289,7 +289,7 @@ fn table_said(store: &Store, table: &str) -> Result<String> {
             out.push_str(&format!("  {}  {} ({}:{}){end}\n", w.way.entry.name, first.name, first.path, first.line));
         }
         if ways.len() > most {
-            out.push_str(&format!("  (+{} more; no lookup lists them, but the user has them all under Tables in the rail)\n", ways.len() - most));
+            out.push_str(&format!("  (+{} more; no lookup lists them, but the user has them all on the page of that table)\n", ways.len() - most));
         }
     }
     if reach.ways.is_empty() {

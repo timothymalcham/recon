@@ -1,4 +1,4 @@
-//! What has changed, made ready for the rail, the map and the drawer.
+//! What has changed, made ready for its page, the map and the drawer.
 //!
 //! The comparison itself is `recon_core::changes`. This is the part that
 //! knows what to compare with: the reader's last visit, the last commit, or
@@ -99,7 +99,7 @@ pub struct Loaded {
     pub changes: Changes,
     /// What it is compared with, said in full: "Since your last visit, 3 days ago".
     pub against: String,
-    /// The same in the few words the rail has room for.
+    /// The same in the few words a row has room for.
     pub said: String,
     /// The same for a model, in words that stay the same while the change does.
     pub named: String,

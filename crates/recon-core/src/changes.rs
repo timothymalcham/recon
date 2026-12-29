@@ -289,7 +289,9 @@ fn hunk(header: &str) -> Option<(u32, u32)> {
 /// Compares a file as it is now with what it held before, line by line:
 /// lines added, lines removed, and the changed ranges as it is now.
 fn lines_against(root: &Path, old: &[u8], path: &str, scratch: &Path) -> (u32, u32, Vec<(u32, u32)>) {
-    let before = scratch.join(format!(".was-{}", std::process::id()));
+    // Two comparisons may be running at once, each with a file of its own.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let before = scratch.join(format!(".was-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if std::fs::write(&before, old).is_err() {
         return (0, 0, Vec::new());
     }
@@ -771,14 +773,15 @@ fn kept(keep: &Path, print: &str) -> Option<Vec<u8>> {
 }
 
 /// Removes what no visit refers to any longer. What was written in the
-/// last hour stays: a visit being noted now may be about to refer to it.
+/// last hour stays: a visit being noted now may be about to refer to it,
+/// and a comparison running now may be reading it.
 pub fn prune(keep: &Path, visits: &[&Visit]) {
     let wanted: HashSet<&str> = visits.iter().flat_map(|v| &v.dirty).map(|(_, print)| print.as_str()).collect();
     let Ok(dir) = std::fs::read_dir(keep) else { return };
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let fresh = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age.as_secs() < 3600);
-        if !wanted.contains(name.as_str()) && !(fresh && !name.starts_with('.')) {
+        if !wanted.contains(name.as_str()) && !fresh {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -911,6 +914,30 @@ impl Visit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparisons_do_not_disturb_each_other() {
+        let dir = std::env::temp_dir().join(format!("recon-at-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("now.rs"), "one\ntwo\nthree\n").unwrap();
+        std::thread::scope(|s| {
+            // Each takes out a number of lines of its own.
+            let each: Vec<_> = (1..=4u32)
+                .map(|n| {
+                    let dir = &dir;
+                    s.spawn(move || {
+                        let old = format!("one\n{}", "gone\n".repeat(n as usize));
+                        (0..8).for_each(|_| assert_eq!(lines_against(dir, old.as_bytes(), "now.rs", dir), (2, n, vec![(2, 3)])));
+                    })
+                })
+                .collect();
+            // The folder is tidied while they run, as it is when a visit is noted.
+            while each.iter().any(|t| !t.is_finished()) {
+                prune(&dir, &[]);
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn symbols_are_compared_by_what_is_their_own() {

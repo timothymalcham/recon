@@ -1,6 +1,8 @@
-//! The sidebar: the routes and programs the code is entered by, the database
-//! tables it touches, and what has changed, a tab for each, with one box that
-//! finds any of them. Everything listed here comes from the index.
+//! What the code is entered by: the routes and programs, the database tables
+//! it touches, and what has changed. Each is a page that fills the canvas,
+//! its rows on cards, and one box finds any of them. A route that leads to
+//! several places lists its paths over the path being read. Everything
+//! listed here comes from the index.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,17 +15,25 @@ use recon_core::project::EntryKind;
 use recon_core::query::{EntryPoint, Flow, Hit, Table, TableReach, tables_said};
 use recon_core::resolve::boundary::Boundary;
 
+use crate::canvas::{BAR_H, MINI};
 use crate::changed::{Loaded, Since};
 use crate::geom::Rect;
-use crate::pen::{BODY, Face, Pen, SMALL, TITLE};
-use crate::surface::{clipped, cross, dot, raise, round, rule, scrollbar, strokes, well};
+use crate::pen::{BODY, Face, Pen, SMALL};
+use crate::surface::{clipped, cross, dot, raise, round, rule, scrollbar, shadow, strokes, sunk, well};
 use crate::theme::*;
 
-pub const RAIL_W: f32 = 248.0;
-/// The name of the repository, the box to find things in and the tabs.
-const HEAD_H: f32 = 108.0;
-/// The line at the foot that says what an orange dot is.
-const FOOT_H: f32 = 30.0;
+/// A page's cards are at least this wide, and lie as the blocks of the map do.
+const COLUMN: f32 = 270.0;
+const SIDE: f32 = 12.0;
+const TOP: f32 = 8.0;
+const GAP: f32 = 6.0;
+/// The space over the first row of a card and under the last.
+const PAD: f32 = 6.0;
+/// The box to find things in, and the list of a route's paths.
+const FIND_W: f32 = 520.0;
+/// The map drawn small is no wider than this.
+const SMALL_W: f32 = 300.0;
+const WAYS_W: f32 = 340.0;
 /// Rows are set in from the edges by this much, and what is in them by more.
 const INSET: f32 = 6.0;
 const LEFT: f32 = 14.0;
@@ -31,8 +41,9 @@ const RIGHT: f32 = 14.0;
 /// The column a route's method is in.
 const VERB: f32 = 46.0;
 const ROW: f32 = 24.0;
-/// How many of what a search finds are listed, of each kind.
-const FOUND: usize = 40;
+/// How many of the tables and of the routes a search finds are listed: few
+/// enough that what is under them is seen. More letters find the rest.
+const FOUND: (usize, usize) = (5, 12);
 /// How many of a changed file's functions and types are listed.
 const MOST_SYMS: usize = 40;
 /// How many paths are worked out from one start.
@@ -42,12 +53,10 @@ const LARGE: usize = 24;
 /// Routes that share a start with fewer than this many others are listed together.
 const FEW: usize = 3;
 
-/// What a click in the sidebar, or on a part of the window that acts for it, asks for.
+/// What a click on a row, or on a part of the window that acts for one, asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Tab(Tab),
-    /// List what is in the nth group, or fold it away.
-    Group(usize),
     Entry(usize),
     Flow(usize),
     /// Ask the model where to start.
@@ -64,7 +73,7 @@ pub enum Act {
     Pick(usize),
     /// Compare with the next thing there is to compare with.
     Since,
-    /// List what is different in the nth changed file, and show it on the map.
+    /// List what is different in the nth changed file, or fold it away.
     Changed(usize),
     /// Read one changed function: the file, then the function in it.
     ChangedSym(usize, usize),
@@ -77,28 +86,52 @@ pub enum Act {
     Affected(usize),
     /// List what comes to the nth database table.
     Table(usize),
-    /// Go back to the list of tables.
-    AllTables,
+    /// Light on the map what the page is about.
+    OnMap,
     /// Play the way from the nth listed entry point to the chosen table.
     TableWay(usize),
     /// Read the nth function that touches the chosen table.
     TableCode(usize),
-    /// Empty the box to find things in.
+    /// Put away the box to find things in.
     ClearFind,
 }
 
+/// What the canvas shows: the map of the code, or a page over it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
-    /// Routes and programs.
     #[default]
+    Map,
+    /// Routes and programs.
     Entries,
     Tables,
     Changes,
 }
 
+/// What opens a page from the map: its name, how much there is, and the
+/// names of some of it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Door {
+    pub tab: Tab,
+    pub title: &'static str,
+    pub count: String,
+    pub names: String,
+}
+
+/// The whole map drawn small, for a page to show where in the code it is
+/// about: how large it was laid out, and its blocks in their colours.
+#[derive(Default)]
+pub struct Small {
+    pub size: (f32, f32),
+    /// The last says whether something in it writes to the table.
+    pub cells: Vec<(Rect, Tint, bool)>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
-    Head { open: bool },
+    /// The name of a card, with how much is on it.
+    Title,
+    /// The map drawn small.
+    Map,
     /// What the rows under it are, with how many.
     Label,
     /// The method in a column of its own, the rest of the name after it.
@@ -111,8 +144,6 @@ enum Look {
     Way { chosen: bool, writes: bool, indent: f32 },
     TableHeads,
     Table,
-    Back,
-    Name,
     /// Running text, small or not.
     Text { small: bool, indent: f32 },
     Link,
@@ -121,13 +152,53 @@ enum Look {
 }
 
 struct Row {
+    x: f32,
     y: f32,
+    w: f32,
     h: f32,
     act: Option<Act>,
     look: Look,
     first: SharedString,
     second: SharedString,
     third: SharedString,
+}
+
+/// Rows with where each goes, and how far down them the reader is.
+#[derive(Default)]
+struct Sheet {
+    cards: Vec<Rect>,
+    rows: Vec<Row>,
+    /// How tall it all is, and the width it was laid out for.
+    height: f32,
+    width: f32,
+    scroll: f32,
+    hover: Option<usize>,
+    stale: bool,
+    /// Where it was last drawn.
+    body: Rect,
+}
+
+impl Sheet {
+    fn at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.body.contains(x, y) {
+            return None;
+        }
+        let (x, y) = (x - self.body.x, y - self.body.y + self.scroll);
+        self.rows.iter().position(|r| r.act.is_some() && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    }
+
+    fn act_at(&self, x: f32, y: f32) -> Option<Act> {
+        self.rows.get(self.at(x, y)?)?.act
+    }
+
+    fn scroll_by(&mut self, dy: f32) {
+        self.scroll = (self.scroll - dy).clamp(0.0, (self.height - self.body.h).max(0.0));
+    }
+
+    /// Takes newly laid out rows, and stays where it was in them.
+    fn take(&mut self, new: Sheet) {
+        *self = Sheet { scroll: self.scroll, body: self.body, ..new };
+    }
 }
 
 /// Entry points listed under one heading.
@@ -148,19 +219,19 @@ pub struct Guide {
     /// The step of the chosen flow that is being read.
     pub step: usize,
     pub tab: Tab,
+    /// The page there was last, which is as it was left if it is come back to.
+    last: Tab,
     groups: Vec<Group>,
-    /// The headings that are open, by name.
-    open: HashSet<String>,
     /// The entry points from which something in a database can be changed,
     /// each by its name and file.
     writers: HashSet<(String, String)>,
-    scroll: f32,
-    height: f32,
-    hover: Option<Spot>,
-    rows: Vec<Row>,
-    stale: bool,
-    /// Bring what is chosen into view at the next paint.
-    seek: bool,
+    page: Sheet,
+    /// How far down the list of tables the reader was when one was opened.
+    left_at: f32,
+    /// The paths there are from the chosen entry point, listed over the one
+    /// being read while they are asked for.
+    ways: Sheet,
+    pub ways_open: bool,
     /// What the model suggested reading first.
     pub start: Option<Suggested>,
     /// The suggestion last followed.
@@ -171,9 +242,13 @@ pub struct Guide {
     /// The domain lit on the map.
     pub domain: Option<usize>,
     pub asking_domains: bool,
-    /// What is typed in the box at the top, and whether it has the keyboard.
+    /// What is typed in the box to find things in, and whether it is up. It
+    /// has the keyboard while it is.
     pub find: crate::chat::Input,
     pub finding: bool,
+    results: Sheet,
+    /// Which of the things found Return goes to.
+    picked: usize,
     /// Functions whose names match what is typed.
     pub found: Vec<Hit>,
     /// Entries from here on are functions the reader picked to start from,
@@ -197,13 +272,6 @@ pub struct Guide {
     pub reach: TableReach,
     /// The entry point whose way to the table is on the map, as `ran`.
     came: Option<(String, String)>,
-}
-
-/// What the pointer can be on.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Spot {
-    Row(usize),
-    Tab(Tab),
 }
 
 const KINDS: [(EntryKind, &str); 3] = [(EntryKind::Binary, "Programs"), (EntryKind::Script, "Commands"), (EntryKind::Library, "Libraries")];
@@ -378,22 +446,11 @@ impl Guide {
         });
         let routes: Vec<(usize, &str)> = entries.iter().enumerate().filter(|(_, e)| e.kind == EntryKind::Route).map(|(i, e)| (i, verb_of(&e.name).1)).collect();
         let mut groups = group_routes(&routes);
-        let shown = groups.len();
         for (kind, name) in KINDS {
             let items: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].kind == kind).collect();
             if !items.is_empty() {
                 groups.push(Group { name: name.into(), prefix: String::new(), items });
             }
-        }
-        // The first time, the first heading is open, so that there is something to click.
-        if self.groups.is_empty()
-            && let Some(first) = groups.first()
-        {
-            self.open.insert(first.name.clone());
-        }
-        // With no routes, what programs there are is what the tab is for.
-        if shown == 0 && self.groups.is_empty() {
-            self.open.extend(groups.iter().filter(|g| g.items.len() <= 12).map(|g| g.name.clone()));
         }
         self.groups = groups;
         self.picks_from = entries.len();
@@ -402,17 +459,17 @@ impl Guide {
         self.flows.clear();
         self.flow = None;
         self.step = 0;
-        self.stale = true;
+        self.renew();
     }
 
-    fn has_routes(&self) -> bool {
+    pub fn has_routes(&self) -> bool {
         self.entries.iter().any(|e| e.kind == EntryKind::Route)
     }
 
     /// Takes the entry points from which a database can be written to.
     pub fn set_writers(&mut self, writers: HashSet<(String, String)>) {
         self.writers = writers;
-        self.stale = true;
+        self.renew();
     }
 
     fn writes(&self, e: &EntryPoint) -> bool {
@@ -421,11 +478,14 @@ impl Guide {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
-        if self.tab != tab {
-            self.tab = tab;
-            self.scroll = 0.0;
+        self.ways_open = false;
+        // What was on the page is still seen while the map comes back over it.
+        if self.tab != tab && tab != Tab::Map {
+            self.page.scroll = if self.last == tab { self.page.scroll } else { 0.0 };
+            self.last = tab;
         }
-        self.stale = true;
+        self.tab = tab;
+        self.renew();
     }
 
     pub fn set_start(&mut self, start: Option<Suggested>) {
@@ -457,22 +517,17 @@ impl Guide {
             self.changed_open = None;
         }
         self.changed = changed;
-        self.stale = true;
-    }
-
-    /// Whether there is anything to show for what has changed.
-    pub fn any_changed(&self) -> bool {
-        self.changed.as_ref().is_some_and(|c| !c.changes.files.is_empty())
+        self.renew();
     }
 
     pub fn open_changed(&mut self, path: Option<String>) {
         self.changed_open = path;
-        self.stale = true;
+        self.renew();
     }
 
     pub fn set_ran(&mut self, ran: Option<(String, String)>) {
         self.ran = ran;
-        self.stale = true;
+        self.renew();
     }
 
     /// Whether this entry point's way to the change is the one on the map.
@@ -485,17 +540,21 @@ impl Guide {
         let open = self.table.and_then(|t| self.tables.get(t)).map(|t| t.name.clone());
         self.table = open.and_then(|name| tables.iter().position(|t| t.name.eq_ignore_ascii_case(&name)));
         self.tables = tables;
-        self.stale = true;
+        self.renew();
     }
 
     /// Lists what comes to a table, or with None goes back to the list of them.
     pub fn open_table(&mut self, table: Option<usize>, reach: TableReach) {
         if self.table != table {
-            self.scroll = 0.0;
+            // The list of tables is come back to where it was left.
+            if self.table.is_none() {
+                self.left_at = self.page.scroll;
+            }
+            self.page.scroll = if table.is_none() { self.left_at } else { 0.0 };
         }
         self.table = table;
         self.reach = reach;
-        self.stale = true;
+        self.renew();
     }
 
     /// The files that touch the chosen table: how many hold code that
@@ -515,7 +574,7 @@ impl Guide {
     /// The entry point whose way to the table is on the map, if one is.
     pub fn set_came(&mut self, came: Option<(String, String)>) {
         self.came = came;
-        self.stale = true;
+        self.renew();
     }
 
     /// Whether this entry point's way to the table is the one on the map.
@@ -525,7 +584,7 @@ impl Guide {
 
     pub fn set_told(&mut self, told: Option<String>, asking: bool) {
         (self.told, self.asking_told) = (told, asking);
-        self.stale = true;
+        self.renew();
     }
 
     /// The functions the reader picked to start from.
@@ -540,32 +599,48 @@ impl Guide {
             return at;
         }
         self.entries.push(EntryPoint { kind: EntryKind::Binary, name: name.to_string(), path: path.to_string(), file: 0, sym: Some(sym), line, detail: String::new() });
-        self.stale = true;
+        self.renew();
         self.entries.len() - 1
     }
 
-    pub fn set_finding(&mut self, on: bool) {
-        self.finding = on;
+    /// Puts up the box to find things in, with nothing in it.
+    pub fn open_find(&mut self) {
+        self.clear_find();
+        self.ways_open = false;
+        self.finding = true;
+    }
+
+    /// Goes to the next of the things found, or the one before.
+    pub fn move_pick(&mut self, forward: bool) {
+        let acts: Vec<usize> = (0..self.results.rows.len()).filter(|&n| self.results.rows[n].act.is_some()).collect();
+        self.picked = if forward { (self.picked + 1).min(acts.len().saturating_sub(1)) } else { self.picked.saturating_sub(1) };
+        if let Some(row) = acts.get(self.picked).map(|&n| &self.results.rows[n]) {
+            // With the heading over it, if it is the first under one.
+            let (top, end) = (row.y - 30.0, row.y + row.h + PAD);
+            self.results.scroll = self.results.scroll.min(top.max(0.0)).max(end - self.results.body.h);
+        }
     }
 
     /// What is typed has changed: these are the functions it finds.
     pub fn set_found(&mut self, found: Vec<Hit>) {
         self.found = found;
-        self.scroll = 0.0;
-        self.stale = true;
+        self.results.scroll = 0.0;
+        self.picked = 0;
+        self.renew();
     }
 
     pub fn clear_find(&mut self) {
         self.find.take();
         self.found.clear();
         self.finding = false;
-        self.stale = true;
-        self.scroll = 0.0;
+        self.renew();
+        self.results.scroll = 0.0;
+        self.picked = 0;
     }
 
-    /// What Return picks while finding: the first thing listed.
-    pub fn first_found(&self) -> Option<Act> {
-        self.rows.iter().find_map(|r| r.act)
+    /// What Return picks while finding.
+    pub fn picked_act(&self) -> Option<Act> {
+        self.results.rows.iter().filter_map(|r| r.act).nth(self.picked)
     }
 
     pub fn find_entry(&self, name: &str) -> Option<usize> {
@@ -577,18 +652,13 @@ impl Guide {
         self.flows = flows;
         self.flow = None;
         self.step = 0;
-        self.stale = true;
-        // What is chosen is listed, wherever it was chosen from.
-        if let Some(group) = entry.and_then(|e| self.groups.iter().find(|g| g.items.contains(&e))) {
-            self.open.insert(group.name.clone());
-            self.seek = true;
-        }
+        self.renew();
     }
 
     pub fn set_flow(&mut self, flow: Option<usize>) {
         self.flow = flow;
         self.step = 0;
-        self.stale = true;
+        self.renew();
     }
 
     pub fn current_flow(&self) -> Option<&Flow> {
@@ -599,24 +669,118 @@ impl Guide {
         self.step = step;
     }
 
+    /// What is listed has changed: it is laid out again when it is next drawn.
+    fn renew(&mut self) {
+        (self.page.stale, self.ways.stale, self.results.stale) = (true, true, true);
+    }
+
+    // ---- what there is ---------------------------------------------------------------
+
+    /// What a page is called.
+    pub fn name_of(&self, tab: Tab) -> &'static str {
+        match tab {
+            Tab::Map => "Map",
+            Tab::Entries => match self.counted() {
+                (0, _) => "Programs",
+                (routes, others) if others > routes => "Routes and programs",
+                _ => "Routes",
+            },
+            Tab::Tables => "Tables",
+            Tab::Changes => "Changes",
+        }
+    }
+
+    /// How many routes there are, and how many other ways in the index found.
+    fn counted(&self) -> (usize, usize) {
+        let found = &self.entries[..self.picks_from.min(self.entries.len())];
+        let routes = found.iter().filter(|e| e.kind == EntryKind::Route).count();
+        (routes, found.len() - routes)
+    }
+
+    /// The pages there is something on, as the map offers them.
+    pub fn doors(&self) -> Vec<Door> {
+        let some = |names: &mut dyn Iterator<Item = &str>| names.take(60).collect::<Vec<_>>().join(", ");
+        let mut out = Vec::new();
+        if !self.groups.is_empty() {
+            let (routes, others) = self.counted();
+            // A few programs are told by name, and many routes by how they start.
+            let names = if self.groups.len() == 1 || routes == 0 {
+                some(&mut self.groups.iter().flat_map(|g| &g.items).map(|&i| self.entries[i].name.as_str()))
+            } else {
+                some(&mut self.groups.iter().map(|g| g.name.as_str()))
+            };
+            out.push(Door { tab: Tab::Entries, title: self.name_of(Tab::Entries), count: if others > routes { routes + others } else { routes }.to_string(), names });
+        }
+        if !self.tables.is_empty() {
+            out.push(Door { tab: Tab::Tables, title: "Tables", count: self.tables.len().to_string(), names: some(&mut self.tables.iter().map(|t| t.name.as_str())) });
+        }
+        if let Some(loaded) = &self.changed {
+            let files = &loaded.changes.files;
+            let since = match loaded.since {
+                Since::Visit => "since your last visit",
+                Since::Commit => "since the last commit",
+                Since::Branch => "since this branch began",
+            };
+            let count = match files.len() {
+                0 => format!("none {since}"),
+                1 => format!("1 file {since}"),
+                n => format!("{n} files {since}"),
+            };
+            out.push(Door { tab: Tab::Changes, title: "Changes", count, names: some(&mut loaded.order.iter().map(|&i| files[i].path.rsplit('/').next().unwrap_or(""))) });
+        }
+        out
+    }
+
+    /// What the bar says of the page that is up: the words, and whether they
+    /// are about writing to a database.
+    pub fn facts(&self) -> Vec<(String, bool)> {
+        let count = |n: usize, one: &str, many: &str| format!("{} {}", crate::scene::commas(n as u64), if n == 1 { one } else { many });
+        match self.tab {
+            Tab::Entries => {
+                let (routes, others) = self.counted();
+                let mut out = Vec::new();
+                if routes > 0 {
+                    out.push((count(routes, "route", "routes"), false));
+                }
+                if self.page.rows.iter().any(|r| matches!(r.look, Look::Route { writes: true, .. })) {
+                    out.push(("\u{25cf} Writes data".into(), true));
+                }
+                if others > 0 {
+                    out.push((count(others, "program, command or library", "programs, commands and libraries"), false));
+                }
+                out
+            }
+            Tab::Tables => match self.table.and_then(|t| self.tables.get(t)) {
+                Some(table) => vec![(count(table.users, "function touches it", "functions touch it"), false)],
+                None => vec![(count(self.tables.len(), "table", "tables, most used first"), false)],
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Why there is no path to follow from an entry point.
+    pub fn why_none(&self, entry: usize) -> &'static str {
+        match self.entries.get(entry).map(|e| e.kind) {
+            Some(EntryKind::Library) => "A library is entered wherever its callers choose, so there is no one path to follow",
+            _ => "No path from here to code that leaves the app was found",
+        }
+    }
+
     // ---- what is listed ----------------------------------------------------------
 
-    fn build(&mut self, pen: &Pen, width: f32, window: &mut Window) {
-        self.stale = false;
-        let mut list = List { rows: Vec::new(), y: 2.0, width, pen };
-        let wanted = self.find.text.trim().to_lowercase();
-        if !wanted.is_empty() {
-            self.list_found(&wanted, &mut list, window);
-        } else {
-            match self.tab {
-                Tab::Entries => self.list_entries(&mut list, window),
-                Tab::Tables if self.table.is_some() => self.list_table(&mut list, window),
-                Tab::Tables => self.list_tables(&mut list, window),
-                Tab::Changes => self.list_changes(&mut list, window),
-            }
+    /// Lays the page out in columns across `width`.
+    fn build(&self, pen: &Pen, width: f32, window: &mut Window) -> Sheet {
+        let room = width - SIDE * 2.0 + GAP;
+        let cols = ((room / (COLUMN + GAP)) as usize).max(1);
+        let mut list = List::new(pen, (room / cols as f32 - GAP).floor(), cols);
+        match self.tab {
+            Tab::Map => {}
+            Tab::Entries => self.list_entries(&mut list, window),
+            Tab::Tables if self.table.is_some() => self.list_table(&mut list, window),
+            Tab::Tables => self.list_tables(&mut list, window),
+            Tab::Changes => self.list_changes(&mut list, window),
         }
-        self.height = list.y + 12.0;
-        self.rows = list.rows;
+        Sheet { width, ..list.flow() }
     }
 
     fn list_found(&self, wanted: &str, list: &mut List, window: &mut Window) {
@@ -624,25 +788,29 @@ impl Guide {
         // A file's path finds what is entered there too, after what is called that.
         let placed = (0..self.entries.len()).filter(|&i| !named.contains(&i) && self.entries[i].path.to_lowercase().contains(wanted));
         let entries: Vec<usize> = named.iter().copied().chain(placed).collect();
-        if !entries.is_empty() {
-            list.label(if self.has_routes() { "Routes and programs" } else { "Programs" }, entries.len());
-            for &i in entries.iter().take(FOUND) {
-                self.entry_row(i, "", LEFT, Act::Entry(i), false, list, window);
-            }
-        }
         let tables: Vec<usize> = (0..self.tables.len()).filter(|&t| self.tables[t].name.to_lowercase().contains(wanted)).collect();
         if !tables.is_empty() {
             list.label("Tables, reads and writes", tables.len());
-            for &t in tables.iter().take(FOUND) {
+            for &t in tables.iter().take(FOUND.0) {
                 self.table_row(t, list, window);
+            }
+        }
+        if !entries.is_empty() {
+            list.label(if self.has_routes() { "Routes and programs" } else { "Programs" }, entries.len());
+            for &i in entries.iter().take(FOUND.1) {
+                self.entry_row(i, "", LEFT, Act::Entry(i), false, list, window);
             }
         }
         if !self.found.is_empty() {
             list.label("Functions", self.found.len());
             for (n, hit) in self.found.iter().enumerate() {
                 let room = list.width - LEFT - RIGHT;
-                let file = hit.path.rsplit('/').next().unwrap_or("");
-                let place = list.pen.fit_end(file, Face::Plain, SMALL, room * 0.5, window);
+                let mut file = hit.path.rsplit('/').next().unwrap_or("").to_string();
+                // Two of one name in one file are told apart by their lines.
+                if self.found.iter().enumerate().any(|(m, o)| m != n && o.name == hit.name && o.path == hit.path) {
+                    file.push_str(&format!(":{}", hit.line));
+                }
+                let place = list.pen.fit_end(&file, Face::Plain, SMALL, room * 0.5, window);
                 let left = room - list.pen.width(&place, Face::Plain, SMALL, window) - 8.0;
                 list.push(ROW, Some(Act::Pick(n)), Look::Place { chosen: false, indent: LEFT }, list.pen.fit(&hit.name, Face::Plain, BODY, left, window), place, "".into());
             }
@@ -650,6 +818,7 @@ impl Guide {
         if list.rows.is_empty() {
             list.text("No route, table or function matches.", false, window);
         }
+        list.y += PAD;
     }
 
     /// One entry point. `prefix` is what the heading over it has said already.
@@ -689,45 +858,28 @@ impl Guide {
     fn list_entries(&self, list: &mut List, window: &mut Window) {
         let picks: Vec<usize> = (self.picks_from.min(self.entries.len())..self.entries.len()).collect();
         if !picks.is_empty() {
-            list.label("Picked functions", picks.len());
+            list.begin("Picked functions", picks.len(), window);
             for i in picks {
                 self.entry_row(i, "", LEFT, Act::Entry(i), self.chosen == Some(i), list, window);
-                self.list_ways(i, 28.0, list, window);
             }
-            list.y += 6.0;
+            list.end();
         }
         if self.groups.is_empty() {
+            list.begin("", 0, window);
             list.text("No route, program, command or library was found in this folder.", false, window);
+            list.end();
         }
-        for (g, group) in self.groups.iter().enumerate() {
-            let open = self.open.contains(&group.name);
-            let name = list.pen.fit_end(&group.name, Face::Plain, BODY, list.width - 80.0, window);
-            list.push(26.0, Some(Act::Group(g)), Look::Head { open }, name, group.items.len().to_string().into(), "".into());
-            if !open {
-                continue;
-            }
+        for group in &self.groups {
+            list.begin(&group.name, group.items.len(), window);
             for &i in &group.items {
-                let chosen = self.chosen == Some(i);
-                self.entry_row(i, &group.prefix, 28.0, Act::Entry(i), chosen, list, window);
-                self.list_ways(i, if self.entries[i].kind == EntryKind::Route { LEFT + VERB } else { 40.0 }, list, window);
+                self.entry_row(i, &group.prefix, LEFT, Act::Entry(i), self.chosen == Some(i), list, window);
             }
-            list.y += 4.0;
+            list.end();
         }
     }
 
-    /// Under the chosen entry point: the other paths there are from it, or
-    /// why there is none.
-    fn list_ways(&self, i: usize, indent: f32, list: &mut List, window: &mut Window) {
-        if self.chosen != Some(i) {
-            return;
-        }
-        if self.flows.is_empty() {
-            let why = match self.entries[i].kind {
-                EntryKind::Library => "A library is entered wherever its callers choose, so there is no one path to follow.",
-                _ => "No path from here to code that leaves the app was found.",
-            };
-            return list.set_in(why, indent, window);
-        }
+    /// The paths there are from the chosen entry point.
+    fn list_ways(&self, indent: f32, list: &mut List, window: &mut Window) {
         if self.flows.len() < 2 {
             return;
         }
@@ -775,20 +927,53 @@ impl Guide {
 
     fn list_tables(&self, list: &mut List, window: &mut Window) {
         if self.tables.is_empty() {
-            return list.text("The code in this folder names no database table.", false, window);
+            list.begin("", 0, window);
+            list.text("The code in this folder names no database table.", false, window);
+            return list.end();
         }
-        list.push(26.0, None, Look::TableHeads, "Functions that touch it".into(), "Read".into(), "Write".into());
-        for t in 0..self.tables.len() {
-            self.table_row(t, list, window);
+        // A card to each column, read down one and then the next.
+        let each = self.tables.len().div_ceil(list.cols).max(12);
+        for from in (0..self.tables.len()).step_by(each) {
+            list.begin("", 0, window);
+            list.push(ROW, None, Look::TableHeads, "Functions that touch it".into(), "Read".into(), "Write".into());
+            for t in from..(from + each).min(self.tables.len()) {
+                self.table_row(t, list, window);
+            }
+            list.end();
         }
     }
 
+    /// Where in the code what the page is about is, on a card of its own.
+    fn map_card(&self, files: usize, said: &str, list: &mut List, window: &mut Window) {
+        list.begin("In the code", files, window);
+        let h = (list.width - LEFT - RIGHT).min(SMALL_W) * MINI.1 / MINI.0;
+        list.push(h + 8.0, Some(Act::OnMap), Look::Map, "".into(), "".into(), "".into());
+        if !said.is_empty() {
+            list.text(said, true, window);
+            list.y -= 4.0;
+        }
+        list.push(ROW, Some(Act::OnMap), Look::Link, "Show on the map".into(), "".into(), "".into());
+        list.y += 2.0;
+        list.end();
+    }
+
     fn list_table(&self, list: &mut List, window: &mut Window) {
-        let Some(table) = self.table.and_then(|t| self.tables.get(t)) else { return };
-        list.push(ROW, Some(Act::AllTables), Look::Back, "\u{2190} All tables".into(), "".into(), "".into());
-        let count: SharedString = if table.users == 1 { "1 function".into() } else { format!("{} functions", table.users).into() };
-        let room = list.width - LEFT - RIGHT - 10.0 - list.pen.width(&count, Face::Plain, SMALL, window);
-        list.push(30.0, None, Look::Name, list.pen.fit(&table.name, Face::Strong, TITLE, room, window), count, "".into());
+        let (writing, reading, unknown) = self.table_files();
+        let said = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if writing > 0 {
+            parts.push(said(writing, "file writes it", "files write it"));
+        }
+        if reading > 0 {
+            parts.push(if unknown { said(reading, "file uses it", "files use it") } else { said(reading, "file only reads it", "files only read it") });
+        }
+        if self.reach.maybe > 0 {
+            parts.push(format!("{} more routes or programs may reach it, going by a name that matches", self.reach.maybe));
+        }
+        if self.reach.ways.is_empty() {
+            parts.push("No route or program is known to reach it".into());
+        }
+        self.map_card(writing + reading, &format!("{}.", parts.join(". ")), list, window);
         let reach = &self.reach;
         let part = |writes: bool| reach.ways.iter().enumerate().filter(move |(_, w)| (w.access & WRITES != 0) == writes);
         for (writes, label) in [(true, "Write it"), (false, "Only read it")] {
@@ -796,7 +981,7 @@ impl Guide {
             if these.is_empty() {
                 continue;
             }
-            list.label(label, these.len());
+            list.begin(label, these.len(), window);
             for &n in &these {
                 let e = &reach.ways[n].way.entry;
                 // Two versions of one route have one name: what tells them apart is said.
@@ -819,31 +1004,30 @@ impl Guide {
                     list.push(ROW, Some(Act::TableWay(n)), Look::Place { chosen, indent: LEFT }, name, told, "".into());
                 }
             }
+            list.end();
         }
         // With no way in to show, where the code touches it is what is left.
         if reach.ways.is_empty() {
-            list.text("No route or program is known to reach it. These functions touch it:", false, window);
-            for (access, label) in [(WRITES, "Write it"), (0, "Only read it")] {
+            for (access, label) in [(WRITES, "Functions that write it"), (0, "Functions that only read it")] {
                 let these: Vec<usize> = (0..reach.touchers.len()).filter(|&n| reach.touchers[n].access & WRITES == access).collect();
                 if these.is_empty() {
                     continue;
                 }
-                list.label(label, these.len());
+                list.begin(label, these.len(), window);
                 for n in these {
                     let name = list.pen.fit_end(&reach.touchers[n].name, Face::Plain, BODY, list.width - LEFT - RIGHT, window);
                     list.push(ROW, Some(Act::TableCode(n)), Look::Place { chosen: false, indent: LEFT }, name, "".into(), "".into());
                 }
+                list.end();
             }
-        }
-        if reach.maybe > 0 {
-            list.y += 6.0;
-            list.text(&format!("{} more may reach it, going by a name that matches.", reach.maybe), true, window);
         }
     }
 
     fn list_changes(&self, list: &mut List, window: &mut Window) {
+        list.begin("", 0, window);
         let Some(loaded) = &self.changed else {
-            return list.text("There is no git history here to compare with.", false, window);
+            list.text("There is no git history here to compare with.", false, window);
+            return list.end();
         };
         let changes = &loaded.changes;
         let other = loaded.choices.len() > 1;
@@ -859,7 +1043,7 @@ impl Guide {
             if other {
                 list.push(ROW, Some(Act::Since), Look::Link, "Compare with something else".into(), "".into(), "".into());
             }
-            return;
+            return list.end();
         }
         let against = list.pen.fit(&loaded.said, Face::Plain, BODY, room - 46.0, window);
         list.push(26.0, other.then_some(Act::Since), Look::Link, against, switch, "".into());
@@ -874,9 +1058,17 @@ impl Guide {
             }
             None => list.push(ROW, Some(Act::TellChanges), Look::Link, "Say what this comes to".into(), "".into(), "".into()),
         }
+        if loaded.ran.is_empty() && !changes.entries.is_empty() && changes.files.iter().any(|f| f.syms.iter().any(|s| s.sym.is_some())) {
+            list.text("No route or program is known to run it.", true, window);
+        }
+        if loaded.since == Since::Visit {
+            list.push(ROW, Some(Act::Seen), Look::Link, "Mark all of it as seen".into(), "".into(), "".into());
+        }
+        list.end();
+        self.map_card(changes.files.len(), "", list, window);
         // Where it is run from: the routes and programs that reach it.
         if !loaded.ran.is_empty() {
-            list.label("Run the change", loaded.ran.len());
+            list.begin("Run the change", loaded.ran.len(), window);
             for &i in &loaded.ran {
                 let a = &changes.affected[i];
                 let chosen = self.runs(a);
@@ -891,11 +1083,9 @@ impl Guide {
                     list.push(ROW, Some(Act::Affected(i)), Look::Place { chosen, indent: LEFT }, name, told, "".into());
                 }
             }
-        } else if !changes.entries.is_empty() && changes.files.iter().any(|f| f.syms.iter().any(|s| s.sym.is_some())) {
-            list.y += 4.0;
-            list.text("No route or program is known to run it.", true, window);
+            list.end();
         }
-        list.label("Files", changes.files.len());
+        list.begin("Files", changes.files.len(), window);
         for &i in &loaded.order {
             let f = &changes.files[i];
             let open = self.changed_open.as_deref() == Some(f.path.as_str());
@@ -929,160 +1119,170 @@ impl Guide {
             }
             list.y += 4.0;
         }
-        if loaded.since == Since::Visit {
-            list.y += 6.0;
-            list.push(ROW, Some(Act::Seen), Look::Link, "Mark all of it as seen".into(), "".into(), "".into());
-        }
+        list.end();
     }
 
     // ---- the pointer ---------------------------------------------------------------
 
-    /// Where the box to find things in is drawn.
-    pub fn find_rect(&self, rail: &Rect) -> Rect {
-        Rect { x: rail.x + 12.0, y: rail.y + 40.0, w: rail.w - 24.0, h: 28.0 }
+    /// Where the box to find things in is, with what it found under it.
+    fn find_panel(&self, whole: &Rect) -> Rect {
+        let w = FIND_W.min(whole.w - 48.0);
+        let listed = if self.find.text.trim().is_empty() { 0.0 } else { self.results.height.min(whole.h * 0.6) };
+        Rect { x: (whole.x + (whole.w - w) / 2.0).round(), y: whole.y + BAR_H + 12.0, w, h: 44.0 + listed }
     }
 
-    fn tabs(&self, rail: &Rect) -> [(Tab, &'static str, Rect); 3] {
-        let first = if self.has_routes() { "Routes" } else { "Programs" };
-        let (x, y, w) = (rail.x + 12.0, rail.y + 76.0, rail.w - 24.0);
-        let each = (w - 2.0) / 3.0;
-        let at = |n: usize| Rect { x: x + 1.0 + each * n as f32, y: y + 1.0, w: each, h: 22.0 };
-        [(Tab::Entries, first, at(0)), (Tab::Tables, "Tables", at(1)), (Tab::Changes, "Changes", at(2))]
+    /// Where what is typed in it goes.
+    pub fn find_rect(&self, whole: &Rect) -> Rect {
+        let r = self.find_panel(whole);
+        Rect { x: r.x + 8.0, y: r.y + 8.0, w: r.w - 16.0, h: 28.0 }
     }
 
-    fn body(&self, rail: &Rect) -> Rect {
-        let foot = if self.legend() { FOOT_H } else { 0.0 };
-        Rect { x: rail.x, y: rail.y + HEAD_H, w: rail.w, h: (rail.h - HEAD_H - foot).max(0.0) }
+    /// Something is up over the page or the map that is put away by a click beside it.
+    pub fn over(&self) -> bool {
+        self.finding || self.ways_open
     }
 
-    /// Whether anything listed has an orange dot that wants explaining.
-    fn legend(&self) -> bool {
-        self.rows.iter().any(|r| matches!(r.look, Look::Route { writes: true, .. } | Look::Way { writes: true, .. }))
+    /// Whether a point is on what is up.
+    pub fn on_over(&self, whole: &Rect, x: f32, y: f32) -> bool {
+        if self.finding { self.find_panel(whole).contains(x, y) } else { self.ways_open && self.ways.body.contains(x, y) }
     }
 
-    fn spot(&self, rail: &Rect, x: f32, y: f32) -> Option<Spot> {
-        if let Some((tab, ..)) = self.tabs(rail).iter().find(|(_, _, r)| r.contains(x, y)) {
-            return Some(Spot::Tab(*tab));
+    fn sheet(&mut self) -> &mut Sheet {
+        if self.finding {
+            &mut self.results
+        } else if self.ways_open {
+            &mut self.ways
+        } else {
+            &mut self.page
         }
-        let body = self.body(rail);
-        if !body.contains(x, y) {
-            return None;
-        }
-        let at = y - body.y + self.scroll;
-        self.rows.iter().position(|r| r.act.is_some() && at >= r.y && at < r.y + r.h).map(Spot::Row)
     }
 
-    /// Returns whether what is under the pointer changed.
-    pub fn point(&mut self, rail: &Rect, x: f32, y: f32) -> bool {
-        let hover = self.spot(rail, x, y);
-        std::mem::replace(&mut self.hover, hover) != hover
+    /// The pointer is here, on what is on top, or with None on none of it.
+    pub fn point(&mut self, at: Option<(f32, f32)>) {
+        for sheet in [&mut self.page, &mut self.ways, &mut self.results] {
+            sheet.hover = None;
+        }
+        let sheet = self.sheet();
+        sheet.hover = at.and_then(|(x, y)| sheet.at(x, y));
     }
 
-    pub fn click(&mut self, rail: &Rect, x: f32, y: f32) -> Option<Act> {
-        let find = self.find_rect(rail);
-        if find.contains(x, y) && x > find.x + find.w - 28.0 && !self.find.text.is_empty() {
-            return Some(Act::ClearFind);
-        }
-        let act = match self.spot(rail, x, y)? {
-            Spot::Tab(tab) => Act::Tab(tab),
-            Spot::Row(n) => self.rows.get(n)?.act?,
-        };
-        if let Act::Group(g) = act
-            && let Some(group) = self.groups.get(g)
-        {
-            if !self.open.remove(&group.name) {
-                self.open.insert(group.name.clone());
+    pub fn click(&mut self, whole: &Rect, x: f32, y: f32) -> Option<Act> {
+        if self.finding {
+            let find = self.find_rect(whole);
+            if find.contains(x, y) && x > find.x + find.w - 28.0 {
+                return Some(Act::ClearFind);
             }
-            self.stale = true;
         }
-        Some(act)
+        self.sheet().act_at(x, y)
     }
 
-    pub fn scroll_by(&mut self, rail: &Rect, dy: f32) {
-        let most = (self.height - self.body(rail).h).max(0.0);
-        self.scroll = (self.scroll - dy).clamp(0.0, most);
+    pub fn scroll_by(&mut self, dy: f32) {
+        self.sheet().scroll_by(dy);
     }
 
     // ---- drawing ---------------------------------------------------------------------
 
-    /// Draws the sidebar. `title` and `said` are the repository's name and
-    /// its size, or while the index is at work, what it is doing.
-    pub fn paint(&mut self, pen: &Pen, rail: &Rect, title: &SharedString, said: &SharedString, window: &mut Window, cx: &mut App) {
-        if rail.w < 1.0 {
-            return;
+    /// Draws the page in `area`, which will be `full` wide once the panel
+    /// beside it has moved. `rise` is how far its cards have still to come up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_page(&mut self, pen: &Pen, area: &Rect, full: f32, rise: f32, alpha: f32, small: &Small, window: &mut Window, cx: &mut App) {
+        // Once the map is what is shown, the page is left as it was while it goes.
+        if self.tab != Tab::Map && (self.page.stale || self.page.width != full) {
+            let new = self.build(pen, full, window);
+            self.page.take(new);
         }
-        if self.stale {
-            self.build(pen, rail.w, window);
-        }
-        let body = self.body(rail);
-        let most = (self.height - body.h).max(0.0);
-        if std::mem::take(&mut self.seek)
-            && let Some(row) = self.rows.iter().find(|r| matches!(r.look, Look::Route { chosen: true, .. } | Look::Place { chosen: true, .. }))
-            && (row.y < self.scroll || row.y + row.h > self.scroll + body.h)
-        {
-            self.scroll = row.y - body.h * 0.3;
-        }
-        self.scroll = self.scroll.clamp(0.0, most);
-        clipped(window, rail, |window| {
-            raise(window, rail, L1, 0.0, 1.0);
-            round(window, &Rect { x: rail.x + rail.w - 1.0, w: 1.0, ..*rail }, 0.0, col(LOW, 1.0));
-            // The name, and how much there is of it.
-            let said = pen.fit(said, Face::Plain, SMALL, rail.w * 0.62, window);
-            let said_w = pen.width(&said, Face::Plain, SMALL, window);
-            let name = pen.fit(title, Face::Strong, TITLE, rail.w - 24.0 - 8.0 - said_w, window);
-            pen.text(&name, Face::Strong, rail.x + 12.0, rail.y + 10.0, TITLE, col(TEXT, 1.0), window, cx);
-            pen.text_to(&said, Face::Plain, rail.x + rail.w - 12.0, rail.y + 14.0, SMALL, col(SOFT, 1.0), window, cx);
-            self.paint_find(pen, &self.find_rect(rail), window, cx);
-            // The tabs. While something is looked for, none of them is what is listed.
-            let tabs = self.tabs(rail);
-            let holder = Rect { x: tabs[0].2.x - 1.0, y: tabs[0].2.y - 1.0, w: rail.w - 24.0, h: 24.0 };
-            well(window, &holder, 5.0);
-            let searching = !self.find.text.trim().is_empty();
-            for (tab, name, r) in tabs {
-                let on = self.tab == tab && !searching;
-                if on {
-                    raise(window, &r, L3, 4.0, 1.0);
-                }
-                let name: SharedString = name.into();
-                let w = pen.width(&name, Face::Plain, BODY, window);
-                let ink = if on || self.hover == Some(Spot::Tab(tab)) { TEXT } else { SOFT };
-                pen.text(&name, Face::Plain, r.x + (r.w - w) / 2.0, r.y + 2.0, BODY, col(ink, 1.0), window, cx);
+        self.page.body = *area;
+        self.page.scroll_by(0.0);
+        let (y, page) = (area.y - self.page.scroll + rise, &self.page);
+        for card in &page.cards {
+            let r = Rect { x: area.x + card.x, y: y + card.y, ..*card };
+            if r.intersects(area) {
+                raise(window, &r, L1, 6.0, alpha);
             }
-        });
-        clipped(window, &body, |window| {
-            for (n, row) in self.rows.iter().enumerate() {
-                let y = body.y + row.y - self.scroll;
-                if y + row.h < body.y || y > body.y + body.h {
-                    continue;
-                }
-                self.paint_row(pen, row, self.hover == Some(Spot::Row(n)), body.x, y, body.w, window, cx);
-            }
-            scrollbar(window, &body, self.height, self.scroll);
-        });
-        if self.legend() {
-            let y = rail.y + rail.h - FOOT_H;
-            rule(window, rail.x, y, rail.w - 1.0, col(LOW, 1.0));
-            rule(window, rail.x, y + 1.0, rail.w - 1.0, col(top_of(L1), 1.0));
-            dot(window, rail.x + 17.0, y + 15.5, 6.0, col(crate::theme::WRITES_MARK, 1.0));
-            pen.text(&"Writes data".into(), Face::Plain, rail.x + 26.0, y + 7.0, SMALL, col(SOFT, 1.0), window, cx);
         }
+        for (n, row) in page.rows.iter().enumerate() {
+            let at = Rect { x: area.x + row.x, y: y + row.y, w: row.w, h: row.h };
+            if at.intersects(area) {
+                self.paint_row(pen, row, page.hover == Some(n), &at, false, alpha, small, window, cx);
+            }
+        }
+        scrollbar(window, area, page.height, page.scroll);
     }
 
-    fn paint_find(&self, pen: &Pen, r: &Rect, window: &mut Window, cx: &mut App) {
-        well(window, r, 6.0);
-        if self.finding {
-            crate::surface::ring(window, r, 6.0, 1.0);
+    /// Draws a list that is up over everything, on a surface that is there already.
+    fn paint_list(&self, pen: &Pen, sheet: &Sheet, marked: Option<usize>, window: &mut Window, cx: &mut App) {
+        let (body, none) = (sheet.body, Small::default());
+        clipped(window, &body, |window| {
+            for (n, row) in sheet.rows.iter().enumerate() {
+                let at = Rect { x: body.x + row.x, y: body.y + row.y - sheet.scroll, w: row.w, h: row.h };
+                if at.intersects(&body) {
+                    self.paint_row(pen, row, sheet.hover == Some(n) || marked == Some(n), &at, true, 1.0, &none, window, cx);
+                }
+            }
+            scrollbar(window, &body, sheet.height, sheet.scroll);
+        });
+    }
+
+    /// Lists the paths there are from the chosen entry point, under `x`.
+    pub fn paint_ways(&mut self, pen: &Pen, area: &Rect, x: f32, window: &mut Window, cx: &mut App) {
+        if self.ways.stale || self.ways.rows.is_empty() {
+            let mut list = List::new(pen, WAYS_W, 1);
+            list.y = PAD;
+            self.list_ways(22.0, &mut list, window);
+            let height = list.y + 2.0;
+            self.ways.take(Sheet { rows: list.rows, height, width: WAYS_W, ..Sheet::default() });
         }
+        let x = x.min(area.x + area.w - WAYS_W - 12.0).max(area.x + 12.0);
+        let r = Rect { x, y: area.y + 6.0, w: WAYS_W, h: self.ways.height.min(area.h - 24.0) };
+        self.ways.body = r;
+        self.ways.scroll_by(0.0);
+        shadow(window, &r, 8.0, 1.0);
+        raise(window, &r, L2, 8.0, 1.0);
+        self.paint_list(pen, &self.ways, None, window, cx);
+    }
+
+    /// Draws the box to find things in, over everything, and what it found.
+    pub fn paint_find(&mut self, pen: &Pen, whole: &Rect, window: &mut Window, cx: &mut App) {
+        let wanted = self.find.text.trim().to_lowercase();
+        let width = self.find_panel(whole).w;
+        if self.results.stale || self.results.width != width {
+            let mut list = List::new(pen, width, 1);
+            if !wanted.is_empty() {
+                self.list_found(&wanted, &mut list, window);
+            }
+            let height = list.y;
+            self.results.take(Sheet { rows: list.rows, height, width, ..Sheet::default() });
+        }
+        let r = self.find_panel(whole);
+        crate::surface::fill(window, whole, col(SHADOW, 0.3));
+        shadow(window, &r, 8.0, 1.0);
+        raise(window, &r, L2, 8.0, 1.0);
+        self.paint_field(pen, &self.find_rect(whole), window, cx);
+        if wanted.is_empty() {
+            return;
+        }
+        self.results.body = Rect { y: r.y + 40.0, h: r.h - 44.0, ..r };
+        self.results.scroll_by(0.0);
+        let marked = (0..self.results.rows.len()).filter(|&n| self.results.rows[n].act.is_some()).nth(self.picked);
+        self.paint_list(pen, &self.results, marked, window, cx);
+    }
+
+    fn paint_field(&self, pen: &Pen, r: &Rect, window: &mut Window, cx: &mut App) {
+        well(window, r, 6.0);
+        crate::surface::ring(window, r, 6.0, 1.0);
         let (gx, gy) = (r.x + 13.0, r.y + 13.0);
         window.paint_quad(gpui::quad(crate::surface::bounds(&Rect { x: gx - 4.5, y: gy - 4.5, w: 9.0, h: 9.0 }), gpui::px(4.5), gpui::transparent_black(), gpui::px(1.3), col(SOFT, 1.0), gpui::BorderStyle::Solid));
         strokes(window, 1.3, &[&[(gx + 3.3, gy + 3.3), (gx + 6.5, gy + 6.5)]], col(SOFT, 1.0));
+        cross(window, r.x + r.w - 14.0, r.y + 14.0, col(SOFT, 1.0));
         let (x, y) = (r.x + 26.0, r.y + 5.0);
         if self.find.text.is_empty() {
-            if self.finding {
-                round(window, &Rect { x, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
-            }
-            pen.text(&if self.entries.iter().any(|e| e.kind == EntryKind::Route) { "Find a route or table" } else { "Find a program or function" }.into(), Face::Plain, x + if self.finding { 3.0 } else { 0.0 }, y, BODY, col(SOFT, 1.0), window, cx);
-            pen.text_to(&"\u{2318}F".into(), Face::Plain, r.x + r.w - 8.0, r.y + 6.0, SMALL, col(SOFT, 1.0), window, cx);
+            round(window, &Rect { x, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
+            let what = match (self.has_routes(), self.tables.is_empty()) {
+                (true, false) => "Find a route, table or function",
+                (true, true) => "Find a route or function",
+                _ => "Find a program or function",
+            };
+            pen.text(&what.into(), Face::Plain, x + 3.0, y, BODY, col(SOFT, 1.0), window, cx);
             return;
         }
         let room = Rect { x, y: r.y, w: r.w - 26.0 - 28.0, h: r.h };
@@ -1092,33 +1292,42 @@ impl Guide {
         let slid = (caret - room.w + 2.0).max(0.0);
         clipped(window, &room, |window| {
             pen.text(&self.find.text.clone().into(), Face::Plain, x - slid, y, BODY, col(TEXT, 1.0), window, cx);
-            if self.finding {
-                round(window, &Rect { x: x + caret - slid, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
-            }
+            round(window, &Rect { x: x + caret - slid, y: y + 1.0, w: 1.5, h: 16.0 }, 0.0, col(ACCENT, 1.0));
         });
-        cross(window, r.x + r.w - 14.0, r.y + 14.0, col(SOFT, 1.0));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_row(&self, pen: &Pen, row: &Row, over: bool, x: f32, y: f32, w: f32, window: &mut Window, cx: &mut App) {
+    fn paint_row(&self, pen: &Pen, row: &Row, over: bool, at: &Rect, high: bool, alpha: f32, small: &Small, window: &mut Window, cx: &mut App) {
+        let (x, y, w) = (at.x, at.y, at.w);
         let plate = Rect { x: x + INSET, y, w: w - INSET * 2.0, h: row.h };
         let chosen = matches!(row.look, Look::Route { chosen: true, .. } | Look::Place { chosen: true, .. });
+        // One up from what it is on, and one more for what was chosen.
+        let (one, two) = if high { (L3, L4) } else { (L2, L3) };
         if chosen {
-            raise(window, &plate, L3, 4.0, 1.0);
-        } else if over && !matches!(row.look, Look::Back) {
-            raise(window, &plate, L2, 4.0, 1.0);
+            raise(window, &plate, two, 4.0, alpha);
+        } else if over && !matches!(row.look, Look::Link | Look::Map) {
+            raise(window, &plate, one, 4.0, alpha);
         }
         // The line of text of a row, centred in its height.
         let (ty, sy) = (y + (row.h - BODY.line) / 2.0, y + (row.h - SMALL.line) / 2.0 + 0.5);
         let right = x + w - RIGHT;
-        let (text, soft) = (col(TEXT, 1.0), col(SOFT, 1.0));
+        let (text, soft) = (col(TEXT, alpha), col(SOFT, alpha));
         match row.look {
-            Look::Head { open } => {
-                let (cx_, cy) = (x + 17.0, y + row.h / 2.0);
-                let mark: &[(f32, f32)] = if open { &[(cx_ - 3.0, cy - 1.5), (cx_, cy + 1.5), (cx_ + 3.0, cy - 1.5)] } else { &[(cx_ - 1.5, cy - 3.0), (cx_ + 1.5, cy), (cx_ - 1.5, cy + 3.0)] };
-                strokes(window, 1.2, &[mark], soft);
-                pen.text(&row.first, Face::Plain, x + 28.0, ty, BODY, text, window, cx);
+            Look::Title => {
+                pen.text(&row.first, Face::Strong, x + LEFT, ty, BODY, text, window, cx);
                 pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
+            }
+            Look::Map => {
+                let r = Rect { x: x + LEFT, y, w: (w - LEFT - RIGHT).min(SMALL_W), h: row.h - 8.0 };
+                sunk(window, &r, 6.0, alpha);
+                let (kx, ky) = (r.w / small.size.0.max(1.0), r.h / small.size.1.max(1.0));
+                for (c, tint, writes) in &small.cells {
+                    let c = Rect { x: r.x + c.x * kx, y: r.y + c.y * ky, w: (c.w * kx).max(1.0), h: (c.h * ky).max(1.0) };
+                    round(window, &c, 2.0, col(*tint, alpha));
+                    if *writes {
+                        dot(window, c.x + c.w.min(18.0) / 2.0, c.y + c.h.min(18.0) / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
+                    }
+                }
             }
             Look::Label => {
                 pen.text(&row.first, Face::Plain, x + LEFT, y + 10.0, SMALL, soft, window, cx);
@@ -1133,7 +1342,7 @@ impl Guide {
                 pen.text(&row.first, Face::Plain, x + LEFT + VERB, ty, BODY, text, window, cx);
                 pen.text_to(&row.third, Face::Plain, if writes { right - 14.0 } else { right }, sy, SMALL, soft, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, 1.0));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                 }
             }
             Look::Place { indent, .. } => {
@@ -1142,12 +1351,12 @@ impl Guide {
             }
             Look::Way { chosen, writes, indent } => {
                 if chosen {
-                    round(window, &Rect { x: x + indent - 9.0, y: y + 5.0, w: 2.0, h: row.h - 10.0 }, 1.0, col(ACCENT, 1.0));
+                    round(window, &Rect { x: x + indent - 9.0, y: y + 5.0, w: 2.0, h: row.h - 10.0 }, 1.0, col(ACCENT, alpha));
                 }
                 let w = pen.text(&row.first, Face::Plain, x + indent, ty, BODY, if chosen { text } else { soft }, window, cx);
                 pen.text(&row.second, Face::Plain, x + indent + w + 8.0, sy, SMALL, soft, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, 1.0));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                 }
             }
             Look::TableHeads => {
@@ -1159,23 +1368,16 @@ impl Guide {
                 pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
                 pen.text_to(&row.second, Face::Plain, right - 44.0, sy, SMALL, soft, window, cx);
                 let none = row.third.as_ref() == "\u{2013}";
-                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, if none { soft } else { col(crate::theme::WRITES, 1.0) }, window, cx);
+                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, if none { soft } else { col(crate::theme::WRITES, alpha) }, window, cx);
             }
-            Look::Back => {
-                pen.text(&row.first, Face::Plain, x + LEFT, sy, SMALL, if over { text } else { soft }, window, cx);
-            }
-            Look::Name => {
-                pen.text(&row.first, Face::Strong, x + LEFT, y, TITLE, text, window, cx);
-                pen.text_to(&row.second, Face::Plain, right, y + 4.0, SMALL, soft, window, cx);
-            }
-            Look::Text { small, indent } => {
-                let (size, ink) = if small { (SMALL, soft) } else { (BODY, text) };
+            Look::Text { small: little, indent } => {
+                let (size, ink) = if little { (SMALL, soft) } else { (BODY, text) };
                 pen.text(&row.first, Face::Plain, x + indent, y, size, ink, window, cx);
             }
             Look::Link => {
                 // What there is to press is underlined: the word at the end if there is one.
                 let w = pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
-                let line = if over { text } else { col(crate::theme::WIRE, 1.0) };
+                let line = if over { text } else { col(crate::theme::WIRE, alpha) };
                 if row.act.is_none() {
                     pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
                 } else if row.second.is_empty() {
@@ -1196,12 +1398,13 @@ impl Guide {
         }
     }
 
-    /// The sidebar as text, for a script.
+    /// What is listed as text, for a script.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![format!("guide: {} entry points, tab {:?}", self.picks_from.min(self.entries.len()), self.tab)];
-        out.push(format!("  groups: {}", self.groups.iter().map(|g| format!("{}{} ({})", if self.open.contains(&g.name) { ">" } else { "" }, g.name, g.items.len())).collect::<Vec<_>>().join(", ")));
-        let rows: Vec<String> = self.rows.iter().filter(|r| r.act.is_some()).take(14).map(|r| format!("{} {} {}", r.second, r.first, r.third).trim().to_string()).collect();
-        out.push(format!("  listed: {} rows | {}", self.rows.len(), rows.join(" | ")));
+        out.push(format!("  groups: {}", self.groups.iter().map(|g| format!("{} ({})", g.name, g.items.len())).collect::<Vec<_>>().join(", ")));
+        let sheet = if self.finding { &self.results } else if self.ways_open { &self.ways } else { &self.page };
+        let rows: Vec<String> = sheet.rows.iter().filter(|r| r.act.is_some()).take(14).map(|r| format!("{} {} {}", r.second, r.first, r.third).trim().to_string()).collect();
+        out.push(format!("  listed: {} rows on {} cards | {}", sheet.rows.len(), sheet.cards.len(), rows.join(" | ")));
         out.push(format!("  write a database: {}", self.writers.len()));
         if !self.picks().is_empty() {
             out.push(format!("  picked: {}", self.picks().iter().map(|e| format!("{} {}:{}", e.name, e.path, e.line)).collect::<Vec<_>>().join(", ")));
@@ -1260,17 +1463,89 @@ impl Guide {
     }
 }
 
-/// The rows being put together, one under another.
+/// The rows being put together, one under another, and the cards they are on.
 struct List<'a> {
     rows: Vec<Row>,
     y: f32,
+    /// How wide a row is, and how many go side by side.
     width: f32,
+    cols: usize,
     pen: &'a Pen,
+    /// The first row of the card being put together.
+    from: usize,
+    cards: Vec<Card>,
 }
 
-impl List<'_> {
+struct Card {
+    rows: std::ops::Range<usize>,
+    h: f32,
+    /// How many columns it is as wide as.
+    span: usize,
+}
+
+impl<'a> List<'a> {
+    fn new(pen: &'a Pen, width: f32, cols: usize) -> List<'a> {
+        List { rows: Vec::new(), y: 0.0, width, cols, pen, from: 0, cards: Vec::new() }
+    }
+
+    /// Begins a card, with a name on it unless that is empty.
+    fn begin(&mut self, name: &str, count: usize, window: &mut Window) {
+        self.from = self.rows.len();
+        self.y = PAD - 2.0;
+        if !name.is_empty() {
+            let name = self.pen.fit_end(name, Face::Strong, BODY, self.width - LEFT - RIGHT - 34.0, window);
+            self.push(26.0, None, Look::Title, name, count.to_string().into(), "".into());
+        }
+    }
+
+    /// Ends the card. One with a great deal on it is as wide as several, and
+    /// is read down one column and then the next.
+    fn end(&mut self) {
+        let (from, to) = (self.from, self.rows.len());
+        let named = usize::from(self.rows.get(from).is_some_and(|r| r.look == Look::Title));
+        let top = self.rows.get(from + named).map_or(self.y, |r| r.y);
+        let span = (((self.y - top) / (LARGE as f32 * ROW)).ceil() as usize).clamp(1, self.cols);
+        let each = (self.y - top) / span as f32;
+        let (mut col, mut start, mut low) = (0, top, top);
+        for row in &mut self.rows[from + named..to] {
+            // What belongs to the row over it stays with it.
+            let own = !matches!(row.look, Look::Sym | Look::Text { .. });
+            if own && col + 1 < span && row.y - start + row.h * 0.5 > each {
+                col += 1;
+                start = row.y;
+            }
+            row.y += top - start;
+            row.x = col as f32 * (self.width + GAP);
+            low = low.max(row.y + row.h);
+        }
+        self.cards.push(Card { rows: from..to, h: low.max(if span == 1 { self.y } else { 0.0 }) + PAD, span });
+    }
+
+    /// Puts each card where there is room for it highest up.
+    fn flow(mut self) -> Sheet {
+        let mut lows = vec![0.0f32; self.cols];
+        let mut cards = Vec::new();
+        for card in &self.cards {
+            let low = |at: usize| lows[at..at + card.span].iter().copied().fold(0.0, f32::max);
+            let at = (0..=self.cols - card.span).min_by(|&a, &b| low(a).total_cmp(&low(b))).unwrap_or(0);
+            let y = low(at);
+            let r = Rect { x: SIDE + at as f32 * (self.width + GAP), y: TOP + y, w: card.span as f32 * (self.width + GAP) - GAP, h: card.h };
+            for row in &mut self.rows[card.rows.clone()] {
+                row.x += r.x;
+                row.y += r.y;
+                if row.look == Look::Title {
+                    row.w = r.w;
+                }
+            }
+            lows[at..at + card.span].fill(y + card.h + GAP);
+            cards.push(r);
+        }
+        let height = TOP + lows.iter().copied().fold(0.0, f32::max) + SIDE - GAP;
+        Sheet { cards, rows: self.rows, height, ..Sheet::default() }
+    }
+
     fn push(&mut self, h: f32, act: Option<Act>, look: Look, first: SharedString, second: SharedString, third: SharedString) {
-        self.rows.push(Row { y: self.y, h, act, look, first, second, third });
+        self.rows.push(Row { x: 0.0, y: self.y, w: self.width, h, act, look, first, second, third });
         self.y += h;
     }
 
@@ -1300,6 +1575,30 @@ impl List<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_go_where_there_is_room_and_a_long_one_is_folded_into_columns() {
+        let pen = Pen::new();
+        let mut list = List::new(&pen, 270.0, 3);
+        for rows in [10, LARGE + 10, 2, 5] {
+            (list.from, list.y) = (list.rows.len(), PAD);
+            for _ in 0..rows {
+                list.push(ROW, None, Look::Table, "".into(), "".into(), "".into());
+            }
+            list.end();
+        }
+        let sheet = list.flow();
+        // The second is two columns wide, and the last two go under the first.
+        assert_eq!(sheet.cards.iter().map(|c| (c.x, c.w)).collect::<Vec<_>>(), vec![(12.0, 270.0), (288.0, 546.0), (12.0, 270.0), (12.0, 270.0)]);
+        assert!(sheet.cards[2].y > sheet.cards[0].y && sheet.cards[3].y > sheet.cards[2].y);
+        // Every row is on the card it was put on, and none lies over another.
+        let long = &sheet.rows[10..10 + LARGE + 10];
+        assert!(long.iter().all(|r| r.x >= 288.0 && r.x + r.w <= 834.0 && r.y + r.h <= sheet.cards[1].y + sheet.cards[1].h));
+        assert_eq!(long.iter().filter(|r| r.x == 288.0).count(), 17);
+        for (n, a) in long.iter().enumerate() {
+            assert!(long[n + 1..].iter().all(|b| a.x != b.x || a.y + a.h <= b.y));
+        }
+    }
 
     fn flow(kind: Boundary, lib: &str) -> Flow {
         Flow { hops: Vec::new(), boundaries: vec![(kind, lib.to_string(), 1)], tables: Vec::new(), name_matched: 0 }

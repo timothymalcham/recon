@@ -37,7 +37,7 @@ pub enum Hit {
     /// Play the places a message points at, or cites, on the map.
     Map(usize),
     Suggest(usize),
-    /// Something that is also done from the sidebar: go to a place to start at, or a domain.
+    /// Something that moves the canvas: go to a place to start at, or a domain.
     Act(Act),
     Input,
     Send,

@@ -22,7 +22,7 @@ use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
 use crate::flow::Play;
 use crate::geom::{Rect, Tween};
-use crate::guide::{Act, Guide, MAX_FLOWS, RAIL_W, Tab, sentence, touches};
+use crate::guide::{Act, Door, Guide, MAX_FLOWS, Tab, sentence, touches};
 use crate::pen::Pen;
 use crate::saved::{self, Saved};
 use crate::scene::{Kind, Near, Part, Scene, View, commas, compact};
@@ -45,6 +45,8 @@ pub const SIDE_W: f32 = 480.0;
 /// which is drawn at a sixth of it.
 pub const MINI: (f32, f32) = (172.0, 118.0);
 pub const MINI_SCALE: f32 = 6.0;
+/// The row over the map of what opens the routes, the tables and what changed.
+pub const DOORS_H: f32 = 72.0;
 
 /// The map on its way from one part of the code to another.
 pub(crate) struct Turn {
@@ -52,6 +54,7 @@ pub(crate) struct Turn {
     pub plan: Plan,
     /// What was written in its cells.
     pub blurbs: HashMap<Part, crate::about::Blurb>,
+    pub doors: Vec<DoorCard>,
     pub how: How,
     pub start: Instant,
 }
@@ -64,6 +67,14 @@ pub(crate) enum How {
     Into(Rect),
     /// Back out to where what was looked into is on the new map.
     Out(Rect),
+}
+
+/// A door as the map has it: where, and the names in it cut to its lines.
+#[derive(Clone)]
+pub(crate) struct DoorCard {
+    pub door: Door,
+    pub rect: Rect,
+    pub lines: Option<Vec<SharedString>>,
 }
 
 /// Why some of the map is lit and the rest stepped back.
@@ -83,11 +94,18 @@ pub enum Side {
     Ask,
 }
 
-/// Something to press that is not in the sidebar, the panel or the timeline.
+/// Something to press that is not on a page, in the panel or in the timeline.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hot {
     /// Look into this part of the code.
     Look(Part),
+    /// Go to a page, as it is when it is first opened.
+    Page(Tab),
+    /// Go back to the page the map is lit for.
+    Back,
+    /// List the other paths from where this one starts.
+    Ways,
+    Find,
     Show(Side),
     Close,
     /// Look into what is selected.
@@ -118,7 +136,11 @@ pub(crate) enum SetHit {
 /// Where the mouse button went down.
 #[derive(Clone, Copy, PartialEq)]
 enum Press {
-    Rail,
+    /// A page: the routes, the tables or what changed.
+    Page,
+    /// What is up over everything, and beside it.
+    Over,
+    Beside,
     Side,
     Timeline,
     Hot(Hot),
@@ -162,6 +184,17 @@ pub struct MapView {
     /// What the whole repository divides into, whatever is looked into.
     pub map: View,
     pub(crate) mini: Plan,
+    /// What opens a page from the whole map, and whether that has changed.
+    offers: Vec<Door>,
+    offers_stale: bool,
+    pub(crate) doors: Vec<DoorCard>,
+    /// How much of a page is to be seen over the map, and of what is on it.
+    pub(crate) page_mix: Tween,
+    pub(crate) page_new: Tween,
+    /// The page the map is lit for: the table or the change it shows.
+    pub(crate) marking: Option<Tab>,
+    /// Which blocks of the whole map hold what the page is about, as `lit`.
+    pub(crate) page_lit: HashMap<Part, (u32, u32)>,
     /// The room and the window the plan was made for.
     plan_for: (f32, f32, Rect),
     /// The map has to be laid out again. With a part, it was gone into, or come back out of.
@@ -192,7 +225,7 @@ pub struct MapView {
     pub(crate) flow_title: SharedString,
     pub(crate) flow_touch: SharedString,
     /// Places an answer pointed at, or a way to a table or a change, shown as
-    /// a path in place of one of the sidebar's.
+    /// a path in place of one from an entry point.
     pub(crate) pointed: Option<query::Flow>,
     /// The pointed path is a way the index knows, so its steps are calls.
     /// What is said of its last step besides what it reaches, which may be
@@ -256,7 +289,7 @@ pub struct MapView {
     /// The request for what the change comes to: its id, whether the
     /// reader asked, and the change it is about.
     told_ask: Option<(u64, bool, u64)>,
-    /// The change the sidebar's account is of.
+    /// The change the account on its page is of.
     told_of: Option<u64>,
     /// The window is in front, and when it last stopped being.
     present: bool,
@@ -278,7 +311,7 @@ pub struct MapView {
     pub script: Option<Script>,
 }
 
-/// The path being shown: one an answer pointed at, or the sidebar's.
+/// The path being shown: one an answer pointed at, or one from an entry point.
 pub(crate) fn flow_of<'a>(pointed: &'a Option<query::Flow>, guide: &'a Guide) -> Option<&'a query::Flow> {
     pointed.as_ref().or_else(|| guide.current_flow())
 }
@@ -363,6 +396,13 @@ impl MapView {
             plan: Plan::default(),
             map: View::default(),
             mini: Plan::default(),
+            offers: Vec::new(),
+            offers_stale: true,
+            doors: Vec::new(),
+            page_mix: Tween::fixed(0.0),
+            page_new: Tween::fixed(1.0),
+            marking: None,
+            page_lit: HashMap::new(),
             plan_for: (0.0, 0.0, Rect::default()),
             stale: None,
             before: None,
@@ -441,6 +481,10 @@ impl MapView {
         self.touched.clear();
         self.abouts = Default::default();
         self.guide = Guide::default();
+        self.offers_stale = true;
+        self.page_mix = Tween::fixed(0.0);
+        self.marking = None;
+        self.page_lit.clear();
         (self.play, self.way) = (None, None);
         self.drawer = Drawer::default();
         self.side_open = Tween::fixed(0.0);
@@ -713,6 +757,7 @@ impl MapView {
         self.guide.set_tables(tables);
         let open = self.guide.table;
         self.open_table(open);
+        self.offers_stale = true;
         for (name, path, line) in picks {
             let again = self
                 .reader()
@@ -729,11 +774,6 @@ impl MapView {
 
     // ---- where things are ----------------------------------------------------------
 
-    pub(crate) fn rail_rect(&self) -> Rect {
-        let w = if self.scene.is_some() { RAIL_W.min(self.whole.w * 0.4) } else { 0.0 };
-        Rect { w, ..self.whole }
-    }
-
     /// The panel on the right as far as it has come out, and how wide it is once it has.
     pub(crate) fn side_rect(&self) -> (Rect, f32) {
         let full = SIDE_W.min(self.whole.w * 0.45);
@@ -748,14 +788,18 @@ impl MapView {
     }
 
     pub(crate) fn bar_rect(&self) -> Rect {
-        let rail = self.rail_rect().w;
-        Rect { x: rail, y: 0.0, w: (self.whole.w - rail - self.side_rect().0.w).max(1.0), h: BAR_H }
+        Rect { x: 0.0, y: 0.0, w: (self.whole.w - self.side_rect().0.w).max(1.0), h: BAR_H }
     }
 
     /// Where the map or the path is drawn.
     pub(crate) fn area(&self) -> Rect {
         let bar = self.bar_rect();
         Rect { y: BAR_H, h: (self.whole.h - BAR_H).max(1.0), ..bar }
+    }
+
+    /// How wide that is once the panel has moved.
+    pub(crate) fn area_w(&self) -> f32 {
+        (self.whole.w - if self.side_out() { self.side_rect().1 } else { 0.0 }).max(1.0)
     }
 
     pub(crate) fn side_out(&self) -> bool {
@@ -793,7 +837,7 @@ impl MapView {
     /// Opens the chat with the keyboard in the box to type in.
     fn start_typing(&mut self) {
         self.show_side(Side::Ask);
-        self.guide.set_finding(false);
+        self.guide.clear_find();
         self.chat.typing = true;
     }
 
@@ -803,17 +847,30 @@ impl MapView {
             return;
         }
         // Laid out for the room there will be once the panel has moved.
-        let side = if self.side_out() { self.side_rect().1 } else { 0.0 };
-        let (w, h) = ((self.whole.w - self.rail_rect().w - side).max(1.0), (self.whole.h - BAR_H).max(1.0));
-        if self.stale.is_none() && self.plan_for == (w, h, self.whole) {
+        let (w, h) = (self.area_w(), (self.whole.h - BAR_H).max(1.0));
+        let new = std::mem::take(&mut self.offers_stale);
+        if new {
+            self.offers = self.guide.doors();
+        }
+        let strip = if self.looking == Part::default() && !self.offers.is_empty() { DOORS_H } else { 0.0 };
+        let room = (w, h - strip, self.whole);
+        if self.stale.is_none() && self.plan_for == room {
+            if new {
+                self.doors = self.doors_in(w, strip);
+            }
             return;
         }
         let stale = self.stale.take();
         let whole = Rect { x: 0.0, y: 0.0, w, h };
         let same_window = self.plan_for.2 == self.whole;
         let rects: HashMap<Part, Rect> = if same_window { self.rects_now() } else { HashMap::new() };
-        let old = std::mem::replace(&mut self.plan, plan(&self.shown, w, h));
-        self.plan_for = (w, h, self.whole);
+        let mut laid = plan(&self.shown, w, (h - strip).max(1.0));
+        laid.cells.iter_mut().for_each(|c| c.rect.y += strip);
+        laid.heads.iter_mut().for_each(|h| h.2 += strip);
+        let old = std::mem::replace(&mut self.plan, laid);
+        let doors = self.doors_in(w, strip);
+        let doors = std::mem::replace(&mut self.doors, doors);
+        self.plan_for = room;
         self.lit_stale = true;
         let blurbs = std::mem::take(&mut self.abouts.blurbs);
         self.ask_abouts(stale.is_some());
@@ -833,7 +890,17 @@ impl MapView {
             }
             _ => How::Slide(rects),
         };
-        self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, blurbs, how, start: self.now });
+        self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, blurbs, doors, how, start: self.now });
+    }
+
+    /// The doors side by side over the whole map, or none over a part of it.
+    fn doors_in(&self, w: f32, strip: f32) -> Vec<DoorCard> {
+        if strip == 0.0 {
+            return Vec::new();
+        }
+        let each = (w - 24.0 + 6.0) / self.offers.len().max(1) as f32;
+        let at = |n: usize| (12.0 + each * n as f32).round();
+        self.offers.iter().enumerate().map(|(n, door)| DoorCard { door: door.clone(), rect: Rect { x: at(n), y: 8.0, w: at(n + 1) - 6.0 - at(n), h: strip - 8.0 }, lines: None }).collect()
     }
 
     /// The cell a part of the code is drawn in: its own if there is room for
@@ -988,6 +1055,7 @@ impl MapView {
         let Some(item) = self.scene.as_ref().and_then(|s| s.file_item(path)) else { return };
         self.now = Instant::now();
         self.close_flow();
+        self.show_map();
         if open && self.scene.as_ref().is_some_and(|s| s.openable(item)) {
             let home = self.home_of(item);
             self.look_into(Part::of(home));
@@ -1039,48 +1107,104 @@ impl MapView {
             let all = self.touched.entry(self.drawn(part)).or_default();
             *all = (all.0 + sums.0, all.1 + sums.1);
         }
-        let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
-        let mut at = |item: Option<usize>, first: bool| {
-            let Some(part) = item.and_then(|i| scene.place_in(i, &self.shown)) else { return };
-            // The part's own cell, and the block's, for a block drawn without its parts.
-            let part = self.drawn(part);
-            let block = self.shown.block_of(part).map(|b| b.part).filter(|b| *b != part);
-            for p in [Some(part), block].into_iter().flatten() {
-                let sums = of.entry(p).or_default();
-                if first { sums.0 += 1 } else { sums.1 += 1 }
+        self.page_lit.clear();
+        let on_page = Some(self.guide.tab).filter(|t| *t != Tab::Map);
+        let (kind, files) = if let Some(domain) = self.guide.domain.and_then(|d| self.guide.domains.get(d)) {
+            (Lit::Domain, domain.parts.iter().map(|p| (p.as_str(), true)).collect())
+        } else {
+            match on_page.or(self.marking) {
+                Some(Tab::Tables) if self.guide.table.is_some() => {
+                    let mut files: HashMap<&str, bool> = HashMap::new();
+                    for t in &self.guide.reach.touchers {
+                        *files.entry(t.path.as_str()).or_default() |= t.access & WRITES != 0;
+                    }
+                    (Lit::Table, files)
+                }
+                Some(Tab::Changes) => match self.changes.as_ref().filter(|c| !c.changes.files.is_empty()) {
+                    Some(loaded) => (Lit::Changed, loaded.changes.files.iter().map(|f| (f.path.as_str(), true)).collect()),
+                    None => return,
+                },
+                _ => return,
             }
         };
-        let kind = if let Some(domain) = self.guide.domain.and_then(|d| self.guide.domains.get(d)) {
-            domain.parts.iter().for_each(|p| at(scene.file_item(p), true));
-            // A block that belongs to it whole belongs to it with all its parts.
-            for p in &domain.parts {
-                let Some(part) = scene.file_item(p).and_then(|i| scene.place_in(i, &self.shown)).map(|p| self.drawn(p)) else { continue };
-                for c in self.plan.cells.iter().filter(|c| c.block == Some(part) && c.part != part) {
-                    of.entry(c.part).or_default().0 += 1;
+        let add = |of: &mut HashMap<Part, (u32, u32)>, part: Part, first: bool| {
+            let sums = of.entry(part).or_default();
+            if first { sums.0 += 1 } else { sums.1 += 1 }
+        };
+        // A page has only the blocks of the whole map to show it on.
+        if on_page.is_some() {
+            for (path, first) in &files {
+                let block = scene.file_item(path).and_then(|i| scene.place_in(i, &self.map)).and_then(|p| self.map.block_of(p));
+                if let Some(block) = block {
+                    add(&mut self.page_lit, block.part, *first);
                 }
             }
-            Lit::Domain
-        } else if self.guide.tab == Tab::Tables && self.guide.table.is_some() {
-            let mut files: HashMap<&str, bool> = HashMap::new();
-            for t in &self.guide.reach.touchers {
-                *files.entry(t.path.as_str()).or_default() |= t.access & WRITES != 0;
-            }
-            files.iter().for_each(|(path, writes)| at(scene.file_item(path), *writes));
-            Lit::Table
-        } else if self.guide.tab == Tab::Changes
-            && let Some(loaded) = self.changes.as_ref().filter(|c| !c.changes.files.is_empty())
-        {
-            loaded.changes.files.iter().for_each(|f| at(scene.file_item(&f.path), true));
-            Lit::Changed
-        } else {
             return;
-        };
+        }
+        let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
+        for (path, first) in &files {
+            let Some(part) = scene.file_item(path).and_then(|i| scene.place_in(i, &self.shown)).map(|p| self.drawn(p)) else { continue };
+            // The part's own cell, and the block's, for a block drawn without its parts.
+            let block = self.shown.block_of(part).map(|b| b.part).filter(|b| *b != part);
+            [Some(part), block].into_iter().flatten().for_each(|p| add(&mut of, p, *first));
+            // A block that belongs to a domain whole belongs to it with all its parts.
+            if kind == Lit::Domain {
+                self.plan.cells.iter().filter(|c| c.block == Some(part) && c.part != part).for_each(|c| add(&mut of, c.part, true));
+            }
+        }
         self.lit = Some((kind, of));
+    }
+
+    /// Brings the map back from under whatever page is over it.
+    pub(crate) fn show_map(&mut self) {
+        self.guide.set_tab(Tab::Map);
+        self.marking = None;
+        self.lit_stale = true;
+    }
+
+    /// Goes to a page, as it is when it is first opened.
+    pub fn go_page(&mut self, tab: Tab) {
+        self.now = Instant::now();
+        self.close_flow();
+        self.guide.clear_find();
+        self.guide.domain = None;
+        self.select(None);
+        self.show_map();
+        self.open_table(None);
+        self.guide.set_tab(tab);
+        self.freshen();
+    }
+
+    /// Goes back to the page that lit the map, as it was left.
+    fn go_back(&mut self) {
+        let Some(tab) = self.marking.or(Some(self.guide.tab).filter(|t| *t != Tab::Map)) else { return };
+        self.close_flow();
+        self.select(None);
+        self.show_map();
+        self.guide.set_tab(tab);
+        self.freshen();
+    }
+
+    /// Lights on the map what the page is about.
+    pub fn on_map(&mut self) {
+        let tab = self.guide.tab;
+        if !matches!(tab, Tab::Tables | Tab::Changes) {
+            return;
+        }
+        self.show_lit();
+        self.marking = Some(tab);
+    }
+
+    /// What is on the page is other than it was: it comes up anew.
+    fn freshen(&mut self) {
+        self.page_new = Tween::fixed(0.0);
+        self.page_new.retarget(1.0, MOTION, self.now);
     }
 
     /// Takes the reader back to the whole map, to see what is lit on it.
     fn show_lit(&mut self) {
         self.close_flow();
+        self.show_map();
         self.select(None);
         self.look_into(Part::default());
         self.lit_stale = true;
@@ -1099,18 +1223,30 @@ impl MapView {
 
     // ---- what the bar over the map says --------------------------------------------
 
-    /// Where the reader is, from the whole map down: each a place to go back to, or none.
-    pub(crate) fn crumbs(&self) -> Vec<(String, Option<Part>)> {
-        let mut out = vec![("Map".to_string(), Some(Part::default()))];
+    /// Where the reader is, from the whole map down: each with what goes back to it, or none.
+    pub(crate) fn crumbs(&self) -> Vec<(String, Option<Hot>)> {
+        let mut out = vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default())))];
         let Some(scene) = &self.scene else { return out };
+        let table = self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| (t.name.clone(), Some(Hot::Back)));
+        let whole = self.looking == Part::default() && self.selected.is_none();
+        let page = Some(self.guide.tab).filter(|t| *t != Tab::Map).or(self.marking.filter(|_| whole && !self.playing()));
+        if let Some(page) = page {
+            out.push((self.guide.name_of(page).to_string(), Some(Hot::Page(page))));
+            out.extend(table.clone().filter(|_| page == Tab::Tables));
+            if self.guide.tab == Tab::Map {
+                out.push(("On the map".to_string(), None));
+            }
+        }
         if self.playing() {
             out.push((self.flow_title.to_string(), None));
+        }
+        if self.playing() || page.is_some() {
             return out;
         }
         let mut chain = Vec::new();
         let mut at = Some(self.looking.item).filter(|&i| i != 0);
         while let Some(i) = at {
-            chain.push((scene.items[i].title.clone(), Some(Part::of(i))));
+            chain.push((scene.items[i].title.clone(), Some(Hot::Look(Part::of(i)))));
             at = scene.items[i].parent.filter(|&p| p != 0);
         }
         chain.reverse();
@@ -1128,11 +1264,11 @@ impl MapView {
             out.push((name, None));
         } else if let Some((lit, _)) = &self.lit {
             let name = match lit {
-                Lit::Domain => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| d.name.clone()),
-                Lit::Table => self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone()),
-                Lit::Changed => Some("What changed".to_string()),
+                Lit::Domain => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| (d.name.clone(), None)),
+                Lit::Table => table,
+                Lit::Changed => Some(("Changes".to_string(), Some(Hot::Back))),
             };
-            out.extend(name.map(|n| (n, None)));
+            out.extend(name);
         }
         out
     }
@@ -1143,6 +1279,9 @@ impl MapView {
         let Some(scene) = &self.scene else { return Vec::new() };
         if self.playing() {
             return Vec::new();
+        }
+        if self.guide.tab != Tab::Map {
+            return self.guide.facts();
         }
         let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{} {many}", commas(n as u64)) };
         if let Some(part) = self.selected.filter(|p| !p.rest) {
@@ -1157,6 +1296,11 @@ impl MapView {
                 },
                 false,
             )];
+            // Chosen from the routes and programs, and there is nowhere to go from it.
+            if let Some(i) = self.guide.chosen.filter(|&i| self.guide.flows.is_empty() && self.guide.entries.get(i).is_some_and(|e| e.path == it.key)) {
+                out.insert(0, (self.guide.why_none(i).to_string(), false));
+                return out;
+            }
             // What the model said it is for, if it has been asked before.
             if let Some(said) = self.notes.cards.get(&it.key) {
                 let first = said.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
@@ -1206,6 +1350,9 @@ impl MapView {
                 let shown = self.shown.blocks().count();
                 match self.looking.rest.then(|| scene.view(Part::of(self.looking.item)).block(self.looking).map(|b| b.count)).flatten() {
                     Some(all) if all > shown => vec![(format!("The {shown} largest, by lines of code"), false)],
+                    _ if self.looking == Part::default() => {
+                        vec![(format!("{} files, {} lines", compact(self.totals.0 as u64), compact(self.totals.1)), false), (format!("Sized by lines of code{without}"), false)]
+                    }
                     _ => vec![(format!("Sized by lines of code{without}"), false)],
                 }
             }
@@ -1279,13 +1426,13 @@ impl MapView {
         if self.guide.finding { &mut self.guide.find } else { &mut self.chat.input }
     }
 
-    /// Gives the keyboard to the box in the rail that finds entry points and functions.
+    /// Puts up the box that finds routes, tables and functions.
     pub fn find(&mut self) {
         self.chat.typing = false;
-        self.guide.set_finding(true);
+        self.guide.open_find();
     }
 
-    /// What is typed in the rail's box has changed: looks the functions up again.
+    /// What is typed in that box has changed: looks the functions up again.
     pub fn found_again(&mut self) {
         if !self.guide.finding && self.guide.find.text.is_empty() {
             return;
@@ -1323,47 +1470,41 @@ impl MapView {
         self.guide.set_found(found);
     }
 
-    /// Types into the rail's box, as a script does.
+    /// Types into that box, as a script does.
     pub fn guide_find(&mut self, text: &str) {
         self.guide.find.take();
         self.guide.find.replace(None, text);
         self.found_again();
     }
 
-    /// A key pressed while the rail's box has the keyboard. False if it is text.
+    /// A key pressed while that box has the keyboard. False if it is text.
     fn find_key(&mut self, key: &str) -> bool {
         match key {
             "enter" => {
-                if let Some(act) = self.guide.first_found().filter(|_| !self.guide.find.text.trim().is_empty()) {
+                if let Some(act) = self.guide.picked_act().filter(|_| !self.guide.find.text.trim().is_empty()) {
                     self.act(act);
                 }
             }
-            "escape" if !self.guide.find.text.is_empty() => {
-                self.guide.find.take();
-                self.found_again();
-            }
-            "escape" => self.guide.set_finding(false),
+            "escape" => self.guide.clear_find(),
             "backspace" => {
                 self.guide.find.backspace();
                 self.found_again();
             }
             "left" => self.guide.find.step(false),
             "right" => self.guide.find.step(true),
-            "up" | "down" | "tab" => {}
+            "up" | "down" => self.guide.move_pick(key == "down"),
+            "tab" => {}
             _ => return false,
         }
         true
     }
 
     /// Starts from a function that is not an entry point: lists the paths
-    /// from it to the outside as the rail does for an entry point, and
-    /// plays the first.
+    /// from it to the outside as from an entry point, and plays the first.
     pub fn start_from(&mut self, sym: i64, name: &str, path: &str, line: u32) {
         let entry = self.guide.add_pick(sym, name, path, line);
         self.guide.clear_find();
-        if self.guide.chosen != Some(entry) {
-            self.act(Act::Entry(entry));
-        }
+        self.act(Act::Entry(entry));
     }
 
     /// The function selected on the map, if paths could be followed from it.
@@ -1410,7 +1551,8 @@ impl MapView {
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         self.chat.typing = false;
-        self.guide.set_finding(false);
+        self.guide.clear_find();
+        self.guide.ways_open = false;
         // The system's motion setting is read when the panel opens as well
         // as at launch: nothing tells the app when it changes.
         self.apply_look();
@@ -1486,6 +1628,10 @@ impl MapView {
         if self.chat.typing {
             return self.type_key(key, false);
         }
+        if self.guide.ways_open && key == "escape" {
+            self.guide.ways_open = false;
+            return true;
+        }
         // The timeline is over the map while it is up: the keys are its own,
         // but for the one that asks a question.
         if self.timeline.is_open() {
@@ -1546,6 +1692,17 @@ impl MapView {
         if self.playing() && self.flow_key(key) {
             return true;
         }
+        if self.guide.tab != Tab::Map && !self.playing() {
+            match key {
+                "up" | "down" => self.guide.scroll_by(if key == "up" { 72.0 } else { -72.0 }),
+                "escape" if self.side_out() => self.close_side(),
+                "escape" | "backspace" if self.guide.table.is_some() => self.go_page(Tab::Tables),
+                "escape" | "backspace" | "0" => self.press_hot(Hot::Look(Part::default())),
+                "c" => self.toggle_code(),
+                _ => return false,
+            }
+            return true;
+        }
         match key {
             "0" => {
                 self.close_flow();
@@ -1562,6 +1719,7 @@ impl MapView {
             "escape" if self.side_out() => self.close_side(),
             "escape" if self.selected.is_some() => self.select(None),
             "escape" if self.guide.domain.is_some() => self.choose_domain(None),
+            "escape" | "backspace" if self.marking.is_some() && self.looking == Part::default() => self.go_back(),
             "escape" | "backspace" => return self.look_out(),
             _ => return false,
         }
@@ -1613,6 +1771,9 @@ impl MapView {
 
     /// What a point is over.
     fn press_at(&self, x: f32, y: f32) -> Press {
+        if self.guide.over() {
+            return if self.guide.on_over(&self.whole, x, y) { Press::Over } else { Press::Beside };
+        }
         if let Some((_, hot)) = self.hot.iter().rev().find(|(r, _)| r.contains(x, y)) {
             return Press::Hot(*hot);
         }
@@ -1620,15 +1781,15 @@ impl MapView {
         if side.w > 1.0 && x >= side.x {
             return Press::Side;
         }
-        if self.scene.is_some() && self.rail_rect().contains(x, y) {
-            return Press::Rail;
-        }
         let area = self.area();
         if self.timeline.is_open() && area.contains(x, y) {
             return Press::Timeline;
         }
         if self.playing() || !area.contains(x, y) {
             return Press::Map(None);
+        }
+        if self.guide.tab != Tab::Map {
+            return Press::Page;
         }
         Press::Map(self.plan.at(x - area.x, y - area.y).map(|c| c.part))
     }
@@ -1656,9 +1817,12 @@ impl MapView {
         if press != Press::Side {
             self.chat.typing = false;
         }
-        // The box in the sidebar has the keyboard from a click on it to a click elsewhere.
-        let on_find = press == Press::Rail && self.guide.find_rect(&self.rail_rect()).contains(x, y);
-        self.guide.set_finding(on_find);
+        // A click beside what is up puts it away, and does nothing else.
+        if press == Press::Beside {
+            self.guide.clear_find();
+            self.guide.ways_open = false;
+            self.press = None;
+        }
     }
 
     pub(crate) fn mouse_move(&mut self, event: &MouseMoveEvent) {
@@ -1674,9 +1838,7 @@ impl MapView {
         let over = self.press_at(x, y);
         let away = (-1.0, -1.0);
         let at = |on: bool| if on { (x, y) } else { away };
-        let rail = self.rail_rect();
-        let (rx, ry) = at(over == Press::Rail);
-        self.guide.point(&rail, rx, ry);
+        self.guide.point(matches!(over, Press::Page | Press::Over).then_some((x, y)));
         let (tx, ty) = at(over == Press::Timeline);
         self.timeline.point(tx, ty);
         let body = self.side_body();
@@ -1707,12 +1869,13 @@ impl MapView {
         let Some(press) = self.press.take().filter(|p| *p == self.press_at(x, y)) else { return };
         self.now = Instant::now();
         match press {
-            Press::Rail => {
-                let rail = self.rail_rect();
-                if let Some(act) = self.guide.click(&rail, x, y) {
+            Press::Page | Press::Over => {
+                let whole = self.whole;
+                if let Some(act) = self.guide.click(&whole, x, y) {
                     self.act(act);
                 }
             }
+            Press::Beside => {}
             Press::Side if self.side == Side::Code => match self.drawer.click(x, y) {
                 Some(DrawerHit::Walk) => self.walk(),
                 Some(DrawerHit::Back) => {
@@ -1770,15 +1933,20 @@ impl MapView {
                 self.show_timeline(false);
                 self.close_flow();
                 self.select(None);
+                // What is lit stays lit on the way up, but for the whole of it.
+                let marking = self.marking.filter(|_| part != Part::default());
+                self.show_map();
+                self.marking = marking;
                 self.look_into(part);
                 if part == Part::default() {
                     self.guide.domain = None;
-                    self.lit_stale = true;
-                    if self.guide.tab == Tab::Tables && self.guide.table.is_some() {
-                        self.open_table(None);
-                    }
+                    self.open_table(None);
                 }
             }
+            Hot::Page(tab) => self.go_page(tab),
+            Hot::Back => self.go_back(),
+            Hot::Ways => self.guide.ways_open = !self.guide.ways_open,
+            Hot::Find => self.find(),
             Hot::Show(Side::Code) => {
                 if self.code_stale || !self.drawer.has_code() {
                     self.show_code();
@@ -1816,10 +1984,8 @@ impl MapView {
         let (dx, dy): (f32, f32) = (delta.x.into(), delta.y.into());
         let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
         match self.press_at(x, y) {
-            Press::Rail => {
-                let rail = self.rail_rect();
-                self.guide.scroll_by(&rail, dy);
-            }
+            Press::Page | Press::Over => self.guide.scroll_by(dy),
+            Press::Beside => {}
             Press::Side => {
                 let body = self.side_body();
                 match self.side {
@@ -1866,7 +2032,7 @@ impl MapView {
         }
     }
 
-    // ---- the sidebar ---------------------------------------------------------------
+    // ---- the pages -----------------------------------------------------------------
 
     fn flows_from(&mut self, entry: usize) -> Vec<query::Flow> {
         let Some(e) = self.guide.entries.get(entry) else { return Vec::new() };
@@ -1878,31 +2044,19 @@ impl MapView {
         crate::guide::varied(found, MAX_FLOWS)
     }
 
-    /// Does what a click in the sidebar, or on a suggestion in the panel, asked for.
+    /// Does what a click on a page, or on a suggestion in the panel, asked for.
     pub fn act(&mut self, act: Act) {
         self.now = Instant::now();
-        // What the sidebar goes to is on the map, which the timeline is over.
-        let asks_only = matches!(act, Act::Tab(_) | Act::Group(_) | Act::SuggestStart | Act::SuggestDomains | Act::Since | Act::Seen | Act::TellChanges | Act::AllTables | Act::ClearFind);
+        // What it goes to is on the canvas, which the timeline is over.
+        let asks_only = matches!(act, Act::SuggestStart | Act::SuggestDomains | Act::Since | Act::Seen | Act::TellChanges | Act::ClearFind);
         if self.timeline.is_open() && !asks_only {
             self.show_timeline(false);
         }
         match act {
-            Act::Tab(tab) => {
-                self.guide.clear_find();
-                self.guide.set_tab(tab);
-                self.guide.domain = None;
-                self.lit_stale = true;
-                if tab == Tab::Changes && self.guide.any_changed() && !self.playing() {
-                    self.show_lit();
-                }
-            }
-            // The sidebar has folded or unfolded it already.
-            Act::Group(_) => {}
+            Act::Tab(Tab::Map) => self.press_hot(Hot::Look(Part::default())),
+            Act::Tab(tab) => self.go_page(tab),
+            Act::OnMap => self.on_map(),
             Act::ClearFind => self.guide.clear_find(),
-            Act::Entry(i) if self.guide.chosen == Some(i) && self.guide.find.text.is_empty() => {
-                self.close_flow();
-                self.guide.choose(None, Vec::new());
-            }
             Act::Pick(n) => {
                 if let Some(hit) = self.guide.found.get(n) {
                     let (sym, name, path, line) = (hit.id, hit.name.clone(), hit.path.clone(), hit.line);
@@ -1911,7 +2065,6 @@ impl MapView {
             }
             Act::Entry(i) => {
                 self.guide.clear_find();
-                self.guide.set_tab(Tab::Entries);
                 let flows = self.flows_from(i);
                 let none = flows.is_empty();
                 self.close_flow();
@@ -1922,7 +2075,10 @@ impl MapView {
                     self.start_flow(0);
                 }
             }
-            Act::Flow(f) => self.start_flow(f),
+            Act::Flow(f) => {
+                self.guide.ways_open = false;
+                self.start_flow(f);
+            }
             Act::SuggestStart => self.suggest(true),
             Act::SuggestDomains => self.suggest(false),
             Act::Lead(i) => self.follow_lead(i),
@@ -1936,27 +2092,15 @@ impl MapView {
             Act::Changed(i) => {
                 let Some(path) = self.changes.as_ref().and_then(|c| c.changes.files.get(i)).map(|f| f.path.clone()) else { return };
                 let open = self.guide.changed_open.as_deref() != Some(path.as_str());
-                self.guide.open_changed(open.then(|| path.clone()));
-                if open {
-                    self.show_part(&path, false);
-                } else {
-                    self.select(None);
-                }
+                self.guide.open_changed(open.then_some(path));
             }
             Act::ChangedSym(i, n) => self.go_change(i, n),
             Act::Seen => self.mark_seen(),
             Act::TellChanges => self.tell_changes(true),
             Act::Affected(i) => self.play_affected(i),
             Act::Table(t) => {
-                self.guide.clear_find();
-                self.guide.set_tab(Tab::Tables);
-                self.guide.domain = None;
+                self.go_page(Tab::Tables);
                 self.open_table(Some(t));
-                self.show_lit();
-            }
-            Act::AllTables => {
-                self.close_flow();
-                self.open_table(None);
             }
             Act::TableWay(n) => self.play_table_way(n),
             Act::TableCode(n) => {
@@ -1973,7 +2117,7 @@ impl MapView {
 
     // ---- tables ------------------------------------------------------------------
 
-    /// Lists in the sidebar what comes to a table, or goes back to the list of tables.
+    /// Has the page of tables list what comes to one, or the tables.
     pub fn open_table(&mut self, table: Option<usize>) {
         let name = table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone());
         let reach = name.and_then(|name| query::reach_table(self.reader()?, &name).ok()).unwrap_or_default();
@@ -2002,7 +2146,7 @@ impl MapView {
         self.guide.set_came(Some((way.entry.name, way.entry.path)));
     }
 
-    /// Shows a way the index knows in place of one of the sidebar's paths.
+    /// Shows a way the index knows in place of one of an entry point's paths.
     /// `ran` is said of its last step.
     fn play_way(&mut self, flow: query::Flow, ran: String, title: String, touch: String) {
         self.now = Instant::now();
@@ -2041,6 +2185,7 @@ impl MapView {
         let loaded = ready.loaded.map(Arc::new);
         self.changes = loaded.clone();
         self.lit_stale = true;
+        self.offers_stale = true;
         self.guide.set_changed(loaded);
         // Whatever was said of another change is not said of this one.
         let of = self.change_key();
@@ -2072,7 +2217,7 @@ impl MapView {
     }
 
     /// Asks the model what the change comes to: one request, with the list
-    /// the rail shows and nothing else. Unasked, only an answer kept from
+    /// the page shows and nothing else. Unasked, only an answer kept from
     /// before is looked for, which costs nothing.
     pub fn tell_changes(&mut self, asked: bool) {
         let Some((since, digest, key)) = self.change_asked() else { return };
@@ -2114,7 +2259,7 @@ impl MapView {
         self.engine.is_some() && self.changes_due.is_none()
     }
 
-    /// For a script: the nth file as the rail lists them.
+    /// For a script: the nth file as the page lists them.
     pub fn changed_file(&self, n: usize) -> Option<usize> {
         self.changes.as_ref()?.order.get(n).copied()
     }
@@ -2161,7 +2306,10 @@ impl MapView {
         let note = format!("{} {}", if s.status == recon_core::changes::Status::Added { "New" } else { "Changed" }, Self::against(&loaded));
         let shown = self.shown(held, Some(id), s.name.clone(), format!("{}:{}", f.path, s.line), note, Vec::new(), Vec::new());
         self.close_flow();
-        self.show_place(&f.path, Some(id));
+        // A page stays up beside the code that was opened from it.
+        if self.guide.tab == Tab::Map {
+            self.show_place(&f.path, Some(id));
+        }
         self.put_code(shown);
     }
 
@@ -2415,13 +2563,7 @@ impl MapView {
         self.now = Instant::now();
         if spot.entry {
             let Some(entry) = self.guide.entries.iter().position(|e| e.name == spot.name && e.path == spot.path) else { return };
-            if self.guide.chosen != Some(entry) {
-                self.act(Act::Entry(entry));
-            } else if self.guide.flows.is_empty() {
-                self.show_entry(entry);
-            } else {
-                self.start_flow(0);
-            }
+            self.act(Act::Entry(entry));
         } else {
             self.show_part(&spot.path, true);
         }
@@ -2491,8 +2633,7 @@ impl MapView {
         }
         self.pointed = None;
         self.pointed_ran = None;
-        self.guide.set_ran(None);
-        self.guide.set_came(None);
+        self.guide.ways_open = false;
         self.guide.set_flow(None);
     }
 
@@ -2692,12 +2833,12 @@ impl MapView {
     }
 
     /// Opens the code at a line, with a note on why, and shows where it is on
-    /// the map unless a path is being read.
+    /// the map if that is what is shown.
     pub(crate) fn go_line(&mut self, path: &str, line: u32, note: String, writes: bool) {
         self.now = Instant::now();
         let what = if line > 0 { format!("{path}:{line}") } else { path.to_string() };
         let Some(place) = self.reader().and_then(|r| query::place(r, &what).ok()) else { return };
-        if !self.playing() {
+        if !self.playing() && self.guide.tab == Tab::Map {
             self.show_place(&place.path, place.sym);
         }
         if let Some(file) = place.file {
@@ -2719,6 +2860,10 @@ impl MapView {
         self.whole = whole;
         self.drain_ai();
         self.chat.tick(now);
+        let page = if self.guide.tab == Tab::Map { 0.0 } else { 1.0 };
+        if self.page_mix.target() != page {
+            self.page_mix.retarget(page, MOTION, now);
+        }
         if let Some(step) = self.play.as_mut().and_then(|p| p.due(now)) {
             self.go_step(step);
             self.now = now;
@@ -2735,6 +2880,8 @@ impl MapView {
         }
         self.turn.is_some()
             || self.side_open.active(now)
+            || self.page_mix.active(now)
+            || self.page_new.active(now)
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.way.as_ref().is_some_and(|w| w.moving(now))
             || self.drawer.animating(now)

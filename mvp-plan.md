@@ -6,7 +6,7 @@ Revised 2026-12-23 for four decisions (2026-12-24 for the Phase 1 results, 2026-
 
 ## What the MVP is
 
-Open a folder. Within seconds you get a calm, animated map of the codebase (crates or packages, then modules, then files), a guide rail listing its entry points and traced code paths, and a chat that answers by moving the map and citing source.
+Open a folder. Within seconds you get a calm, animated map of the codebase (crates or packages, then modules, then files), its entry points, database tables and traced code paths on the same canvas, and a chat that answers by moving the map and citing source.
 
 The structure is computed locally and costs nothing. The model is spent only on naming, narrating and answering.
 
@@ -33,7 +33,7 @@ Two tests decide whether the MVP works:
 ```text
 ┌───────────────────── recon (one Rust binary) ─────────────────────┐
 │  UI (GPUI + GPUI Kit)                                             │
-│   Guide rail │ Canvas (custom element) │ Chat │ Code drawer       │
+│   Canvas (custom element): map, pages, paths │ Code and Ask       │
 │                        ▲ direct calls                             │
 │  recon-core            ▼                                          │
 │   index    scan → hash → Tree-sitter → resolve → SQLite           │
@@ -123,7 +123,7 @@ Each step of a flow also carries the line in the step before it where the call i
 
 Left: the **guide rail** (What changed, Start here, Entry points, Flows, Domains). Centre: the **canvas**. Right: **chat**. A **code drawer** slides in when you drill down.
 
-**The window was redesigned in Phase 15**, and that entry says what it looks like now. What follows up to "What GPUI gives us" is how each part was first built. What each part does still holds, except where it sits and how it is drawn.
+**The window was redesigned in Phase 15 and lost its sidebar in Phase 16**, and those entries say what it looks like now. Wherever a section below speaks of the rail, what it held is now a page on the canvas. What follows up to "What GPUI gives us" is how each part was first built. What each part does still holds, except where it sits and how it is drawn.
 
 Principles for the calm feel:
 
@@ -836,6 +836,22 @@ Not done, and not checked:
 - **A folder that cannot be opened** says so, with a button to open another. Links are underlined.
 
 Not done: a part is only described as well as its author did. VS Code's `terminalContrib` shows a sentence from its README about where tests are kept. The moves have still not been watched at full speed by hand, and late frames are still not measured.
+
+**Phase 16. No sidebar: everything is on the canvas.** **Built, and checked by tests and by pictures from scripted runs on cal.com, VS Code, django and Recon itself, with the clicks, the wheel and the keys sent through the app's own handlers. No model was called. Nobody has used it by hand.**
+
+The column on the left is gone, and the canvas has the whole width. What it listed is reached the way everything else is, by going into a block and coming back out.
+
+- **Three blocks stand over the map**: Routes (or Programs, or both), Tables and Changes, each with its count and the first of what is in it. One is left out where there is nothing for it to hold.
+- **Each opens a page that fills the canvas**, with its lists side by side in cards, so that cal.com's 83 tables are seen at once and its 362 routes in a few turns of the wheel.
+- **The trail in the bar begins with the project's name** and says where the reader is: `cal.com / Tables / Booking / GET /api/link`. Each part of it can be clicked, and Escape goes back one.
+- **The page of a table and the page of what changed show the map drawn small**, with the parts they touch picked out. "Show on the map" lights them on the map itself.
+- **The paths from one start** are a list under a button in the bar, "writes Task, 1 of 12".
+- **Find** is a box over the canvas, from the bar or with ⌘F: tables first, then routes and programs, then functions. The arrow keys choose, Return goes there, and two functions of one name in one file show their lines.
+- **Moves.** What was there is mostly gone before what comes is seen, so that no two texts are read through each other.
+
+Two faults were found on the way. A part that was both selected and under the pointer had the same shade as the parts on it. And the lines added and removed could read "+0 −0" for a file changed since the last visit, because two comparisons running at once shared one scratch file, and because tidying the folder after one took away the file another was reading. Each now has its own and it is left alone while it is new. A test runs several together, and fails without either half of that.
+
+Not done: the moves have not been watched at full speed by hand. A path opened from "Find" or from the chat goes back to the page it was opened over, not to the box or the chat.
 
 ## Left out on purpose
 

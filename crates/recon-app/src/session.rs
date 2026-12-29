@@ -383,7 +383,7 @@ impl MapView {
         self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: self.chat.left(), kept_only: false });
     }
 
-    /// One of the sidebar's paths is being shown and has not been narrated or asked about.
+    /// A path from an entry point is being shown and has not been narrated or asked about.
     pub(crate) fn can_narrate(&self) -> bool {
         self.pointed.is_none() && self.playing() && self.guide.current_flow().is_some() && !self.narrations.contains_key(&self.flow_id) && !self.narrating()
     }
@@ -531,7 +531,7 @@ impl MapView {
     }
 
     /// Follows a citation: opens the code it names with the line marked and,
-    /// unless a path is being read, selects where it is on the map.
+    /// if the map is what is shown, selects where it is on it.
     pub fn go_cite(&mut self, path: &str, line: u32) {
         self.go_line(path, line, "Cited in the answer".to_string(), false);
     }
@@ -549,7 +549,7 @@ impl MapView {
     }
 
     /// Shows places on the map in the order given: one is selected, several
-    /// become a path with numbered stops that plays like one of the sidebar's.
+    /// become a path with numbered stops that plays like one from an entry point.
     pub fn point_at(&mut self, places: &[Place]) {
         self.now = Instant::now();
         let mut hops: Vec<query::Hop> = Vec::new();
@@ -566,6 +566,7 @@ impl MapView {
         self.close_flow();
         if let [one] = hops.as_slice() {
             let (path, sym) = (one.path.clone(), one.sym);
+            self.show_map();
             self.show_place(&path, sym);
             return;
         }
@@ -702,7 +703,7 @@ impl EntityInputHandler for MapView {
     }
 
     fn bounds_for_range(&mut self, _range: Range<usize>, _element: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        Some(bounds(&if self.guide.finding { self.guide.find_rect(&self.rail_rect()) } else { self.chat.input_rect }))
+        Some(bounds(&if self.guide.finding { self.guide.find_rect(&self.whole) } else { self.chat.input_rect }))
     }
 
     fn character_index_for_point(&mut self, _point: gpui::Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {

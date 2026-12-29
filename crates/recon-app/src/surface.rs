@@ -40,7 +40,12 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
 
 /// A well sunk into the surface around it.
 pub fn well(window: &mut Window, r: &Rect, radius: f32) {
-    edged(window, r, radius, col(L0, 1.0), col(LOW, 1.0), col(top_of(L2), 1.0));
+    sunk(window, r, radius, 1.0);
+}
+
+/// The same, partly there.
+pub fn sunk(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
+    edged(window, r, radius, col(L0, alpha), col(LOW, alpha), col(top_of(L2), alpha));
 }
 
 /// The shadow under something that stands clear of what is around it.

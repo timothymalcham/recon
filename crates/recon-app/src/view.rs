@@ -10,8 +10,9 @@ use gpui::{
 };
 use recon_core::index::Stage;
 
-use crate::canvas::{BAR_H, Hot, How, Lit, MINI, MINI_SCALE, MOTION, MapView, SetHit, Side};
+use crate::canvas::{BAR_H, DOORS_H, DoorCard, Hot, How, Lit, MINI, MINI_SCALE, MOTION, MapView, SetHit, Side};
 use crate::geom::{Rect, ease};
+use crate::guide::{Small, Tab};
 use crate::pen::{BODY, Face, SMALL, TITLE};
 use crate::scene::{Kind, Part, View, commas, compact};
 use crate::settings::Choice;
@@ -27,6 +28,14 @@ const BACK_INK: f32 = 0.65;
 /// While the map is gone into or come out of, the names on the old one are
 /// gone by this far through it, and those on the new one start to come.
 const HANDOVER: f32 = 0.4;
+
+/// How much is left of what goes and how much there is of what comes, when
+/// one fills the window after the other. Most of the first is gone before
+/// the second is seen, so that no two texts are read through each other,
+/// and they overlap a little, so that the window is never empty.
+fn turned(t: f32) -> (f32, f32) {
+    ((1.0 - t / 0.5).clamp(0.0, 1.0), ((t - 0.25) / 0.75).clamp(0.0, 1.0))
+}
 
 /// How one cell of the map is drawn besides where it is.
 #[derive(Clone)]
@@ -106,14 +115,18 @@ impl MapView {
         } else {
             let area = self.area();
             self.write_blurbs(window);
+            self.write_doors(window);
             clipped(window, &area, |window| self.paint_middle(&area, window, cx));
             let bar = self.bar_rect();
             clipped(window, &bar, |window| self.paint_bar(&bar, window, cx));
-            let rail = self.rail_rect();
-            let (title, state) = (self.repo_name.clone(), self.state_text());
-            let said: SharedString = if state.1 { state.0 } else { format!("{} files, {} lines", compact(self.totals.0 as u64), compact(self.totals.1)).into() };
-            clipped(window, &rail, |window| self.guide.paint(&self.pen, &rail, &title, &said, window, cx));
             self.paint_side(window, cx);
+            if self.guide.ways_open && self.playing() {
+                let x = self.hot.iter().find(|(_, hot)| *hot == Hot::Ways).map_or(area.x, |(r, _)| r.x);
+                self.guide.paint_ways(&self.pen, &area, x, window, cx);
+            }
+            if self.guide.finding {
+                self.guide.paint_find(&self.pen, &whole, window, cx);
+            }
         }
         if self.settings_open {
             self.paint_settings(window, cx);
@@ -133,12 +146,22 @@ impl MapView {
 
     /// The map or the path being read, or the timeline over either.
     fn paint_middle(&mut self, area: &Rect, window: &mut Window, cx: &mut App) {
-        let gone = self.play.as_ref().map_or(0.0, |p| p.mix.value(self.now));
-        if gone < 0.999 {
-            self.paint_map(area, 1.0 - gone, window, cx);
+        let (left, way) = turned(self.play.as_ref().map_or(0.0, |p| p.mix.value(self.now)));
+        let (map, page) = turned(self.page_mix.value(self.now));
+        if left * map > 0.001 {
+            self.paint_map(area, left * map, window, cx);
         }
-        if gone > 0.001 {
-            self.paint_way(area, gone, window, cx);
+        if left * page > 0.001 {
+            // Its cards come up a little way as they are first seen, and one
+            // page takes over from another without the window going dark.
+            let new = self.page_new.value(self.now);
+            let rise = if crate::geom::reduced() { 0.0 } else { (1.0 - new) * 10.0 };
+            let small = self.small();
+            let full = self.area_w();
+            self.guide.paint_page(&self.pen, area, full, rise, left * page * (0.4 + 0.6 * new), &small, window, cx);
+        }
+        if way > 0.001 {
+            self.paint_way(area, way, window, cx);
         }
         if self.timeline.shown() {
             let repo = self.repo_name.to_string();
@@ -151,18 +174,58 @@ impl MapView {
         }
     }
 
+    /// The whole map drawn small, with what the page is about picked out.
+    fn small(&self) -> Small {
+        let cells = self.mini.cells.iter().filter(|c| c.block.is_none()).map(|c| {
+            let on = self.page_lit.get(&c.part);
+            (c.rect, if on.is_some() { WIRE } else { L2 }, self.guide.tab == Tab::Tables && on.is_some_and(|n| n.0 > 0))
+        });
+        Small { size: (MINI.0 * MINI_SCALE, MINI.1 * MINI_SCALE), cells: cells.collect() }
+    }
+
     // ---- the map -----------------------------------------------------------------
+
+    /// Cuts the names in each door to the two lines there are for them.
+    fn write_doors(&mut self, window: &mut Window) {
+        let pen = &self.pen;
+        for card in self.doors.iter_mut().filter(|c| c.lines.is_none()) {
+            let room = card.rect.w - 20.0;
+            let lines = pen.wrap(&card.door.names, Face::Plain, SMALL, room, window);
+            let mut out: Vec<SharedString> = lines.iter().take(1).map(|l| pen.fit(l, Face::Plain, SMALL, room, window)).collect();
+            if lines.len() > 1 {
+                out.push(pen.fit(&lines[1..].join(" "), Face::Plain, SMALL, room, window));
+            }
+            card.lines = Some(out);
+        }
+    }
+
+    /// One of the doors to a page, over the whole map.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_door(&self, area: &Rect, card: &DoorCard, at: &Rect, alpha: f32, ink: f32, window: &mut Window, cx: &mut App) {
+        let r = Rect { x: area.x + at.x, y: area.y + at.y, ..*at };
+        let (pen, door) = (&self.pen, &card.door);
+        let over = self.hot_hover == Some(Hot::Page(door.tab));
+        raise(window, &r, if over { L2 } else { L1 }, 6.0, alpha);
+        clipped(window, &r, |window| {
+            let wide = pen.text(&door.title.into(), Face::Strong, r.x + 10.0, r.y + 5.0, BODY, col(TEXT, ink), window, cx);
+            let count = pen.fit(&door.count, Face::Plain, SMALL, r.w - wide - 28.0, window);
+            pen.text(&count, Face::Plain, r.x + 18.0 + wide, r.y + 6.0, SMALL, col(SOFT, ink), window, cx);
+            for (n, line) in card.lines.iter().flatten().enumerate() {
+                pen.text(line, Face::Plain, r.x + 10.0, r.y + 26.0 + n as f32 * SMALL.line, SMALL, col(SOFT, ink), window, cx);
+            }
+        });
+    }
 
     fn look_of(&self, cell: &Cell) -> Look {
         let part = cell.part;
         let block = cell.block.unwrap_or(part);
         let mut level = if cell.block.is_some() { 2 } else { 1 };
-        let mut look = Look::new(L1, cell.block.is_none() && !part.rest);
-        // What stands on something that is raised is raised with it: nothing
-        // is ever darker than what is under it.
         let over = self.hover.filter(|_| !self.playing());
-        if cell.block.is_some() && (self.selected == Some(block) || over == Some(block)) {
-            level += 1;
+        let mut look = Look::new(L1, cell.block.is_none() && !part.rest);
+        // What stands on something that is raised is raised with it, by as
+        // much: a part is always lighter than the block under it.
+        if cell.block.is_some() {
+            level += usize::from(self.selected == Some(block)) + usize::from(over == Some(block));
         }
         if let Some(picked) = self.selected {
             let home = self.plan.cell(picked).map(|c| c.block.unwrap_or(c.part));
@@ -226,7 +289,7 @@ impl MapView {
         look
     }
 
-    fn paint_map(&self, area: &Rect, alpha: f32, window: &mut Window, cx: &mut App) {
+    fn paint_map(&mut self, area: &Rect, alpha: f32, window: &mut Window, cx: &mut App) {
         // What is being gone away from fades first, so that two sets of
         // names are never read at once.
         if let Some(turn) = &self.turn
@@ -246,12 +309,33 @@ impl MapView {
                 let look = Look { alpha: fade, ink, ..Look::new(level, cell.block.is_none()) };
                 self.paint_cell(area, &turn.view, cell, &r, &look, turn.blurbs.get(&cell.part), window, cx);
             }
+            for card in &turn.doors {
+                let r = match &turn.how {
+                    How::Into(at) => card.rect.carried(at, &at.toward(&whole, t)),
+                    How::Out(at) => card.rect.carried(&whole, &whole.toward(at, t)),
+                    How::Slide(_) => card.rect,
+                };
+                self.paint_door(area, card, &r, fade, ink, window, cx);
+            }
         }
         let fresh = if self.turn.as_ref().is_some_and(|t| !matches!(t.how, How::Slide(_))) { self.plan.cells.first().map_or(1.0, |c| self.rect_now(c).1) } else { 1.0 };
         // The names on it come once those that were there have gone.
         let told = |seen: f32| ((seen - HANDOVER) / (1.0 - HANDOVER)).clamp(0.0, 1.0);
         for (name, x, y) in &self.plan.heads {
             self.pen.text(&(*name).into(), Face::Plain, area.x + x, area.y + y, SMALL, col(SOFT, told(fresh) * alpha), window, cx);
+        }
+        // They step back with everything else while something is picked out.
+        let aside = self.selected.is_some() || self.lit.is_some();
+        for card in &self.doors {
+            let r = match self.turn.as_ref().map(|t| (&t.how, t.start)) {
+                Some((How::Out(at), start)) => {
+                    let t = ease(self.now.saturating_duration_since(start).as_secs_f32() / MOTION.as_secs_f32());
+                    let whole = Rect { x: 0.0, y: 0.0, w: area.w, h: area.h };
+                    card.rect.carried(at, &whole.toward(at, t))
+                }
+                _ => card.rect,
+            };
+            self.paint_door(area, card, &r, fresh * alpha * if aside { BACK } else { 1.0 }, told(fresh) * alpha * if aside { BACK_INK } else { 1.0 }, window, cx);
         }
         let mut rung = None;
         for cell in &self.plan.cells {
@@ -269,7 +353,12 @@ impl MapView {
             ring(window, &Rect { x: area.x + r.x + 1.0, y: area.y + r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, radius, a);
         }
         if self.plan.cells.is_empty() && self.turn.is_none() {
-            self.pen.text(&"There is no Rust, Python, TypeScript or JavaScript here to map.".into(), Face::Plain, area.x + 24.0, area.y + 16.0, BODY, col(SOFT, alpha), window, cx);
+            let y = area.y + 16.0 + if self.doors.is_empty() { 0.0 } else { DOORS_H };
+            self.pen.text(&"There is no Rust, Python, TypeScript or JavaScript here to map.".into(), Face::Plain, area.x + 24.0, y, BODY, col(SOFT, alpha), window, cx);
+        }
+        if self.guide.tab == Tab::Map && !self.playing() {
+            let doors = self.doors.iter().map(|c| (Rect { x: area.x + c.rect.x, y: area.y + c.rect.y, ..c.rect }, Hot::Page(c.door.tab)));
+            self.hot.extend(doors);
         }
     }
 
@@ -549,6 +638,7 @@ impl MapView {
         let mut buttons: Vec<(&str, Hot)> = Vec::new();
         if !self.side_out() {
             buttons.push(("Ask", Hot::Show(Side::Ask)));
+            buttons.push(("Find", Hot::Find));
             let readable = |p: Part| !p.rest && self.scene.as_ref().is_some_and(|s| matches!(s.items[p.item].kind, Kind::File | Kind::Sym(_)));
             // Where Timeline stands on the map there is nothing to press here:
             // a button never turns into another under the pointer.
@@ -558,7 +648,10 @@ impl MapView {
             if self.playing() || self.selected.is_some_and(readable) {
                 buttons.push(("Code", Hot::Show(Side::Code)));
             }
-        } else if !self.playing() && !self.timeline.is_open() && (self.selected.is_none() || bar.w > 440.0) {
+        } else {
+            buttons.push(("Find", Hot::Find));
+        }
+        if self.side_out() && !self.playing() && !self.timeline.is_open() && (self.selected.is_none() || bar.w > 440.0) {
             buttons.push(("Timeline", Hot::Timeline));
         }
         if self.playing() {
@@ -579,7 +672,7 @@ impl MapView {
             }
         }
         if self.timeline.is_open() {
-            buttons.push(("Map", Hot::Timeline));
+            buttons.push(("Close", Hot::Timeline));
         }
         let pen = &self.pen;
         let mut right = bar.x + bar.w - 12.0;
@@ -600,9 +693,9 @@ impl MapView {
 
         let y = 11.0;
         let mut x = bar.x + 12.0;
-        let crumbs = if self.timeline.is_open() { vec![("Map".to_string(), Some(Part::default())), ("Timeline".to_string(), None)] } else { self.crumbs() };
+        let crumbs = if self.timeline.is_open() { vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default()))), ("Timeline".to_string(), None)] } else { self.crumbs() };
         let last = crumbs.len() - 1;
-        for (n, (name, part)) in crumbs.into_iter().enumerate() {
+        for (n, (name, hot)) in crumbs.into_iter().enumerate() {
             let face = if n == last && n > 0 { Face::Strong } else { Face::Plain };
             // A route is told from others by its end.
             let name = pen.fit_middle(&name, face, BODY, (right - x).max(0.0), window);
@@ -610,7 +703,8 @@ impl MapView {
             if x + wide > right + 1.0 {
                 break;
             }
-            let hot = part.filter(|_| n < last || self.timeline.is_open()).map(Hot::Look);
+            // The last is where the reader is, but for what the map is lit for.
+            let hot = hot.filter(|hot| n < last || self.timeline.is_open() || *hot == Hot::Back && self.guide.tab == Tab::Map);
             let over = hot.is_some() && self.hot_hover == hot;
             pen.text(&name, face, x, y, BODY, col(if n == last || over { TEXT } else { SOFT }, 1.0), window, cx);
             if let Some(hot) = hot {
@@ -626,14 +720,30 @@ impl MapView {
         }
         if self.playing() {
             let writes = self.way.as_ref().is_some_and(|w| w.writes);
-            if !self.flow_touch.is_empty() && right - x > 60.0 {
+            let ways = self.guide.flows.len();
+            if self.pointed.is_none() && ways > 1 && right - x > 120.0 {
+                // Where it leads, which is one of several: pressed, it lists them.
+                let count: SharedString = format!("{} of {ways}", self.guide.flow.unwrap_or(0) + 1).into();
+                let count_w = pen.width(&count, Face::Plain, SMALL, window);
+                let said = if self.flow_touch.is_empty() { "Path".into() } else { pen.fit(&format!("\u{2192} {}", self.flow_touch), Face::Plain, BODY, right - x - count_w - 60.0, window) };
+                let said_w = pen.width(&said, Face::Plain, BODY, window);
+                let r = Rect { x: x + 10.0, y: 7.0, w: 10.0 + said_w + 8.0 + count_w + 24.0, h: 26.0 };
+                raise(window, &r, if self.guide.ways_open || self.hot_hover == Some(Hot::Ways) { L4 } else { L3 }, 5.0, 1.0);
+                pen.text(&said, Face::Plain, r.x + 10.0, y, BODY, col(if writes { WRITES } else { TEXT }, 1.0), window, cx);
+                pen.text(&count, Face::Plain, r.x + 18.0 + said_w, y + 1.5, SMALL, col(SOFT, 1.0), window, cx);
+                let (mx, my) = (r.x + r.w - 13.0, r.y + 13.0);
+                surface::strokes(window, 1.2, &[&[(mx - 3.0, my - 1.5), (mx, my + 1.5), (mx + 3.0, my - 1.5)]], col(SOFT, 1.0));
+                self.hot.push((r, Hot::Ways));
+            } else if !self.flow_touch.is_empty() && right - x > 60.0 {
                 let said = pen.fit(&format!("\u{2192} {}", self.flow_touch), Face::Plain, BODY, right - x - 8.0, window);
                 pen.text(&said, Face::Plain, x + 8.0, y, BODY, col(if writes { WRITES } else { SOFT }, 1.0), window, cx);
             }
             return;
         }
         x += 14.0;
-        for (fact, writes) in self.facts() {
+        // What the index is doing, while it is doing something.
+        let state = Some(self.state_text()).filter(|s| s.1).map(|s| (s.0.to_string(), false));
+        for (fact, writes) in state.into_iter().chain(self.facts()) {
             let room = right - x;
             if room < 70.0 {
                 break;
@@ -883,7 +993,7 @@ impl Element for MapCanvas {
         // While one of the boxes to type in has the keyboard, typed text comes to it.
         let (input, focus) = {
             let view = self.view.read(cx);
-            let find = view.guide.finding.then(|| view.guide.find_rect(&view.rail_rect()));
+            let find = view.guide.finding.then(|| view.guide.find_rect(&view.whole));
             (find.or(view.chat.typing.then_some(view.chat.input_rect)), view.focus.clone())
         };
         if let Some(input) = input {

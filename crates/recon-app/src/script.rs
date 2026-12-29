@@ -8,8 +8,9 @@
 //! as text), `shot:<name>` (a PNG in `RECON_SHOTS`, in builds with the
 //! `shots` feature) and `quit`.
 //!
-//! For the sidebar: `tab:<entries|tables|changes>`, `entry:<name>` (click an
-//! entry point), `flow:<n>` (choose its nth path), `step:<n>`, `play` (play
+//! For the pages: `tab:<entries|tables|changes|map>`, `onpage` (light on the
+//! map what the page is about), `ways` (list the paths from where this one
+//! starts), `entry:<name>` (click an entry point), `flow:<n>` (choose its nth path), `step:<n>`, `play` (play
 //! or pause), `code` (open or close the code panel) and `closeflow`.
 //! `click:<x>,<y>`, `point:<x>,<y>`, `wheel:<x>,<y>,<dy>` and `key:<name>` go
 //! through the same handlers as the mouse and keyboard.
@@ -29,8 +30,8 @@
 //! the Settings panel sets, without writing the settings file, and
 //! `settings` puts the panel up or takes it down.
 //!
-//! `find:<text>` types into the sidebar's box (`key:enter` takes the first
-//! thing found, `key:escape` clears it) and `paths` lists the paths from the
+//! `find:<text>` puts up the box to find things in and types into it
+//! (`key:enter` takes the one marked, `key:escape` puts it away) and `paths` lists the paths from the
 //! function selected on the map.
 //!
 //! For the model's part of the panel: `suggest:start` and `suggest:domains`
@@ -51,8 +52,7 @@
 //! `affected:<n>` plays the way from the nth listed entry point that runs
 //! the change to the code that changed.
 //!
-//! For the tables: `table:<name>` lists in the sidebar what comes to one, or
-//! puts the list away, and `table:<n>` plays the way from the nth of them, or
+//! For the tables: `table:<name>` goes to the page of one, and `table:<n>` plays the way from the nth of them, or
 //! where nothing is known to reach it reads the nth function that touches it.
 //!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
@@ -161,9 +161,18 @@ impl Script {
                     view.act(Act::Tab(match arg {
                         "tables" => Tab::Tables,
                         "changes" => Tab::Changes,
+                        "map" => Tab::Map,
                         _ => Tab::Entries,
                     }));
                     self.wait_until = moved;
+                }
+                "onpage" => {
+                    view.on_map();
+                    self.wait_until = moved;
+                }
+                "ways" => {
+                    view.press_hot(Hot::Ways);
+                    self.wait_until = pause(200);
                 }
                 "entry" => match view.guide.find_entry(arg) {
                     Some(i) => {
