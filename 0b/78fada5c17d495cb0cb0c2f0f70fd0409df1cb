@@ -1,0 +1,46 @@
+crates/recon-core/src/about.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 77,276-282,331
+crates/recon-app/src/lanes.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 51,57-60,77
+crates/recon-app/src/scene.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 163-167
+crates/recon-app/src/treemap.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 12-20,64-69,71-72,129,132,146-147,151,185-186,190,196,213,296-310
+  s_56f6d0e466a12a::t_a149079e1c54a3 311-312
+crates/recon-app/src/entered.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 27,29,98-99
+crates/recon-app/src/drawer.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 526,538
+crates/recon-app/src/guide.rs
+  s_56f6d0e466a12a::t_ff122c9a91980c 1833
+  s_56f6d0e466a12a::t_50878ba0c58466 23,157-158,161,177-178,281-282,305,341-343,353,358,360-362,373,841-842,916-938,947-948,950,1043-1046,1130,1132-1133,1142-1145,1147,1159,1236-1243,1252,1255-1256,1266,1272-1276,1278,1280-1282,1527,1584-1585,1594-1596,1612-1616,1725-1731,1745,1779-1797,1874,1916,1919-1920
+  s_56f6d0e466a12a::t_35c9d7883339d5 1798
+crates/recon-app/src/way.rs
+  s_56f6d0e466a12a::t_50878ba0c58466 16,121
+crates/recon-app/src/view.rs
+  s_56f6d0e466a12a::t_7c5e2979b56a80 17,36-39,417,591-596,611,619-621,713-716,719-720,729,732-733,737-741,743-784,786,789,795,797
+  s_56f6d0e466a12a::t_72c3355a198325 717-718,796
+mvp-plan.md
+  s_56f6d0e466a12a::t_23071f2360380a 872-882
+crates/recon-app/src/timeline.rs
+  s_56f6d0e466a12a::t_7c5e2979b56a80 25,29,32,143-144,168,389,674-676,683-684,703-707,724-725
+crates/recon-app/src/canvas.rs
+  s_56f6d0e466a12a::t_c6b723d28fda21 2752
+  s_56f6d0e466a12a::t_7c5e2979b56a80 28,233-236,438-439,862,1173,1258-1259,1264,1288-1289,1296,1321-1323,1325-1326,1356,1384,2206,2525-2529,2575-2578,2644-2656,2711-2713,2870
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0b78fada5c17d495cb0cb0c2f0f70fd0409df1cb",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
