@@ -1,0 +1,36 @@
+crates/recon-core/src/query.rs
+  s_56f6d0e466a12a::t_abf7e34d95ab0e 590-603
+  s_56f6d0e466a12a::t_15e1de654b050a 513,515-516,523-539,541,543-544,552,561,566-580,583-589,604-625,627-638,645-646,653,670-671,675-678,680-681,684-686,862-867,920-924,962-964
+  s_56f6d0e466a12a::t_4be07cc5a1d566 581-582,626
+crates/recon-core/tests/tables.rs
+  s_56f6d0e466a12a::t_15e1de654b050a 365-443
+crates/recon-app/src/guide.rs
+  s_56f6d0e466a12a::t_abf7e34d95ab0e 4-5,13-14,32-37,86-95,121-123,195-205,235-263,409-439,445-474,476,478,480-527,575,774-781,790,792,876-883,1020-1028,1064-1070,1091-1092,1235-1251,1317-1325
+  s_56f6d0e466a12a::t_4be07cc5a1d566 475,477,479
+  s_56f6d0e466a12a::t_e477c63a5f6c43 440-444
+crates/recon-app/src/script.rs
+  s_56f6d0e466a12a::t_abf7e34d95ab0e 54-56,353-363
+  s_56f6d0e466a12a::t_81ec838a103415 364-366
+crates/recon-app/src/canvas.rs
+  s_56f6d0e466a12a::t_e477c63a5f6c43 1836-1841
+  s_56f6d0e466a12a::t_4be07cc5a1d566 168-169
+  s_56f6d0e466a12a::t_abf7e34d95ab0e 1728-1731,1772,1835,1842-1919,2142-2144,2612,2642,2894
+mvp-plan.md
+  s_56f6d0e466a12a::t_e477c63a5f6c43 787-800
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d91959625810554aecb72946fd8877bcbccb599f",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
