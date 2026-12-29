@@ -523,7 +523,7 @@ impl Drawer {
             });
             if shown.cut > 0 {
                 let y = code.y + self.rows.len() as f32 * LINE_H - scroll + 8.0;
-                pen.text(&format!("{} more lines", shown.cut).into(), Face::Plain, code.x + GUTTER, y, SMALL, col(SOFT, 1.0), window, cx);
+                pen.text(&format!("{} more {}", shown.cut, if shown.cut == 1 { "line" } else { "lines" }).into(), Face::Plain, code.x + GUTTER, y, SMALL, col(SOFT, 1.0), window, cx);
             }
             scrollbar(window, &code, tall, scroll);
         });
@@ -535,7 +535,7 @@ impl Drawer {
             rule(window, under.x, under.y, under.w, col(top_of(L2), 1.0));
             clipped(window, &under, |window| {
                 let step = &walk.steps[walk.at];
-                let head: SharedString = format!("Step {} of {}", walk.at + 1, walk.steps.len()).into();
+                let head: SharedString = format!("Part {} of {}", walk.at + 1, walk.steps.len()).into();
                 let w = pen.text(&head, Face::Strong, left, under.y + 14.0, BODY, col(TEXT, 1.0), window, cx);
                 let lines = if step.from == step.to { format!("line {}", step.from) } else { format!("lines {} to {}", step.from, step.to) };
                 pen.text(&lines.into(), Face::Plain, left + w + 8.0, under.y + 15.0, SMALL, col(SOFT, 1.0), window, cx);

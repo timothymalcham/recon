@@ -25,7 +25,7 @@ use crate::geom::{Rect, Tween};
 use crate::guide::{Act, Door, Guide, MAX_FLOWS, Tab, endings, sentence, touches};
 use crate::pen::Pen;
 use crate::saved::{self, Saved};
-use crate::scene::{Kind, Near, Part, Scene, View, commas, compact};
+use crate::scene::{Kind, Near, Part, Scene, View, commas, compact, lines};
 use crate::script::{After, Script};
 use crate::settings::Choice;
 use crate::timeline::{Found, Hit as TimeHit, Phase, Step, Timeline};
@@ -230,6 +230,10 @@ pub struct MapView {
     /// Where the path starts and what it reaches.
     pub(crate) flow_title: SharedString,
     pub(crate) flow_touch: SharedString,
+    /// The code came out by itself beside a short path, and goes when the
+    /// path does; and whether somebody has put it away when it did.
+    code_lent: bool,
+    code_unwanted: bool,
     /// Places an answer pointed at, or a way to a table or a change, shown as
     /// a path in place of one from an entry point.
     pub(crate) pointed: Option<query::Flow>,
@@ -431,6 +435,8 @@ impl MapView {
             way: None,
             flow_title: "".into(),
             flow_touch: "".into(),
+            code_lent: false,
+            code_unwanted: false,
             pointed: None,
             pointed_ran: None,
             flow_id: String::new(),
@@ -853,6 +859,7 @@ impl MapView {
 
     pub fn close_side(&mut self) {
         self.chat.typing = false;
+        self.code_unwanted |= std::mem::take(&mut self.code_lent) && self.side == Side::Code;
         if self.side_out() {
             self.side_open.retarget(0.0, crate::geom::moving(MOTION), Instant::now());
             self.keep_step_in_view();
@@ -1163,6 +1170,7 @@ impl MapView {
                     add(&mut self.page_lit, block.part, *first);
                 }
             }
+            self.guide.set_marked(!self.page_lit.is_empty());
             return;
         }
         let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
@@ -1247,12 +1255,13 @@ impl MapView {
 
     // ---- what the bar over the map says --------------------------------------------
 
-    /// Where the reader is, from the whole map down: each with what goes back to it, or none.
+    /// Where the reader is, from the whole map down: each with what goes back
+    /// to it, or none. What is picked is not a place: it is said at the foot.
     pub(crate) fn crumbs(&self) -> Vec<(String, Option<Hot>)> {
         let mut out = vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default())))];
         let Some(scene) = &self.scene else { return out };
         let table = self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| (t.name.clone(), Some(Hot::Back)));
-        let whole = self.looking == Part::default() && self.selected.is_none();
+        let whole = self.looking == Part::default();
         let page = Some(self.guide.tab).filter(|t| *t != Tab::Map).or(self.marking.filter(|_| whole && !self.playing()));
         if let Some(page) = page {
             out.push((self.guide.name_of(page).to_string(), Some(Hot::Page(page))));
@@ -1276,17 +1285,15 @@ impl MapView {
         chain.reverse();
         // A long way down, the middle is left out.
         if chain.len() > 4 {
-            chain.splice(1..chain.len() - 2, [("\u{2026}".to_string(), None)]);
+            let hidden = chain[chain.len() - 3].1;
+            chain.splice(1..chain.len() - 2, [("\u{2026}".to_string(), hidden)]);
         }
         out.extend(chain);
         if self.looking.rest {
             let name = scene.view(Part::of(self.looking.item)).block(Part::rest(self.looking.item)).map(|b| b.name.clone());
             out.push((name.unwrap_or_else(|| "smaller parts".into()), None));
         }
-        if let Some(part) = self.selected {
-            let name = if part.rest { self.shown.block(part).map(|b| b.name.clone()).unwrap_or_else(|| "the rest".into()) } else { scene.items[part.item].title.clone() };
-            out.push((name, None));
-        } else if let Some((lit, _)) = &self.lit {
+        if let Some((lit, _)) = &self.lit {
             let name = match lit {
                 Lit::Domain => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| (d.name.clone(), None)),
                 Lit::Table => table,
@@ -1311,12 +1318,12 @@ impl MapView {
         if let Some(part) = self.selected.filter(|p| !p.rest) {
             let it = &scene.items[part.item];
             let mut out = vec![(
-                match it.kind {
-                    Kind::Sym(kind) => format!("{} on line {}, {} lines", sentence(kind.label()), it.line, commas(it.loc)),
-                    Kind::File => format!("{} lines", commas(it.loc)),
+                format!("{}, ", it.title) + &match it.kind {
+                    Kind::Sym(kind) => format!("{} on line {}, {}", kind.label(), it.line, lines(commas(it.loc))),
+                    Kind::File => lines(commas(it.loc)),
                     // As the map has it, without test code, unless that is all there is.
-                    _ if it.code > 0 => format!("{}, {} lines", count((it.files - it.test_files.min(it.files)) as usize, "file", "files"), compact(it.code)),
-                    _ => format!("{}, {} lines", count(it.files as usize, "file", "files"), compact(it.loc)),
+                    _ if it.code > 0 => format!("{}, {}", count((it.files - it.test_files.min(it.files)) as usize, "file", "files"), lines(compact(it.code))),
+                    _ => format!("{}, {}", count(it.files as usize, "file", "files"), lines(compact(it.loc))),
                 },
                 false,
             )];
@@ -1346,7 +1353,7 @@ impl MapView {
         if let Some(part) = self.selected.or(self.hover) {
             let size = self.plan.cell(part).map(|c| c.size).unwrap_or(0);
             let name = if part.rest { self.shown.block(part).map(|b| b.name.clone()).unwrap_or_else(|| "The rest".into()) } else { scene.items[part.item].title.clone() };
-            let mut out = vec![(format!("{name}, {} lines", commas(size)), false)];
+            let mut out = vec![(format!("{name}, {}", lines(commas(size))), false)];
             out.extend(self.noted(part).map(|said| (said, false)));
             return out;
         }
@@ -1374,7 +1381,7 @@ impl MapView {
                 match self.looking.rest.then(|| scene.view(Part::of(self.looking.item)).block(self.looking).map(|b| b.count)).flatten() {
                     Some(all) if all > shown => vec![(format!("The {shown} largest, by lines of code"), false)],
                     _ if self.looking == Part::default() => {
-                        vec![(format!("{} files, {} lines", compact(self.totals.0 as u64), compact(self.totals.1)), false), (format!("Sized by lines of code{without}"), false)]
+                        vec![(format!("{} {}, {}", compact(self.totals.0 as u64), if self.totals.0 == 1 { "file" } else { "files" }, lines(compact(self.totals.1))), false), (format!("Sized by lines of code{without}"), false)]
                     }
                     _ => vec![(format!("Sized by lines of code{without}"), false)],
                 }
@@ -2196,6 +2203,7 @@ impl MapView {
         self.flow_touch = touch.into();
         self.flow_id.clear();
         self.lay_way(0, false);
+        self.lend_code();
     }
 
     // ---- what changed ---------------------------------------------------------------
@@ -2514,7 +2522,11 @@ impl MapView {
                 Found::History(Ok(history)) => {
                     self.timeline.history = Some(Arc::new(history));
                     self.timeline.phase = Phase::Rest;
-                    self.write_timeline();
+                    // The model is asked only by somebody who has been told
+                    // that it will be.
+                    if std::mem::take(&mut self.timeline.wanted) || self.timeline.again {
+                        self.write_timeline();
+                    }
                 }
             }
         }
@@ -2560,7 +2572,10 @@ impl MapView {
         self.now = Instant::now();
         match hit {
             TimeHit::Go => match self.timeline.phase.clone() {
-                Phase::Long => self.read_history(),
+                Phase::Long => {
+                    self.timeline.wanted = true;
+                    self.read_history();
+                }
                 Phase::Rest if self.timeline.history.is_some() => self.write_timeline(),
                 // Trying again does the step that failed, if what came before it still stands.
                 Phase::Failed(_) => match self.timeline.failed_at {
@@ -2626,6 +2641,19 @@ impl MapView {
     pub fn start_flow(&mut self, flow: usize) {
         if flow < self.guide.flows.len() {
             self.begin_flow(flow, 0, self.playing());
+            self.lend_code();
+        }
+    }
+
+    /// A path of a step or two is little to look at, so its code comes out
+    /// beside it, unless there is something there already, there is no room,
+    /// or it has been put away before.
+    fn lend_code(&mut self) {
+        const SHORT: usize = 2;
+        const ROOM: f32 = 1000.0;
+        if self.playing() && !self.side_out() && !self.code_unwanted && self.whole.w >= ROOM && self.way.as_ref().is_some_and(|w| w.cards.len() <= SHORT) {
+            self.show_code();
+            self.code_lent = self.code_open();
         }
     }
 
@@ -2680,6 +2708,9 @@ impl MapView {
         self.pointed_ran = None;
         self.guide.ways_open = false;
         self.guide.set_flow(None);
+        if std::mem::take(&mut self.code_lent) && self.code_open() {
+            self.close_side();
+        }
     }
 
     /// Moves the path to one of its steps.
@@ -2718,7 +2749,7 @@ impl MapView {
             "left" | "up" => self.press_hot(Hot::Prev),
             "space" => self.toggle_play(),
             "enter" => self.toggle_code(),
-            "escape" if self.side_out() => self.close_side(),
+            "escape" if self.side_out() && !(self.code_lent && self.code_open()) => self.close_side(),
             "escape" => self.close_flow(),
             _ => return false,
         }
@@ -2836,8 +2867,7 @@ impl MapView {
         match self.read_source(file, sym) {
             Some(src) => {
                 let note = match (note.is_empty(), src.lines.len()) {
-                    (true, 1) => "1 line".to_string(),
-                    (true, n) => format!("{n} lines"),
+                    (true, n) => lines(n.to_string()),
                     _ => note,
                 };
                 Shown {

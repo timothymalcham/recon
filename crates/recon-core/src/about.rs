@@ -74,7 +74,7 @@ fn comment(name: &str, text: &str) -> Option<String> {
                 let of_file = marked || next.is_empty() || ["import ", "import{", "export * ", "'use ", "\"use "].iter().any(|s| next.starts_with(s));
                 // A blank line after a comment parts it from the code; one
                 // straight over a function is that function's.
-                if of_file && let Some(found) = paragraphs(&said).find_map(|p| sentence(&p)) {
+                if of_file && let Some(found) = paragraphs(&said).find_map(|p| sentence(&p)).filter(|s| marked || !aside(s)) {
                     return Some(found);
                 }
                 if !block && !of_file || after.len() == rest.len() {
@@ -273,6 +273,13 @@ fn sentence(text: &str) -> Option<String> {
     chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
 }
 
+/// What somebody left for whoever changes the file next, which says how it is
+/// done and not what it is.
+fn aside(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    ["we ", "we're ", "i ", "i'm ", "note ", "note:", "nb ", "this is needed", "needed ", "hack", "don't ", "do not "].iter().any(|s| lower.starts_with(s)) || ["importing", "imported"].iter().any(|w| lower.contains(w))
+}
+
 /// Code that has been commented out.
 fn looks_like_code(said: &str) -> bool {
     said.ends_with([';', '{', '}']) || ["import ", "const ", "export ", "let ", "return ", "console."].iter().any(|s| said.starts_with(s)) && said.contains(['=', '{', '('])
@@ -321,6 +328,7 @@ mod tests {
             ("a.js", "// eslint-disable-next-line no-console\nimport a;\n", None),
             ("a.tsx", "\"use client\";\n\n// Shows who is coming to the meeting\n\nimport a;\n", Some("Shows who is coming to the meeting")),
             ("a.ts", "// const old = 1;\n\nimport a;\n", None),
+            ("a.tsx", "// We do not need to import motion here as it is lazy loaded.\n\nimport a;\n", None),
         ] {
             assert_eq!(comment(name, text).as_deref(), said, "{name}: {text}");
         }

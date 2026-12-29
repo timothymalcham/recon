@@ -20,7 +20,7 @@ use crate::changed::{Loaded, Since};
 use crate::entered::{Entered, Key};
 use crate::geom::Rect;
 use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{clipped, cross, dot, raise, ring, round, rule, scrollbar, shadow, strokes};
+use crate::surface::{BUTTON_H, button, clipped, cross, dot, raise, ring, round, scrollbar, shadow, strokes};
 use crate::theme::*;
 
 /// A page's cards are at least this wide, and lie as the blocks of the map do.
@@ -154,10 +154,11 @@ enum Look {
     Ways { indent: f32 },
     /// Another path from the chosen entry point.
     Way { chosen: bool, writes: bool, indent: f32 },
-    Table,
+    /// A database table, with the numbers beside it this far in.
+    Table { at: f32 },
     /// Running text, small or not.
     Text { small: bool, indent: f32 },
-    Link,
+    Button,
     File { open: bool },
     Sym,
 }
@@ -173,8 +174,8 @@ struct Row {
     second: SharedString,
     third: SharedString,
     /// What is said after the name of an entry point: how far in, what it
-    /// reaches, whether that is a write, and what is written of it.
-    said: Option<(f32, SharedString, bool, SharedString)>,
+    /// reaches, how much of that is what it writes, and what is written of it.
+    said: Option<(f32, SharedString, usize, SharedString)>,
 }
 
 /// Rows with where each goes, and how far down them the reader is.
@@ -277,6 +278,8 @@ pub struct Guide {
     pub changed: Option<Arc<Loaded>>,
     /// The changed file whose functions are listed, by its path.
     pub changed_open: Option<String>,
+    /// Something of what the page is about is on the map.
+    marked: bool,
     /// What the model said the change comes to.
     pub told: Option<String>,
     asking_told: bool,
@@ -299,7 +302,7 @@ fn end_said(kind: Boundary, lib: &str) -> String {
     match kind {
         Boundary::Database => format!("uses a database ({lib})"),
         Boundary::Network => format!("calls the network ({lib})"),
-        Boundary::Filesystem => format!("uses files ({lib})"),
+        Boundary::Filesystem => format!("uses files on disk ({lib})"),
         Boundary::Queue => format!("uses a queue ({lib})"),
         Boundary::Process => format!("runs another program ({lib})"),
         Boundary::Response => "sends the reply".to_string(),
@@ -335,8 +338,9 @@ pub fn endings(flow: &Flow) -> Vec<(String, bool)> {
 }
 
 /// What all the paths from one start come to, in a line: the tables written,
-/// those read, and what else there is. And whether it writes to a table.
-pub fn ends_said(flows: &[Flow]) -> (String, bool) {
+/// those read, and what else there is. And how much of that, from its start,
+/// is of the tables written.
+pub fn ends_said(flows: &[Flow]) -> (String, usize) {
     const EACH: usize = 2;
     let mut tables: Vec<(&str, u8)> = Vec::new();
     for t in flows.iter().flat_map(|f| &f.tables) {
@@ -346,13 +350,16 @@ pub fn ends_said(flows: &[Flow]) -> (String, bool) {
         }
     }
     let mut parts = Vec::new();
-    let writes = tables.iter().any(|t| t.1 & WRITES != 0);
+    let mut wrote = 0;
     for (verb, of) in [("writes", WRITES), ("reads", READS), ("uses", 0)] {
         // One that is written is most often read first, which goes without saying.
         let these: Vec<&str> = tables.iter().filter(|t| if of == WRITES { t.1 & WRITES != 0 } else { t.1 == of }).map(|t| t.0).collect();
         if !these.is_empty() {
-            let more = if these.len() > EACH { format!(" and {} more", these.len() - EACH) } else { String::new() };
+            let more = if these.len() > EACH { format!(" and {} more {}", these.len() - EACH, if these.len() - EACH == 1 { "table" } else { "tables" }) } else { String::new() };
             parts.push(format!("{verb} {}{more}", these[..these.len().min(EACH)].join(", ")));
+            if of == WRITES {
+                wrote = parts[0].len();
+            }
         }
     }
     let mut kinds: Vec<Boundary> = flows.iter().flat_map(|f| &f.boundaries).map(|b| b.0).filter(|k| *k != Boundary::Response).collect();
@@ -363,7 +370,7 @@ pub fn ends_said(flows: &[Flow]) -> (String, bool) {
         let said = end_said(kind, "");
         parts.push(said.trim_end_matches(" ()").to_string());
     }
-    (sentence(&parts.join(", ")), writes)
+    (sentence(&parts.join(", ")), wrote)
 }
 
 /// What a flow reaches, in a few words that follow an arrow: "writes
@@ -831,7 +838,8 @@ impl Guide {
             let e = &self.entries[i];
             let mut out = vec![(e.name.clone(), false)];
             if let Some(known) = self.known(e) {
-                out.extend([(known.touch.clone(), known.writes), (known.does.clone(), false)].into_iter().filter(|s| !s.0.is_empty()));
+                let (wrote, rest) = known.touch.split_at(known.wrote);
+                out.extend([(wrote.to_string(), true), (sentence(rest.trim_start_matches(", ")), false), (known.does.clone(), false)].into_iter().filter(|s| !s.0.is_empty()));
             }
             out.push((format!("{}:{}", e.path, e.line), false));
             return out;
@@ -905,6 +913,29 @@ impl Guide {
         if all / cols as f32 <= h * SCREENS && own + SAID_W * 0.6 <= room { (cols, own) } else { (fit((longest + RIGHT).max(COLUMN)), 0.0) }
     }
 
+    /// How many cards are on the page of one table or of what has changed. No
+    /// more columns than that, or part of the window is left empty.
+    fn cards(&self) -> usize {
+        let kinds = |of: &[bool]| usize::from(of.contains(&true)) + usize::from(of.contains(&false));
+        let (rows, cards) = if self.tab == Tab::Tables {
+            let writes: Vec<bool> = if self.reach.ways.is_empty() { self.reach.touchers.iter().map(|t| t.access & WRITES != 0).collect() } else { self.reach.ways.iter().map(|w| w.access & WRITES != 0).collect() };
+            (writes.len(), 1 + kinds(&writes))
+        } else {
+            let Some(loaded) = self.changed.as_ref().filter(|c| !c.changes.files.is_empty()) else { return 1 };
+            (loaded.changes.files.len().max(loaded.ran.len()), 2 + usize::from(self.marked) + usize::from(!loaded.ran.is_empty()))
+        };
+        // A long one is as wide as several.
+        if rows > LARGE { usize::MAX } else { cards }
+    }
+
+    /// Whether the map, drawn small, has anything on it to show.
+    pub fn set_marked(&mut self, marked: bool) {
+        if self.marked != marked {
+            self.marked = marked;
+            self.page.stale = true;
+        }
+    }
+
     /// Lays the page out in columns across `width`, in a window `h` tall.
     fn build(&self, pen: &Pen, width: f32, h: f32, window: &mut Window) -> Sheet {
         let room = width - SIDE * 2.0 + GAP;
@@ -913,16 +944,12 @@ impl Guide {
             Tab::Tables if self.table.is_none() => {
                 let name_w = self.tables.iter().map(|t| pen.width(&t.name.clone().into(), Face::Plain, BODY, window)).fold(0.0, f32::max).min(LONGEST);
                 let own = (LEFT + name_w + 24.0 + READ_W + WRITE_W + RIGHT).max(COLUMN);
-                (((room / (own + GAP)) as usize).clamp(1, self.tables.len().div_ceil(12).max(1)), 0.0)
+                // A number far from the name it is about is read against another.
+                (((room / (own + GAP)) as usize).clamp(1, self.tables.len().div_ceil(5).max(1)), LEFT + name_w + 24.0)
             }
-            _ => (((room / (WIDE + GAP)) as usize).max(1), 0.0),
+            _ => (((room / (WIDE + GAP)) as usize).clamp(1, self.cards()), 0.0),
         };
         let each = (room / cols as f32 - GAP).floor();
-        // A number far from the name it is about is read against another.
-        let each = match self.tab {
-            Tab::Tables if self.table.is_none() => each.min(480.0),
-            _ => each,
-        };
         let mut list = List::new(pen, each, cols);
         list.at = at;
         match self.tab {
@@ -1013,7 +1040,10 @@ impl Guide {
         // A word or two of a sentence says nothing.
         let does: SharedString = if left < 90.0 { "".into() } else { list.pen.fit(does, Face::Plain, SMALL, left, window) };
         if let Some(row) = list.rows.last_mut() {
-            row.said = Some((at, touch, known.is_some_and(|k| k.writes), does));
+            let wrote = known.map_or(0, |k| k.wrote);
+            // Cut short of that, all there is left of it is what it writes.
+            let wrote = if touch.is_char_boundary(wrote) { wrote } else { touch.len() };
+            row.said = Some((at, touch, wrote, does));
         }
     }
 
@@ -1097,9 +1127,10 @@ impl Guide {
 
     fn table_row(&self, t: usize, list: &mut List, window: &mut Window) {
         let table = &self.tables[t];
+        let at = if list.at > 0.0 { list.at } else { list.width - RIGHT - READ_W - WRITE_W };
         let count = |n: usize, verb: &str| -> SharedString { if n == 0 { "".into() } else { format!("{n} {verb}").into() } };
-        let name = list.pen.fit(&table.name, Face::Plain, BODY, list.width - LEFT - RIGHT - READ_W - WRITE_W - 12.0, window);
-        list.push(ROW, Some(Act::Table(t)), Look::Table, name, count(table.readers, "read"), count(table.writers, "write"));
+        let name = list.pen.fit(&table.name, Face::Plain, BODY, at - LEFT - 12.0, window);
+        list.push(ROW, Some(Act::Table(t)), Look::Table { at }, name, count(table.readers, "read"), count(table.writers, "write"));
     }
 
     fn list_tables(&self, list: &mut List, window: &mut Window) {
@@ -1108,15 +1139,12 @@ impl Guide {
             list.text("The code in this folder names no database table.", false, window);
             return list.end();
         }
-        // A card to each column, read down one and then the next.
-        let each = self.tables.len().div_ceil(list.cols).max(12);
-        for from in (0..self.tables.len()).step_by(each) {
-            list.begin("", 0, window);
-            for t in from..(from + each).min(self.tables.len()) {
-                self.table_row(t, list, window);
-            }
-            list.end();
+        // Read down one column and then the next.
+        list.begin("Most used first", self.tables.len(), window);
+        for t in 0..self.tables.len() {
+            self.table_row(t, list, window);
         }
+        list.end_over(list.cols);
     }
 
     /// Where in the code what the page is about is, on a card of its own.
@@ -1128,8 +1156,7 @@ impl Guide {
             list.text(said, true, window);
             list.y -= 4.0;
         }
-        list.push(ROW, Some(Act::OnMap), Look::Link, "Show on the map".into(), "".into(), "".into());
-        list.y += 2.0;
+        list.buttons(&[("Show on the map", Act::OnMap)], window);
         list.end();
     }
 
@@ -1206,8 +1233,14 @@ impl Guide {
             return list.end();
         };
         let changes = &loaded.changes;
-        let other = loaded.choices.len() > 1;
-        let switch: SharedString = if other { "Switch" } else { "" }.into();
+        // The next thing there is to compare with, by its name.
+        let at = loaded.choices.iter().position(|c| *c == loaded.since).unwrap_or(0);
+        let other = loaded.choices.get((at + 1) % loaded.choices.len().max(1)).filter(|c| **c != loaded.since).map(|c| match c {
+            Since::Visit => "Compare with your last visit",
+            Since::Commit => "Compare with the last commit",
+            Since::Branch => "Compare with where the branch began",
+        });
+        let mut buttons: Vec<(&str, Act)> = other.map(|label| (label, Act::Since)).into_iter().collect();
         let room = list.width - LEFT - RIGHT;
         if changes.files.is_empty() {
             let said = match loaded.since {
@@ -1216,13 +1249,11 @@ impl Guide {
                 Since::Branch => "Nothing has changed since this branch began.",
             };
             list.text(said, false, window);
-            if other {
-                list.push(ROW, Some(Act::Since), Look::Link, "Compare with something else".into(), "".into(), "".into());
-            }
+            list.buttons(&buttons, window);
             return list.end();
         }
-        let against = list.pen.fit(&loaded.said, Face::Plain, BODY, room - 46.0, window);
-        list.push(30.0, other.then_some(Act::Since), Look::Link, against, switch, "".into());
+        list.text(&loaded.said, false, window);
+        list.y -= 6.0;
         let files = if changes.files.len() == 1 { "1 file".to_string() } else { format!("{} files", changes.files.len()) };
         list.text(&format!("{files}. {}.", loaded.summary().trim_end_matches('.')), true, window);
         match &self.told {
@@ -1232,16 +1263,23 @@ impl Guide {
                 list.text(told, false, window);
                 list.text("The model's reading of what is listed here.", true, window);
             }
-            None => list.push(ROW, Some(Act::TellChanges), Look::Link, "Say what this comes to".into(), "".into(), "".into()),
+            None => {}
         }
         if loaded.ran.is_empty() && !changes.entries.is_empty() && changes.files.iter().any(|f| f.syms.iter().any(|s| s.sym.is_some())) {
             list.text("No route or program is known to run it.", true, window);
         }
         if loaded.since == Since::Visit {
-            list.push(ROW, Some(Act::Seen), Look::Link, "Mark all of it as seen".into(), "".into(), "".into());
+            buttons.insert(0, ("Mark all as seen", Act::Seen));
         }
+        // Last: it is the one that uses tokens.
+        if self.told.is_none() && !self.asking_told {
+            buttons.push(("Say what this comes to", Act::TellChanges));
+        }
+        list.buttons(&buttons, window);
         list.end();
-        self.map_card(changes.files.len(), "", list, window);
+        if self.marked {
+            self.map_card(changes.files.len(), "", list, window);
+        }
         // Where it is run from: the routes and programs that reach it.
         if !loaded.ran.is_empty() {
             list.begin("Run the change", loaded.ran.len(), window);
@@ -1486,7 +1524,7 @@ impl Guide {
         let (one, two) = if high { (L3, L4) } else { (L2, L3) };
         if chosen {
             raise(window, &plate, two, 4.0, alpha);
-        } else if over && !matches!(row.look, Look::Link | Look::Map) {
+        } else if over && !matches!(row.look, Look::Button | Look::Map) {
             raise(window, &plate, one, 4.0, alpha);
         }
         // The line of text of a row, centred in its height.
@@ -1543,7 +1581,8 @@ impl Guide {
                     dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                 }
             }
-            Look::Table => {
+            Look::Table { at } => {
+                let right = x + at + READ_W + WRITE_W;
                 pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
                 pen.text_to(&row.second, Face::Plain, right - WRITE_W, sy, SMALL, soft, window, cx);
                 pen.text_to(&row.third, Face::Plain, right, sy, SMALL, col(crate::theme::WRITES, alpha), window, cx);
@@ -1552,18 +1591,9 @@ impl Guide {
                 let (size, ink) = if little { (SMALL, soft) } else { (BODY, text) };
                 pen.text(&row.first, Face::Plain, x + indent, y, size, ink, window, cx);
             }
-            Look::Link => {
-                // What there is to press is underlined: the word at the end if there is one.
-                let w = pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
-                let line = if over { text } else { col(crate::theme::WIRE, alpha) };
-                if row.act.is_none() {
-                    pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
-                } else if row.second.is_empty() {
-                    rule(window, x + LEFT, ty + BODY.line - 1.0, w, line);
-                } else {
-                    let w = pen.text_to(&row.second, Face::Plain, right, sy, SMALL, if over { text } else { soft }, window, cx);
-                    rule(window, right - w, sy + SMALL.line - 1.0, w, line);
-                }
+            Look::Button => {
+                button(window, at, over, alpha);
+                pen.text(&row.first, Face::Plain, x + 12.0, y + 6.0, BODY, text, window, cx);
             }
             Look::File { open } => {
                 pen.text(&row.first, if open { Face::Strong } else { Face::Plain }, x + LEFT, ty, BODY, if row.act.is_some() { text } else { soft }, window, cx);
@@ -1579,8 +1609,11 @@ impl Guide {
     /// What an entry point reaches and does, in the column after its name.
     #[allow(clippy::too_many_arguments)]
     fn paint_said(&self, pen: &Pen, row: &Row, x: f32, y: f32, alpha: f32, window: &mut Window, cx: &mut App) {
-        let Some((at, touch, writes, does)) = &row.said else { return };
-        let w = pen.text(touch, Face::Plain, x + at, y, SMALL, col(if *writes { crate::theme::WRITES } else { TEXT }, alpha), window, cx);
+        let Some((at, touch, wrote, does)) = &row.said else { return };
+        // Only what is written has the colour of a write.
+        let (wrote, rest): (SharedString, SharedString) = (touch[..*wrote].to_string().into(), touch[*wrote..].to_string().into());
+        let w = pen.text(&wrote, Face::Plain, x + at, y, SMALL, col(crate::theme::WRITES, alpha), window, cx);
+        let w = w + pen.text(&rest, Face::Plain, x + at + w, y, SMALL, col(TEXT, alpha), window, cx);
         pen.text(does, Face::Plain, x + at + if w > 0.0 { w + 16.0 } else { 0.0 }, y, SMALL, col(SOFT, alpha), window, cx);
     }
 
@@ -1689,10 +1722,16 @@ impl<'a> List<'a> {
     /// Ends the card. One with a great deal on it is as wide as several, and
     /// is read down one column and then the next.
     fn end(&mut self) {
+        let named = usize::from(self.rows.get(self.from).is_some_and(|r| r.look == Look::Title));
+        let top = self.rows.get(self.from + named).map_or(self.y, |r| r.y);
+        self.end_over((((self.y - top) / (LARGE as f32 * ROW)).ceil() as usize).clamp(1, self.cols));
+    }
+
+    /// Ends the card, as wide as so many columns.
+    fn end_over(&mut self, span: usize) {
         let (from, to) = (self.from, self.rows.len());
         let named = usize::from(self.rows.get(from).is_some_and(|r| r.look == Look::Title));
         let top = self.rows.get(from + named).map_or(self.y, |r| r.y);
-        let span = (((self.y - top) / (LARGE as f32 * ROW)).ceil() as usize).clamp(1, self.cols);
         let each = (self.y - top) / span as f32;
         let (mut col, mut start, mut low) = (0, top, top);
         for row in &mut self.rows[from + named..to] {
@@ -1703,7 +1742,7 @@ impl<'a> List<'a> {
                 start = row.y;
             }
             row.y += top - start;
-            row.x = col as f32 * (self.width + GAP);
+            row.x += col as f32 * (self.width + GAP);
             low = low.max(row.y + row.h);
         }
         self.cards.push(Card { rows: from..to, h: low.max(if span == 1 { self.y } else { 0.0 }) + PAD, span });
@@ -1735,6 +1774,26 @@ impl<'a> List<'a> {
     fn push(&mut self, h: f32, act: Option<Act>, look: Look, first: SharedString, second: SharedString, third: SharedString) {
         self.rows.push(Row { x: 0.0, y: self.y, w: self.width, h, act, look, first, second, third, said: None });
         self.y += h;
+    }
+
+    /// Things to press, side by side as long as there is room.
+    fn buttons(&mut self, all: &[(&str, Act)], window: &mut Window) {
+        if all.is_empty() {
+            return;
+        }
+        self.y += 6.0;
+        let mut x = LEFT;
+        for &(label, act) in all {
+            let label: SharedString = label.to_string().into();
+            let w = self.pen.width(&label, Face::Plain, BODY, window) + 24.0;
+            if x > LEFT && x + w > self.width - RIGHT {
+                x = LEFT;
+                self.y += BUTTON_H + 8.0;
+            }
+            self.rows.push(Row { x, y: self.y, w, h: BUTTON_H, act: Some(act), look: Look::Button, first: label, second: "".into(), third: "".into(), said: None });
+            x += w + 8.0;
+        }
+        self.y += BUTTON_H + 6.0;
     }
 
     fn label(&mut self, name: &str, count: usize) {
@@ -1771,7 +1830,7 @@ mod tests {
         for rows in [10, LARGE + 10, 2, 5] {
             (list.from, list.y) = (list.rows.len(), PAD);
             for _ in 0..rows {
-                list.push(ROW, None, Look::Table, "".into(), "".into(), "".into());
+                list.push(ROW, None, Look::Table { at: 0.0 }, "".into(), "".into(), "".into());
             }
             list.end();
         }
@@ -1812,7 +1871,7 @@ mod tests {
         ];
         let kept: Vec<String> = varied(found, 4).iter().map(|f| touches(f).0).collect();
         // One of each, then a second for files; in the order the index ranked them.
-        assert_eq!(kept, vec!["uses files (std::fs)", "uses files (std::fs)", "calls the network (reqwest)", "runs another program (std::process::Command)"]);
+        assert_eq!(kept, vec!["uses files on disk (std::fs)", "uses files on disk (std::fs)", "calls the network (reqwest)", "runs another program (std::process::Command)"]);
     }
 
     #[test]
@@ -1854,11 +1913,11 @@ mod tests {
         let mut f = flow(Boundary::Database, "sqlite3");
         f.boundaries.push((Boundary::Filesystem, "std::fs".into(), 2));
         f.tables = vec![table("master", READS), table("meta", READS | WRITES)];
-        assert_eq!(endings(&f), [("Reads and writes meta".to_string(), true), ("Reads master".to_string(), false), ("Uses files (std::fs)".to_string(), false)]);
+        assert_eq!(endings(&f), [("Reads and writes meta".to_string(), true), ("Reads master".to_string(), false), ("Uses files on disk (std::fs)".to_string(), false)]);
         f.tables.extend([table("a", READS), table("b", READS), table("c", READS)]);
         assert_eq!(endings(&f)[3], ("And 2 more tables".to_string(), false));
-        assert_eq!(ends_said(&[f]), ("Writes meta, reads master, a and 2 more, uses files".to_string(), true));
-        assert_eq!(ends_said(&[flow(Boundary::Response, "")]), (String::new(), false));
+        assert_eq!(ends_said(&[f]), ("Writes meta, reads master, a and 2 more tables, uses files on disk".to_string(), "Writes meta".len()));
+        assert_eq!(ends_said(&[flow(Boundary::Response, "")]), (String::new(), 0));
     }
 
     #[test]

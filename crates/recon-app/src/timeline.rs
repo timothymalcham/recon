@@ -22,16 +22,14 @@ use crate::geom::{Rect, Tween};
 use crate::notes::Kept;
 use crate::pen::{BODY, Face, Pen, SMALL, Size, TITLE};
 use crate::scene::compact;
-use crate::surface::{clipped, dot, fill, raise, round, rule, scrollbar};
+use crate::surface::{BUTTON_H, button, clipped, dot, fill, raise, round, rule, scrollbar};
 use crate::theme::*;
 
 const FADE: Duration = Duration::from_millis(220);
-const SIDE: f32 = 24.0;
-/// How wide the text runs at most, however wide the window is.
-const WIDE: f32 = 860.0;
+const SIDE: f32 = 16.0;
 /// Where a milestone's text starts, right of its date and the line they hang on.
 const INSET: f32 = 112.0;
-const FOOT: f32 = 40.0;
+const FOOT: f32 = 48.0;
 /// The height of a line of text that runs on, and of a chip with the space under it.
 const LINE: f32 = 19.0;
 const CHIP: f32 = 26.0;
@@ -142,6 +140,8 @@ pub struct Timeline {
     pub newer: Option<u64>,
     /// It was asked to be written again: what is kept does not stand in the way.
     pub again: bool,
+    /// The model is to write once the history has been read.
+    pub wanted: bool,
     job: Option<Job>,
     scroll: f32,
     height: f32,
@@ -165,6 +165,7 @@ impl Default for Timeline {
             kept: None,
             newer: None,
             again: false,
+            wanted: false,
             job: None,
             scroll: 0.0,
             height: 0.0,
@@ -385,7 +386,7 @@ impl Timeline {
         clipped(window, r, |window| {
             fill(window, r, col(L0, a));
             let x0 = r.x + SIDE;
-            let cw = (r.w - SIDE * 2.0).clamp(220.0, WIDE);
+            let cw = (r.w - SIDE * 2.0).max(220.0);
             let mut y = r.y + 18.0;
             pen.text(&pen.fit(&format!("How {repo} was built"), Face::Strong, TITLE, cw, window), Face::Strong, x0, y, TITLE, col(TEXT, a), window, cx);
             y += TITLE.line + 2.0;
@@ -670,17 +671,17 @@ impl Timeline {
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, pen: &Pen, label: &str, x: f32, y: f32, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
         let label: SharedString = label.to_string().into();
-        let r = Rect { x, y, w: pen.width(&label, Face::Plain, BODY, window) + 20.0, h: 26.0 };
-        raise(window, &r, if hover == Some(Hit::Go) { L4 } else { L3 }, 5.0, a);
-        pen.text(&label, Face::Plain, r.x + 10.0, r.y + 4.0, BODY, col(TEXT, a), window, cx);
+        let r = Rect { x, y, w: pen.width(&label, Face::Plain, BODY, window) + 24.0, h: BUTTON_H };
+        button(window, &r, hover == Some(Hit::Go), a);
+        pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, a), window, cx);
         self.hits.push((r, Hit::Go));
     }
 
     /// Along the bottom: where the list came from, and how to have it written.
     #[allow(clippy::too_many_arguments)]
     fn foot(&mut self, pen: &Pen, r: &Rect, x0: f32, cw: f32, listed: bool, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
-        let y = r.y + r.h - FOOT + 11.0;
-        rule(window, x0, y - 11.0, cw, col(top_of(L1), a));
+        let y = r.y + r.h - FOOT + 15.0;
+        rule(window, x0, y - 15.0, cw, col(top_of(L1), a));
         // On the right, something to press or what is under way.
         let (link, hit): (&str, Option<Hit>) = match (&self.phase, self.written(), self.history.is_some()) {
             (Phase::Writing, _, _) => ("Writing the timeline\u{2026}", None),
@@ -699,11 +700,11 @@ impl Timeline {
             let w = pen.width(&text, Face::Plain, BODY, window);
             match hit {
                 Some(hit) => {
-                    let button = Rect { x: right - w - 20.0, y: y - 4.0, w: w + 20.0, h: 26.0 };
-                    raise(window, &button, if hover == Some(hit) { L4 } else { L3 }, 5.0, a);
-                    pen.text(&text, Face::Plain, button.x + 10.0, y, BODY, col(TEXT, a), window, cx);
-                    self.hits.push((button, hit));
-                    right = button.x;
+                    let at = Rect { x: right - w - 24.0, y: y - 6.0, w: w + 24.0, h: BUTTON_H };
+                    button(window, &at, hover == Some(hit), a);
+                    pen.text(&text, Face::Plain, at.x + 12.0, y, BODY, col(TEXT, a), window, cx);
+                    self.hits.push((at, hit));
+                    right = at.x;
                 }
                 None => right -= pen.text_to(&text, Face::Plain, right, y, BODY, col(SOFT, a), window, cx),
             }
@@ -720,7 +721,8 @@ impl Timeline {
                 let from = if u64::from(kept.titles) >= kept.commits { if kept.commits == 1 { "the title of its one commit".to_string() } else { format!("the titles of all {}", plural(kept.commits, "commit")) } } else { format!("{} commit titles of {}", kept.titles, compact(kept.commits)) };
                 format!("{behind}Read by the model from {from}{}. Dates and parts are git's.", if kept.shallow { ", in a shallow clone" } else { "" })
             }
-            (_, None, Some(history)) => format!("Nothing here is the model's: {} read by git on this machine.", plural(history.commits, "commit")),
+            (Phase::Writing, ..) => "The model is sent commit titles and the names of the parts, and no code.".to_string(),
+            (_, None, Some(_)) => "From git alone, on this machine. To write it, the model is sent commit titles and no code: roughly 2,000 tokens.".to_string(),
             _ => String::new(),
         };
         pen.text(&pen.fit(&said, Face::Plain, SMALL, right - x0, window), Face::Plain, x0, y + 1.0, SMALL, col(SOFT, a), window, cx);

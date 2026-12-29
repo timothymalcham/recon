@@ -869,7 +869,17 @@ Not done: the moves have not been watched at full speed by hand. A path opened f
 - **Code loses the indentation that all of it has**, and what is left is drawn at two spaces a step.
 - **Descriptions that only say how to run a thing are passed over**, and a Rust `impl` for a reference is called by what it is to. The index is rebuilt once for this.
 
-Not done: at the smallest window size a block with a long name can still have it cut.
+A third look found eleven more, put right in the same way:
+
+- **Selecting is not going.** The trail says only where the reader is. What is selected is named at the foot of the map. Where the trail is too long for the bar, its middle goes first and where the reader is never does.
+- **The timeline asks before it uses the model.** Opening it shows what git alone says, and a button has the model write it, with roughly what that takes beside it.
+- **One counter at a time.** While code is walked through, the player of the path is away, and the arrow keys and what is said are the walkthrough's.
+- **A short path** stands nearer the middle, and in a window with room its code comes out beside it, until somebody puts that away. A path of one step has no player.
+- **What is left over comes last on the map** and is drawn no larger than a part of the rest, so its size there is not to scale. More blocks list what is in them.
+- **Every page is as wide as the window.** The tables are one list with their numbers beside the names. What changed has buttons that say what they do, and no small map when nothing of it is on the map.
+- **Only what is written is orange.** "Uses files on disk" is not to be taken for a table called files, one line is "1 line", and a comment that is a note to whoever edits the file does not describe it.
+
+Not done: at the smallest window size a block with a long name can still have it cut, and a thin one says how many parts it has and not which.
 
 ## Left out on purpose
 

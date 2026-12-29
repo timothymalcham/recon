@@ -48,14 +48,16 @@ pub fn lay(lane_of: &[usize], ends: usize, w: f32, h: f32) -> Lanes {
     let n = lane_of.len().max(1) as f32;
     let cols = lane_of.iter().max().map_or(1, |m| m + 1);
     let gaps = GAP * (cols - 1) as f32;
-    let lane_w = ((w - INSET * 2.0 - gaps) / cols as f32).clamp(NARROW, 400.0).floor();
+    let lane_w = ((w - INSET * 2.0 - gaps) / cols as f32).clamp(NARROW, 440.0).floor();
     let wide = lane_w * cols as f32 + gaps;
     let left = ((w - wide) / 2.0).max(INSET).floor();
     let last = CARD_H + tail(ends);
     let pitch = ((h - 14.0 - HEAD - last - FOOT) / (n - 1.0).max(1.0)).clamp(TIGHT, 120.0).floor();
     let tall = HEAD + pitch * (n - 1.0) + last;
-    let lanes: Vec<Rect> = (0..cols).map(|c| Rect { x: left + c as f32 * (lane_w + GAP), y: 14.0, w: lane_w, h: tall }).collect();
-    let cards: Vec<Rect> = lane_of.iter().enumerate().map(|(i, &c)| Rect { x: lanes[c].x + INSET, y: 14.0 + HEAD + i as f32 * pitch, w: lane_w - INSET * 2.0, h: CARD_H }).collect();
+    // A short one is not left hanging from the top of an empty window.
+    let top = 14.0 + ((h - 14.0 - tall - FOOT) * 0.35).max(0.0).floor();
+    let lanes: Vec<Rect> = (0..cols).map(|c| Rect { x: left + c as f32 * (lane_w + GAP), y: top, w: lane_w, h: tall }).collect();
+    let cards: Vec<Rect> = lane_of.iter().enumerate().map(|(i, &c)| Rect { x: lanes[c].x + INSET, y: top + HEAD + i as f32 * pitch, w: lane_w - INSET * 2.0, h: CARD_H }).collect();
     let wires = cards
         .windows(2)
         .enumerate()
@@ -72,7 +74,7 @@ pub fn lay(lane_of: &[usize], ends: usize, w: f32, h: f32) -> Lanes {
         .collect();
     let last = cards.last().copied().unwrap_or_default();
     let end = (last.x + DROP, last.y + last.h + 18.0);
-    Lanes { lanes, cards, wires, end, size: (left + wide + INSET, 14.0 + tall + FOOT) }
+    Lanes { lanes, cards, wires, end, size: (left + wide + INSET, top + tall + FOOT) }
 }
 
 /// The part of a wire's length up to `t`, from its start.

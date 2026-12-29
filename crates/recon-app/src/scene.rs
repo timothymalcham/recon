@@ -160,6 +160,11 @@ pub fn compact(n: u64) -> String {
     }
 }
 
+/// So many lines, the number already written out.
+pub fn lines(n: String) -> String {
+    if n == "1" { "1 line".into() } else { format!("{n} lines") }
+}
+
 /// A number in full, with commas.
 pub fn commas(n: u64) -> String {
     let digits = n.to_string();

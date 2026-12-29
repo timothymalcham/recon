@@ -13,7 +13,7 @@ use recon_core::query::Flow;
 use crate::canvas::short;
 use crate::geom::{Rect, Tween, moving};
 use crate::lanes::{self, Lanes};
-use crate::scene::{Part, Scene, View, compact};
+use crate::scene::{Part, Scene, View, compact, lines as lines_said};
 
 pub struct Lane {
     pub name: SharedString,
@@ -118,7 +118,7 @@ impl Way {
                 None => (None, hop.path.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_else(|| "top folder".into())),
             };
             let lane = lanes.iter().position(|l| l.part == part && l.name.as_ref() == name).unwrap_or_else(|| {
-                let lines = part.map(|p| format!("{} lines", compact(scene.items[p.item].code))).unwrap_or_default();
+                let lines = part.map(|p| lines_said(compact(scene.items[p.item].code))).unwrap_or_default();
                 lanes.push(Lane { name: name.into(), lines: lines.into(), part });
                 lanes.len() - 1
             });

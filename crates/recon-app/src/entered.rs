@@ -24,9 +24,9 @@ const EACH: usize = 24;
 pub struct Entered {
     /// What is written of it.
     pub does: String,
-    /// What it reaches, what it writes first, and whether it writes at all.
+    /// What it reaches, and how much of that, from its start, is what it writes.
     pub touch: String,
-    pub writes: bool,
+    pub wrote: usize,
 }
 
 #[derive(Default)]
@@ -95,6 +95,6 @@ fn read(store: &Store, root: &std::path::Path, e: &EntryPoint, open: &mut (Strin
     };
     let start = e.sym.map_or(Start::File(e.file), Start::Function);
     let flows = if e.kind == EntryKind::Library { Vec::new() } else { query::flows(store, start, MAX_FLOWS * 4).unwrap_or_default() };
-    let (touch, writes) = ends_said(&varied(flows, MAX_FLOWS));
-    Entered { does: does.unwrap_or_default(), touch, writes }
+    let (touch, wrote) = ends_said(&varied(flows, MAX_FLOWS));
+    Entered { does: does.unwrap_or_default(), touch, wrote }
 }
