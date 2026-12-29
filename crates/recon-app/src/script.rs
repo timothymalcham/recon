@@ -52,7 +52,9 @@
 //! the change to the code that changed.
 //!
 //! For the tables: `table:<name>` lists in the rail what comes to one, or
-//! puts the list away, and `table:<n>` plays the way from the nth of them.
+//! puts the list away, and `table:<n>` plays the way from the nth of them, or
+//! where nothing is known to reach it reads the nth function that touches it.
+//! `table:light` lights its files again.
 //!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
@@ -359,7 +361,9 @@ impl Script {
                             eprintln!("table {arg}: {} ways in, in {:.1} ms", view.guide.reach.ways.len(), started.elapsed().as_secs_f32() * 1000.0);
                             view.guide.seek_table();
                         }
+                        (Ok(n), None) if view.guide.reach.ways.is_empty() => view.act(crate::guide::Act::TableCode(n.saturating_sub(1))),
                         (Ok(n), None) => view.act(crate::guide::Act::TableWay(n.saturating_sub(1))),
+                        (_, None) if arg == "light" => view.act(crate::guide::Act::LightTable),
                         _ => eprintln!("script: no table called {arg:?}"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);

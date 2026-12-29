@@ -89,6 +89,8 @@ pub enum Act {
     TableWay(usize),
     /// Read the nth function that touches the chosen table.
     TableCode(usize),
+    /// Light the files that touch the chosen table again.
+    LightTable,
     /// List every table, or only the first few again.
     AllTables,
     /// List every entry point that comes to the chosen table.
@@ -197,6 +199,8 @@ pub struct Guide {
     /// The table whose readers and writers are listed, and what they are.
     pub table: Option<usize>,
     pub reach: TableReach,
+    /// The files that touch the chosen table are lit on the map.
+    pub table_lit: bool,
     /// The entry point whose way to the table is on the map, as `ran`.
     came: Option<(String, String)>,
     tables_all: bool,
@@ -421,7 +425,29 @@ impl Guide {
         }
         self.table = table;
         self.reach = reach;
+        self.table_lit &= table.is_some();
         self.stale = true;
+    }
+
+    pub fn light_table(&mut self, on: bool) {
+        if self.table_lit != on {
+            self.table_lit = on;
+            self.stale = true;
+        }
+    }
+
+    /// The files that touch the chosen table: how many hold code that
+    /// changes it, how many do not, and whether what some of those others do
+    /// is not known.
+    pub fn table_files(&self) -> (usize, usize, bool) {
+        let mut files: std::collections::HashMap<&str, (bool, bool)> = std::collections::HashMap::new();
+        for t in &self.reach.touchers {
+            let file = files.entry(t.path.as_str()).or_default();
+            file.0 |= t.access & WRITES != 0;
+            file.1 |= t.access == 0;
+        }
+        let writes = files.values().filter(|f| f.0).count();
+        (writes, files.len() - writes, files.values().any(|f| !f.0 && f.1))
     }
 
     /// The chosen table was picked by name and may be far down the rail.
@@ -481,6 +507,9 @@ impl Guide {
             let mut gap = 4.0;
             for line in pen.wrap(&said, Face::Plain, 11.5, room - 18.0, window) {
                 add(std::mem::take(&mut gap), 18.0, None, body, line, "".into());
+            }
+            if !self.table_lit {
+                add(0.0, 22.0, Some(Act::LightTable), Look::Part, "Show it on the map".into(), "".into());
             }
             let ways = if self.ways_all || reach.ways.len() <= FIRST_TABLES + 1 { reach.ways.len() } else { FIRST_TABLES };
             for (n, w) in reach.ways.iter().enumerate() {
@@ -1321,7 +1350,7 @@ impl Guide {
         if let Some(t) = self.table.and_then(|t| self.tables.get(t)) {
             let r = &self.reach;
             let ways: Vec<String> = r.ways.iter().take(6).map(|w| format!("{}{} {}", if self.comes(&w.way.entry) { "> " } else { "" }, w.way.entry.name, does(w.access))).collect();
-            out.push(format!("  table {}: {} functions; {} and {} by name | {}", t.name, r.touchers.len(), if r.ways.is_empty() { "no way in".into() } else { r.said() }, r.maybe, ways.join(", ")));
+            out.push(format!("  table {}: {}{} functions; {} and {} by name | {}", t.name, if self.table_lit { "lit, " } else { "" }, r.touchers.len(), if r.ways.is_empty() { "no way in".into() } else { r.said() }, r.maybe, ways.join(", ")));
         }
         let Some(chosen) = self.chosen else { return out };
         out.push(format!("  from {} ({} flows)", self.entries[chosen].name, self.flows.len()));

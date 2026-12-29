@@ -14,8 +14,13 @@ use serde_json::{Value, json};
 pub const MAX_CALLS: usize = 6;
 pub const MAX_RESULT_TOKENS: usize = 8_000;
 const SEARCH_HITS: usize = 8;
-/// How many of the functions that read, or write, a table are named.
-const TABLE_USERS: usize = 8;
+/// How many of the functions that write a table, and how many of those that
+/// read it, are listed. The rest are counted.
+const TABLE_USERS: (usize, usize) = (8, 5);
+/// The same for the entry points that come to it. Asked which routes write a
+/// table and shown six of ten, the model spent five more lookups after the
+/// other four and did not find them all, so most tables are listed whole.
+const TABLE_WAYS: (usize, usize) = (12, 6);
 const OUTLINE_TOKENS: usize = 500;
 const NEIGHBORS_PER_SIDE: usize = 10;
 const READ_LINES: usize = 60;
@@ -76,7 +81,7 @@ pub fn specs() -> Value {
         })
     };
     json!([
-        one("search", "Find symbols by name, by a word inside a name, or by doc comment.", "query", "Words to look for."),
+        one("search", "Find symbols by name, by a word inside a name, or by doc comment. For a database table's name, also what reads and writes it: functions, and the routes and programs that reach it.", "query", "Words to look for."),
         one("trace", "The call tree below a function, several levels deep.", "symbols", "Names, or Type::method."),
         one("neighbors", "What a symbol calls and what calls it.", "symbols", "Names, or Type::method."),
         one("outline", "What a file defines: signatures with line numbers.", "paths", "File paths relative to the repository root."),
@@ -216,26 +221,98 @@ impl Tools {
         Ok(match name {
             "search" => {
                 let hits = query::search(store, key, SEARCH_HITS)?;
+                let mut out: String = hits.iter().map(|h| format!("{}  {}:{}\n", h.sig, h.path, h.line)).collect();
                 // A database table is seldom a symbol, so what touches one of
                 // that name is said here.
-                let touching = if key.contains(char::is_whitespace) { Vec::new() } else { query::touchers(store, key)? };
-                if hits.is_empty() && touching.is_empty() {
-                    return Ok("No symbols match.".to_string());
+                if let Some(table) = table_named(key) {
+                    out.push_str(&table_said(store, table)?);
                 }
-                let mut out: String = hits.iter().map(|h| format!("{}  {}:{}\n", h.sig, h.path, h.line)).collect();
-                for (what, bit) in [("written", WRITES), ("read", READS)] {
-                    let by: Vec<&str> = touching.iter().filter(|t| t.access & bit != 0).map(|t| t.name.as_str()).collect();
-                    if !by.is_empty() {
-                        let more = if by.len() > TABLE_USERS { format!(" (+{} more)", by.len() - TABLE_USERS) } else { String::new() };
-                        out.push_str(&format!("table {key} is {what} by {}{more}\n", by[..by.len().min(TABLE_USERS)].join(", ")));
-                    }
-                }
-                out
+                if out.is_empty() { "No symbols match.".to_string() } else { out }
             }
             "outline" => query::outline(store, key, OUTLINE_TOKENS)?,
             "neighbors" => query::neighbors(store, key, NEIGHBORS_PER_SIDE)?,
             "trace" => query::trace(store, key, TRACE_DEPTH, TRACE_TOKENS)?,
             _ => query::read(store, &self.root, key, READ_LINES)?,
         })
+    }
+}
+
+/// The word of a search that may name a table: the only word there is, or
+/// the only one left of "routes that write the Booking table".
+fn table_named(query: &str) -> Option<&str> {
+    const AROUND: [&str; 24] = [
+        "table", "tables", "database", "db", "model", "route", "routes", "endpoint", "endpoints", "function", "functions", "read", "reads", "write", "writes",
+        "which", "what", "that", "the", "a", "to", "from", "and", "or",
+    ];
+    let mut words = query.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')).filter(|w| !w.is_empty());
+    let (first, more) = (words.next()?, words.clone().next().is_some());
+    if !more {
+        return Some(first);
+    }
+    let mut left = std::iter::once(first).chain(words).filter(|w| !AROUND.contains(&w.to_ascii_lowercase().as_str()));
+    let named = left.next()?;
+    left.next().is_none().then_some(named)
+}
+
+/// What touches a table, and which entry points come to it, each with the
+/// function it starts in and the one that touches the table, so that an
+/// answer can cite both without looking further. Empty if nothing touches a
+/// table of that name.
+fn table_said(store: &Store, table: &str) -> Result<String> {
+    if query::touchers(store, table)?.is_empty() {
+        return Ok(String::new());
+    }
+    let reach = query::reach_table(store, table)?;
+    let mut out = String::new();
+    // The functions that entry points come to say more than seeds and tools.
+    let ends: Vec<i64> = reach.ways.iter().map(|w| w.way.target).collect();
+    for (what, bit, most) in [("written", WRITES, TABLE_USERS.0), ("read", READS, TABLE_USERS.1), ("used", 0, TABLE_USERS.1)] {
+        let mut by: Vec<_> = reach.touchers.iter().filter(|t| if bit == 0 { t.access == 0 } else { t.access & bit != 0 }).collect();
+        by.sort_by_key(|t| !ends.contains(&t.node));
+        if by.is_empty() {
+            continue;
+        }
+        let named: Vec<String> = by.iter().take(most).map(|t| format!("{} ({}:{})", t.name, t.path, t.line)).collect();
+        let more = if by.len() > most { format!(" (+{} more)", by.len() - most) } else { String::new() };
+        out.push_str(&format!("table {table} is {what} by {}{more}\n", named.join(", ")));
+    }
+    let (writing, other): (Vec<_>, Vec<_>) = reach.ways.iter().partition(|w| w.access & WRITES != 0);
+    for (what, ways, most) in [("write it", writing, TABLE_WAYS.0), ("read or use it and do not write it", other, TABLE_WAYS.1)] {
+        if ways.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("routes and programs that {what}: {}\n", ways.len()));
+        for w in ways.iter().take(most) {
+            let hops = &w.way.hops;
+            let (Some(first), Some(last)) = (hops.first(), hops.last()) else { continue };
+            let end = if hops.len() > 1 { format!(" \u{2192} {}", last.name) } else { String::new() };
+            out.push_str(&format!("  {}  {} ({}:{}){end}\n", w.way.entry.name, first.name, first.path, first.line));
+        }
+        if ways.len() > most {
+            out.push_str(&format!("  (+{} more; no lookup lists them, but the user has them all under Tables in the rail)\n", ways.len() - most));
+        }
+    }
+    if reach.ways.is_empty() {
+        out.push_str("no route or program is known to reach it\n");
+    }
+    if reach.maybe > 0 {
+        out.push_str(&format!("{} more may reach it (name match)\n", reach.maybe));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_is_picked_out_of_a_search() {
+        assert_eq!(table_named("Booking"), Some("Booking"));
+        // A table may be called what is otherwise a word around one.
+        assert_eq!(table_named("model"), Some("model"));
+        assert_eq!(table_named("routes that write the `Booking` table"), Some("Booking"));
+        assert_eq!(table_named("booking confirm handler"), None);
+        assert_eq!(table_named("read table"), None);
+        assert_eq!(table_named("  "), None);
     }
 }

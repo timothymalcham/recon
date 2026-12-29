@@ -222,6 +222,11 @@ pub struct MapView {
     changed_of: Vec<u8>,
     /// How far what has changed is lit on the map.
     changes_mix: Tween,
+    /// For each item of the scene, what it does to the table lit from the
+    /// rail: 0 nothing, 1 holds something that reads it, 2 holds something
+    /// that writes it, 3 reads it, 4 writes it.
+    table_of: Vec<u8>,
+    table_mix: Tween,
     /// The request for what the change comes to: its id, whether the
     /// reader asked, and the change it is about.
     told_ask: Option<(u64, bool, u64)>,
@@ -450,6 +455,8 @@ impl MapView {
             since: None,
             changed_of: Vec::new(),
             changes_mix: Tween::fixed(0.0),
+            table_of: Vec::new(),
+            table_mix: Tween::fixed(0.0),
             told_ask: None,
             told_of: None,
             present: false,
@@ -507,6 +514,8 @@ impl MapView {
         self.since = None;
         self.changed_of.clear();
         self.changes_mix = Tween::fixed(0.0);
+        self.table_of.clear();
+        self.table_mix = Tween::fixed(0.0);
         (self.told_ask, self.told_of) = (None, None);
         // What a script or a named index opens is not what the person had open.
         let theirs = db.is_none() && self.script.is_none();
@@ -1318,6 +1327,7 @@ impl MapView {
             "escape" if self.drawer.is_open() => self.drawer.close(self.now),
             "escape" if self.guide.domain.is_some() && self.selected.is_none() => self.choose_domain(None),
             "escape" if self.guide.changed_lit && self.selected.is_none() => self.light_changes(false),
+            "escape" if self.guide.table_lit && self.selected.is_none() => self.light_table(false),
             "escape" => {
                 self.selected = None;
                 self.relight();
@@ -1769,7 +1779,7 @@ impl MapView {
     pub fn act(&mut self, act: Act) {
         self.now = Instant::now();
         // What the rail goes to is on the map, which the timeline is over.
-        let asks_only = matches!(act, Act::Timeline | Act::SuggestStart | Act::SuggestDomains | Act::All(_) | Act::AllChanged | Act::Since | Act::Seen | Act::TellChanges | Act::Table(_) | Act::AllTables | Act::AllTableWays);
+        let asks_only = matches!(act, Act::Timeline | Act::SuggestStart | Act::SuggestDomains | Act::All(_) | Act::AllChanged | Act::Since | Act::Seen | Act::TellChanges | Act::AllTables | Act::AllTableWays);
         if self.timeline.is_open() && !asks_only {
             self.show_timeline(false);
         }
@@ -1848,12 +1858,17 @@ impl MapView {
                     self.guide.seek_table();
                 }
                 self.open_table(Some(t));
+                self.light_table(true);
             }
+            Act::LightTable => self.light_table(true),
             Act::TableWay(n) => self.play_table_way(n),
             Act::TableCode(n) => {
+                let name = self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone()).unwrap_or_default();
                 if let Some(by) = self.guide.reach.touchers.get(n) {
+                    let touch = query::Touch { name, access: by.access, line: by.line };
                     let (path, line) = (by.path.clone(), by.line);
-                    self.go_cite(&path, line);
+                    let note = query::tables_said(&[touch], 1);
+                    self.go_line(&path, line, format!("{}{} on line {line}", note[..1].to_uppercase(), &note[1..]));
                 }
             }
             Act::AllTables | Act::AllTableWays => {}
@@ -1867,6 +1882,83 @@ impl MapView {
         let name = table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone());
         let reach = name.and_then(|name| query::reach_table(self.reader()?, &name).ok()).unwrap_or_default();
         self.guide.open_table(table, reach);
+        self.table_of.clear();
+        if !self.guide.table_lit {
+            self.table_mix.retarget(0.0, Duration::from_millis(220), Instant::now());
+        }
+    }
+
+    /// Lights the files that touch the chosen table, with everything else
+    /// stepped back, or puts the light away.
+    pub fn light_table(&mut self, on: bool) {
+        self.now = Instant::now();
+        let fade = Duration::from_millis(260);
+        if !on || self.guide.reach.touchers.is_empty() {
+            self.guide.light_table(false);
+            self.table_mix.retarget(0.0, fade, self.now);
+            return;
+        }
+        self.close_flow();
+        self.lights_out(fade);
+        self.selected = None;
+        let mut items: Vec<usize> = match &self.scene {
+            Some(scene) => self.guide.reach.touchers.iter().filter_map(|t| scene.file_item(&t.path)).collect(),
+            None => Vec::new(),
+        };
+        items.sort_unstable();
+        items.dedup();
+        self.table_of.clear();
+        self.guide.light_table(true);
+        self.table_mix.retarget(1.0, fade, self.now);
+        self.show_lit(&items);
+    }
+
+    /// Brings the files that were just lit into view. Many files are shown
+    /// where they are, by the boxes they are in. A few are brought out.
+    fn show_lit(&mut self, items: &[usize]) {
+        if items.len() <= crate::changed::MOST_SHOWN {
+            self.reveal(items);
+        }
+        let on_map: Vec<usize> = self.scene.as_ref().map(|s| items.iter().map(|&i| s.on_map(i)).collect()).unwrap_or_default();
+        if let Some(span) = self.span_of(&on_map) {
+            self.show_rect(&span, false);
+        }
+        self.relight();
+    }
+
+    /// Puts away whatever was lit on the map from the rail.
+    fn lights_out(&mut self, fade: Duration) {
+        self.guide.choose_domain(None);
+        self.domain_mix.retarget(0.0, fade, self.now);
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, fade, self.now);
+        self.guide.light_table(false);
+        self.table_mix.retarget(0.0, fade, self.now);
+    }
+
+    /// Works out what every item on the map does to the lit table. Done
+    /// again whenever the table or the items change.
+    fn ensure_table(&mut self) {
+        let Some(scene) = &self.scene else { return };
+        let n = scene.items.len();
+        if self.table_of.len() == n {
+            return;
+        }
+        let mut of = vec![0u8; n];
+        for t in &self.guide.reach.touchers {
+            let Some(file) = scene.file_item(&t.path) else { continue };
+            let writes = u8::from(t.access & recon_core::model::WRITES != 0);
+            let inner = scene.sym_item(file, t.node).filter(|_| t.node > 0);
+            for item in [Some(file), inner].into_iter().flatten() {
+                of[item] = of[item].max(3 + writes);
+                let mut at = scene.items[item].parent;
+                while let Some(p) = at.filter(|&p| scene.items[p].parent.is_some()) {
+                    of[p] = of[p].max(1 + writes);
+                    at = scene.items[p].parent;
+                }
+            }
+        }
+        self.table_of = of;
     }
 
     /// Plays the way from an entry point to the chosen table. Asked for
@@ -1889,7 +1981,14 @@ impl MapView {
         // of the way says all that is touched there.
         let asked: Vec<query::Touch> = flow.tables.iter().filter(|t| t.name.eq_ignore_ascii_case(&name)).cloned().collect();
         let touch = format!("Database \u{b7} {}", query::tables_said(&asked, 1));
+        let lit = self.guide.table_lit;
         self.play_way(flow, String::new(), way.entry.name.clone(), touch);
+        // The way has the map to itself while it is there; the light under
+        // it comes back when it is put away.
+        if lit {
+            self.guide.light_table(true);
+            self.table_mix.retarget(1.0, Duration::from_millis(200), self.now);
+        }
         self.guide.set_came(Some((way.entry.name, way.entry.path)));
     }
 
@@ -1898,10 +1997,7 @@ impl MapView {
     fn play_way(&mut self, flow: query::Flow, ran: String, title: String, touch: String) {
         self.now = Instant::now();
         self.close_flow();
-        self.guide.choose_domain(None);
-        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
-        self.guide.light_changed(false);
-        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.lights_out(Duration::from_millis(200));
         self.guesses = flow.hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
         self.pointed = Some(flow);
         self.pointed_ran = Some(ran);
@@ -2059,25 +2155,16 @@ impl MapView {
             return;
         };
         self.close_flow();
-        self.choose_domain(None);
+        self.lights_out(fade);
         self.selected = None;
         let items: Vec<usize> = match &self.scene {
             Some(scene) => loaded.order.iter().filter_map(|&i| scene.file_item(&loaded.changes.files[i].path)).collect(),
             None => Vec::new(),
         };
-        // A change across the whole repository is shown where it is, by the
-        // boxes it is in. A smaller one has its files brought out.
-        if items.len() <= crate::changed::MOST_SHOWN {
-            self.reveal(&items);
-        }
         self.changed_of.clear();
         self.guide.light_changed(true);
         self.changes_mix.retarget(1.0, fade, self.now);
-        let on_map: Vec<usize> = self.scene.as_ref().map(|s| items.iter().map(|&i| s.on_map(i)).collect()).unwrap_or_default();
-        if let Some(span) = self.span_of(&on_map) {
-            self.show_rect(&span, false);
-        }
-        self.relight();
+        self.show_lit(&items);
     }
 
     /// Opens one changed function in the drawer, with its changed lines
@@ -2089,7 +2176,7 @@ impl MapView {
         let held = self.scene.as_ref().and_then(|scene| scene.items[scene.file_item(&f.path)?].file);
         let (Some(held), Some(id)) = (held, s.sym) else {
             // The index does not have it as it is now: the line will do.
-            self.go_cite(&f.path, s.line);
+            self.go_line(&f.path, s.line, "Changed".to_string());
             return;
         };
         let mut against = loaded.against.clone();
@@ -2130,7 +2217,7 @@ impl MapView {
             });
             match (at, a.hops.last()) {
                 (Some((f, s)), _) => self.go_change(f, s),
-                (None, Some(hop)) => self.go_cite(&hop.path.clone(), hop.line),
+                (None, Some(hop)) => self.go_line(&hop.path.clone(), hop.line, "Changed".to_string()),
                 _ => {}
             }
             return;
@@ -2518,6 +2605,8 @@ impl MapView {
         self.selected = None;
         self.guide.light_changed(false);
         self.changes_mix.retarget(0.0, fade, self.now);
+        self.guide.light_table(false);
+        self.table_mix.retarget(0.0, fade, self.now);
         let items: Vec<usize> = match &self.scene {
             Some(scene) => self.guide.domains[d].parts.iter().filter_map(|p| scene.file_item(p)).collect(),
             None => Vec::new(),
@@ -2611,10 +2700,7 @@ impl MapView {
         self.guide.set_ran(None);
         self.guide.set_came(None);
         // A path has the map to itself.
-        self.guide.choose_domain(None);
-        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
-        self.guide.light_changed(false);
-        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.lights_out(Duration::from_millis(200));
         self.guide.set_flow(Some(flow));
         let mut next = Play::new(self.now);
         if self.play.as_ref().is_some_and(|p| !p.leaving) || !play {
@@ -3201,6 +3287,7 @@ impl MapView {
             || self.lit_mix.active(now)
             || self.domain_mix.active(now)
             || self.changes_mix.active(now)
+            || self.table_mix.active(now)
             || self.play.as_ref().is_some_and(|p| p.animating(now))
             || self.drawer.animating(now)
             || self.chat.animating(now)
@@ -3352,6 +3439,9 @@ impl MapView {
         // What has changed, lit from the rail in the same way.
         self.ensure_changed();
         let chg_mix = self.changes_mix.value(now) * (1.0 - flow_mix);
+        // And what touches the table chosen there.
+        self.ensure_table();
+        let tbl_mix = self.table_mix.value(now) * (1.0 - flow_mix);
 
         // What to draw: every placed item that is on screen, parents first.
         struct Draw {
@@ -3430,7 +3520,16 @@ impl MapView {
             let aside = if reach.get(item).is_some_and(|r| r.is_some()) { 1.0 } else { lerp(1.0, 0.36, flow_mix) };
             let other = if dom.is_some_and(|d| self.domain_of.get(item) != Some(&d)) { lerp(1.0, 0.34, dom_mix) } else { 1.0 };
             let same = if chg_mix > 0.001 && changed(item) == 0 { lerp(1.0, 0.34, chg_mix) } else { 1.0 };
-            tests * dim * aside * other * same
+            let idle = if tbl_mix > 0.001 && self.table_of.get(item).is_none_or(|t| *t == 0) { lerp(1.0, 0.34, tbl_mix) } else { 1.0 };
+            tests * dim * aside * other * same * idle
+        };
+        // The colour an item wears for what it does to the lit table.
+        let table_tint = |item: usize| -> Option<u32> {
+            match self.table_of.get(item).filter(|_| tbl_mix > 0.001)? {
+                1 | 3 => Some(ACCENT),
+                2 | 4 => Some(INCOMING),
+                _ => None,
+            }
         };
         // The colour an item wears for having changed.
         let change_tint = |item: usize| -> Option<u32> {
@@ -3465,9 +3564,10 @@ impl MapView {
                     let border = match (selected, marked(d.item)) {
                         (true, _) => col(ACCENT, d.alpha),
                         (false, Some((tint, true))) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.75 * dom_mix), d.alpha),
-                        _ => match change_tint(d.item).filter(|_| chg_mix > 0.001) {
-                            Some(tint) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.6 * chg_mix), d.alpha),
-                            None => col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha),
+                        _ => match (table_tint(d.item), change_tint(d.item).filter(|_| chg_mix > 0.001)) {
+                            (Some(tint), _) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.6 * tbl_mix), d.alpha),
+                            (None, Some(tint)) => col(blend(blend(CARD_BORDER, BOX_BORDER, d.open), tint, 0.6 * chg_mix), d.alpha),
+                            (None, None) => col(blend(CARD_BORDER, BOX_BORDER, d.open), d.alpha),
                         },
                     };
                     window.paint_quad(quad(
@@ -3566,6 +3666,8 @@ impl MapView {
                         col(blend(CARD_BORDER, *tint, 0.55 * lit_mix), alpha)
                     } else if let Some((tint, true)) = marked(d.item) {
                         col(blend(CARD_BORDER, tint, 0.8 * dom_mix), alpha)
+                    } else if let Some(tint) = table_tint(d.item) {
+                        col(blend(CARD_BORDER, tint, 0.8 * tbl_mix), alpha)
                     } else if let Some(tint) = change_tint(d.item).filter(|_| chg_mix > 0.001) {
                         col(blend(CARD_BORDER, tint, 0.8 * chg_mix), alpha)
                     } else {
@@ -3591,11 +3693,14 @@ impl MapView {
                         let room = d.r.w - (TEXT_LEFT + TEXT_RIGHT) * d.s;
                         plain(window, d.r.x + TEXT_LEFT * d.s, d.r.y + d.r.h - 6.5 * d.s, room * share, 1.6 * d.s, col(lang(it.lang), alpha * 0.4));
                     }
-                    // A dot in the corner of what has changed, or holds something that has.
-                    if let Some(tint) = change_tint(d.item) {
+                    // A dot in the corner of what has changed, or holds something
+                    // that has. A lit table has the corner to itself.
+                    let by_change = change_tint(d.item).map(|t| (t, (if changed(d.item) == 3 { 0.6 } else { 0.95 }) * (1.0 - tbl_mix)));
+                    let by_table = table_tint(d.item).map(|t| (t, (if self.table_of[d.item] < 3 { 0.6 } else { 0.95 }) * tbl_mix));
+                    for (tint, strength) in by_change.into_iter().chain(by_table) {
                         let size = (6.0 * d.s).max(2.5);
                         let r = Rect { x: d.r.x + d.r.w - size - 6.0 * d.s, y: d.r.y + 6.0 * d.s, w: size, h: size };
-                        window.paint_quad(quad(bounds_of(&r), px(size / 2.0), col(tint, alpha * if changed(d.item) == 3 { 0.6 } else { 0.95 }), px(0.0), col(tint, 0.0), BorderStyle::Solid));
+                        window.paint_quad(quad(bounds_of(&r), px(size / 2.0), col(tint, alpha * strength), px(0.0), col(tint, 0.0), BorderStyle::Solid));
                     }
                 }
             });
@@ -3831,6 +3936,44 @@ impl MapView {
             self.ui_text(&sub, false, x, y + 21.0, 11.5, col(TEXT_DIM, 1.0), window, cx);
             for (n, line) in about.iter().enumerate() {
                 self.ui_text(line, false, x, y + 46.0 + n as f32 * 18.0, 12.5, col(TEXT, 0.9), window, cx);
+            }
+        }
+        // The table lit from the rail, and what the two colours say of a file.
+        if playing.is_none()
+            && self.guide.table_lit
+            && let Some(table) = self.guide.table.and_then(|t| self.guide.tables.get(t))
+        {
+            let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
+            let name = self.pen.fit(&table.name, Face::Strong, 13.0, free.min(460.0), window);
+            let (writes, reads, unsure) = self.guide.table_files();
+            let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+            let mut parts: Vec<(u32, SharedString)> = Vec::new();
+            if writes > 0 {
+                parts.push((INCOMING, format!("{} {}", files(writes), if writes == 1 { "writes it" } else { "write it" }).into()));
+            }
+            if reads > 0 {
+                let does = match (unsure, reads == 1) {
+                    (true, true) => "reads or uses it",
+                    (true, false) => "read or use it",
+                    (false, true) => "reads it",
+                    (false, false) => "read it",
+                };
+                let only = if writes > 0 { "only " } else { "" };
+                parts.push((ACCENT, format!("{} {only}{does}", files(reads)).into()));
+            }
+            let widths: Vec<f32> = parts.iter().map(|p| self.ui_width(&p.1, false, 11.5, window) + 14.0).collect();
+            let legend = widths.iter().sum::<f32>() + 16.0 * widths.len().saturating_sub(1) as f32;
+            // Side by side where there is room, else one under the other.
+            let beside = legend <= free;
+            let widest = widths.iter().copied().fold(0.0, f32::max);
+            let w = self.ui_width(&name, true, 13.0, window).max(if beside { legend } else { widest });
+            panel(window, x - 10.0, y - 7.0, w + 22.0, 50.0 + if beside { 0.0 } else { 18.0 * parts.len().saturating_sub(1) as f32 });
+            self.ui_text(&name, true, x, y, 13.0, col(TEXT, 0.95), window, cx);
+            let (mut px_, mut py) = (x, y + 22.0);
+            for ((tint, said), w) in parts.iter().zip(&widths) {
+                window.paint_quad(quad(bounds_of(&Rect { x: px_, y: py + 4.0, w: 7.0, h: 7.0 }), px(3.5), col(*tint, 0.95), px(0.0), gpui::transparent_black(), BorderStyle::Solid));
+                self.ui_text(said, false, px_ + 14.0, py, 11.5, col(TEXT_DIM, 1.0), window, cx);
+                if beside { px_ += w + 16.0 } else { py += 18.0 }
             }
         }
         if self.view.2 > 420.0 {
@@ -4280,7 +4423,7 @@ impl MapView {
         let playing = self.play.as_ref().filter(|p| !p.leaving);
         if let (Some(play), Some(flow)) = (playing, flow_of(&self.pointed, &self.guide))
             && let Some(hop) = flow.hops.get(play.step)
-            && self.pointed.is_none()
+            && (self.pointed.is_none() || self.pointed_ran.is_some())
         {
             out.push(format!(
                 "A path from {} that reaches {}, at step {} of {}: {} ({}:{})",
@@ -4292,6 +4435,11 @@ impl MapView {
                 hop.path,
                 hop.line
             ));
+        }
+        if let Some(table) = self.guide.table.and_then(|t| self.guide.tables.get(t)) {
+            let reach = &self.guide.reach;
+            let writing = reach.ways.iter().filter(|w| w.access & recon_core::model::WRITES != 0).count();
+            out.push(format!("Database table open: {}, touched by {} functions. {} entry points reach it, {writing} of them a write.", table.name, table.users, reach.ways.len()));
         }
         if let (Some(item), Some(scene)) = (self.selected, &self.scene) {
             let it = &scene.items[item];
@@ -4688,12 +4836,18 @@ impl MapView {
     /// Follows a citation: opens the code it names with the line marked and,
     /// unless a path is being read, selects where it is on the map.
     pub fn go_cite(&mut self, path: &str, line: u32) {
+        self.go_line(path, line, "Cited in the answer".to_string());
+    }
+
+    /// Opens the code at a line in the drawer, with a note on why, and shows
+    /// where it is on the map.
+    fn go_line(&mut self, path: &str, line: u32, note: String) {
         self.now = Instant::now();
         let what = if line > 0 { format!("{path}:{line}") } else { path.to_string() };
         let Some(place) = self.reader().and_then(|r| query::place(r, &what).ok()) else { return };
         if let Some(file) = place.file {
             let marks = if line > 0 { vec![line] } else { Vec::new() };
-            let shown = self.shown(file, place.sym, place.name.clone(), what, "Cited in the answer".to_string(), marks, Vec::new());
+            let shown = self.shown(file, place.sym, place.name.clone(), what, note, marks, Vec::new());
             self.drawer.show(shown, self.now);
         }
         if self.play.as_ref().is_some_and(|p| !p.leaving) {
@@ -4738,10 +4892,7 @@ impl MapView {
             _ => {}
         }
         self.close_flow();
-        self.guide.choose_domain(None);
-        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
-        self.guide.light_changed(false);
-        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.lights_out(Duration::from_millis(200));
         self.guesses = vec![false; hops.len()];
         self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), tables: Vec::new(), name_matched: 0 });
         self.play = Some(Play::new(self.now));

@@ -797,7 +797,14 @@ Not done:
 
 Checked: from each route of cal.com, the Django site and the FastAPI template whose name is its own, every path without a guess was walked forward to its end. Of the 596 pairs of a route and a table that gave, all were in the table's own list, and none was missing its write. Opening cal.com's most used table takes about 23 ms. A route added to a file while a table was open appeared in the list.
 
-Not done: opening a table does not light the files that touch it on the map, and the chat is not told which routes reach a table, only which functions touch it.
+**The two gaps left by that, closed.** **Built, and checked by tests, by script in the app on two projects, and by one question asked of the real model twice.**
+
+- **Opening a table lights the files that touch it on the map**, in one colour where they write it and another where they only read or use it, with a key at the top left. Up to 24 files are brought out of their boxes; more than that are shown by the boxes they are in. Playing a route's way takes the map over, and the light comes back when the way is put away. Escape puts the light away, and "Show it on the map" brings it back.
+- **The chat is told which routes reach a table.** A search for a table's name, or for something like "routes that write the Booking table", gives the functions that touch it and the routes and programs that reach it, each with its file and line and the function its way ends at. A question also says which table is open in the rail, and which way to a table is playing.
+- **What the real model showed.** Asked which routes write cal.com's `Attendee`, it first named 7 of the 10 and spent five more lookups after the rest, because the reply listed six and did not say how each got there. The reply now lists up to twelve, with where each ends. Asked again, it covered all ten, with 26,643 tokens of input where the first took 38,430 (6,380 and 6,979 of them not cached). That lookup is about 1,080 tokens, up from 615. It is one question asked once each way, so the saving is a sign and not a measure.
+- Code opened from the rail, for a table or a change, is no longer labelled "Cited in the answer".
+
+Not done: a table that more than twelve routes write is not listed whole to the chat, only counted, with a word that the rail has the rest.
 
 ## Left out on purpose
 
