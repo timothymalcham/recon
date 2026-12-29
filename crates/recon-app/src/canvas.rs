@@ -50,6 +50,8 @@ pub const MINI_SCALE: f32 = 6.0;
 pub(crate) struct Turn {
     pub view: View,
     pub plan: Plan,
+    /// What was written in its cells.
+    pub blurbs: HashMap<Part, crate::about::Blurb>,
     pub how: How,
     pub start: Instant,
 }
@@ -96,6 +98,8 @@ pub enum Hot {
     /// Narrate the path being read.
     Narrate,
     Timeline,
+    /// Choose a folder to open.
+    Folder,
     Prev,
     Play,
     Next,
@@ -171,6 +175,12 @@ pub struct MapView {
     /// there, those that write to the table before those that do not.
     pub(crate) lit: Option<(Lit, HashMap<Part, (u32, u32)>)>,
     lit_stale: bool,
+    /// What each cell has to do with what is selected: how often it is used
+    /// by it, and how often it uses it.
+    pub(crate) touched: HashMap<Part, (u64, u64)>,
+    pub(crate) abouts: crate::about::Abouts,
+    /// The reader has asked to be shown the folders to open one.
+    wants_folder: bool,
     /// How far a pinch has got towards going in or coming out.
     pinched: f32,
 
@@ -362,6 +372,9 @@ impl MapView {
             hover: None,
             lit: None,
             lit_stale: false,
+            touched: HashMap::new(),
+            abouts: Default::default(),
+            wants_folder: false,
             pinched: 0.0,
             guide: Guide::default(),
             play: None,
@@ -425,6 +438,8 @@ impl MapView {
         (self.shown, self.map, self.plan) = (View::default(), View::default(), Plan::default());
         (self.stale, self.before, self.turn) = (None, None, None);
         (self.selected, self.hover, self.lit) = (None, None, None);
+        self.touched.clear();
+        self.abouts = Default::default();
         self.guide = Guide::default();
         (self.play, self.way) = (None, None);
         self.drawer = Drawer::default();
@@ -479,7 +494,13 @@ impl MapView {
                 self.error = None;
                 self.engine = Some(engine);
             }
-            Err(e) => self.error = Some(format!("{e:#}").into()),
+            Err(e) => {
+                // Nothing of what was open before may turn up on the screen that says so.
+                self.engine = None;
+                self.repo_name = "".into();
+                window.set_window_title("Recon");
+                self.error = Some(if root.is_dir() { format!("{e:#}") } else { format!("There is no folder at {}.", root.display()) }.into());
+            }
         }
         cx.notify();
     }
@@ -506,6 +527,9 @@ impl MapView {
         if let Some(folder) = asked.filter(|f| f.is_dir()) {
             self.open_repo(&folder, None, window, cx);
         }
+        if std::mem::take(&mut self.wants_folder) {
+            self.choose_folder(window, cx);
+        }
         let events = self.engine.as_ref().map(|e| e.poll()).unwrap_or_default();
         for event in events {
             match event {
@@ -513,6 +537,9 @@ impl MapView {
                 Event::Indexed => self.indexed_once = true,
                 Event::Failed(why) => self.error = Some(why.into()),
             }
+            cx.notify();
+        }
+        if self.drain_abouts() {
             cx.notify();
         }
         if self.stage() != Stage::Idle || self.drain_ai() {
@@ -600,6 +627,7 @@ impl MapView {
         // File ids may have changed with the index.
         self.reader = None;
         self.scene = Some(Scene::new(atlas));
+        self.abouts.again();
         self.load_guide();
         let entered: Vec<String> = self.guide.entries.iter().filter(|e| matches!(e.kind, EntryKind::Binary | EntryKind::Route)).map(|e| e.path.clone()).collect();
         if let Some(scene) = &mut self.scene {
@@ -787,6 +815,8 @@ impl MapView {
         let old = std::mem::replace(&mut self.plan, plan(&self.shown, w, h));
         self.plan_for = (w, h, self.whole);
         self.lit_stale = true;
+        let blurbs = std::mem::take(&mut self.abouts.blurbs);
+        self.ask_abouts(stale.is_some());
         let before = self.before.take();
         if self.playing() || !same_window || old.cells.is_empty() || crate::geom::reduced() {
             self.turn = None;
@@ -803,7 +833,7 @@ impl MapView {
             }
             _ => How::Slide(rects),
         };
-        self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, how, start: self.now });
+        self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, blurbs, how, start: self.now });
     }
 
     /// The cell a part of the code is drawn in: its own if there is room for
@@ -926,6 +956,7 @@ impl MapView {
             (Some(part), Some(scene)) => scene.near(part, &self.shown, &self.map),
             _ => Near::default(),
         };
+        self.lit_stale = true;
         self.code_stale = true;
         self.recall_card();
     }
@@ -1002,7 +1033,12 @@ impl MapView {
     fn light(&mut self) {
         self.lit_stale = false;
         self.lit = None;
+        self.touched.clear();
         let Some(scene) = &self.scene else { return };
+        for (&part, sums) in &self.near.within {
+            let all = self.touched.entry(self.drawn(part)).or_default();
+            *all = (all.0 + sums.0, all.1 + sums.1);
+        }
         let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
         let mut at = |item: Option<usize>, first: bool| {
             let Some(part) = item.and_then(|i| scene.place_in(i, &self.shown)) else { return };
@@ -1127,6 +1163,9 @@ impl MapView {
                 out.push((first.replace(['`', '*'], ""), false));
                 return out;
             }
+            if let Some(said) = self.abouts.of(&it.key) {
+                out.push((said.to_string(), false));
+            }
             let few = if self.area().w > 900.0 { 4 } else { 2 };
             for (label, names) in [("Uses", &self.near.uses_named), ("Used by", &self.near.used_by_named)] {
                 if !names.is_empty() {
@@ -1139,7 +1178,9 @@ impl MapView {
         if let Some(part) = self.hover.filter(|_| self.selected.is_none()) {
             let size = self.plan.cell(part).map(|c| c.size).unwrap_or(0);
             let name = if part.rest { self.shown.block(part).map(|b| b.name.clone()).unwrap_or_else(|| "The rest".into()) } else { scene.items[part.item].title.clone() };
-            return vec![(format!("{name}, {} lines", commas(size)), false)];
+            let mut out = vec![(format!("{name}, {} lines", commas(size)), false)];
+            out.extend(self.abouts.of(&scene.items[part.item].key).filter(|_| !part.rest).map(|said| (said.to_string(), false)));
+            return out;
         }
         match &self.lit {
             _ if self.selected.is_some() => Vec::new(),
@@ -1754,6 +1795,7 @@ impl MapView {
             Hot::Explain => self.explain(),
             Hot::Paths => self.paths_from_selected(),
             Hot::Narrate => self.narrate(),
+            Hot::Folder => self.wants_folder = true,
             Hot::Timeline => self.show_timeline(!self.timeline.is_open()),
             Hot::Prev | Hot::Next | Hot::Step(_) => {
                 let Some(play) = &mut self.play else { return };
@@ -1781,7 +1823,7 @@ impl MapView {
             Press::Side => {
                 let body = self.side_body();
                 match self.side {
-                    Side::Code => self.drawer.scroll_by(&body, dx, dy, Instant::now()),
+                    Side::Code => self.drawer.scroll_by(&body, dy, Instant::now()),
                     Side::Ask => self.chat.scroll_by(&body, dy),
                 }
             }
@@ -2698,6 +2740,7 @@ impl MapView {
             || self.drawer.animating(now)
             || self.chat.animating()
             || self.timeline.animating(now)
+            || self.abouts.fading(now)
     }
 
     /// What the index is doing, in a few words, and whether it is busy.

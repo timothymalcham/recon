@@ -823,6 +823,20 @@ Not done, and not checked:
 - Late frames were not measured: the test window was not on show, so the display was not asking for frames. Painting one took 0.6 ms on average and 6 ms at worst on zed.
 - A file with hundreds of small functions is mostly one part marked "310 more" (ripgrep's `defs.rs`).
 
+**What a second look at that window found, put right.** **Built, and checked by tests and by pictures from scripted runs on five projects, two of the moves slowed ten times and looked at midway. No model was called.**
+
+- **The map says what each part is for before anything is clicked**, in the code's own words: the description in a package's manifest, the comment a directory's first file or a file opens with, the doc comment of a function, or the first sentence of a README. Where the code says nothing, the names of the largest things inside stand there, and a big part says what it uses. It is read from disk, in the background, for what is on the screen only. Nothing is stored and no tokens are used.
+- **"52 more" names what is in it**, largest first, as far as there is room.
+- **Selecting a part** raises the parts inside it too, so that what lies on top is still the lighter. What it uses and what uses it are told apart in words and by an arrow, and each part inside says its own share.
+- **Explain is last in the bar**, away from where Timeline stands when nothing is selected, since it costs tokens.
+- **Moves.** When a part is opened the old names are gone before the new ones come. On a path, a step stays lit until the line leaves it, and the next is lit when the line arrives.
+- **Code folds to the width of the panel**, at a point or a comma and not inside a name, and the scrollbar has its own margin. A step's card starts at the call it is there to show.
+- **Paths that come to the same are listed under one heading**, by the function that does it.
+- **Light mode** has more between its surfaces, and an orange for dots and lines beside the darker one for words. What is stepped back can still be read.
+- **A folder that cannot be opened** says so, with a button to open another. Links are underlined.
+
+Not done: a part is only described as well as its author did. VS Code's `terminalContrib` shows a sentence from its README about where tests are kept. The moves have still not been watched at full speed by hand, and late frames are still not measured.
+
 ## Left out on purpose
 
 In rough order of when to revisit:

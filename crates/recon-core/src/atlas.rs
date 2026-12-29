@@ -401,3 +401,15 @@ pub fn file_view(store: &Store, file: i64) -> Result<FileView> {
     let links = sums.into_iter().map(|((from, to), (count, prov))| SymLink { from, to, count, prov }).collect();
     Ok(FileView { syms, links })
 }
+
+/// The names of the longest functions and types in a file, longest first.
+pub fn largest_in(store: &Store, file: i64, most: usize) -> Result<Vec<String>> {
+    let c = &store.conn;
+    let (base, count): (i64, i64) =
+        c.prepare_cached("SELECT sym_base, sym_count FROM files WHERE id = ?1")?.query_row([file], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut stmt = c.prepare_cached(
+        "SELECT name FROM symbols WHERE id >= ?1 AND id < ?2 AND parent_id IS NULL GROUP BY name ORDER BY MAX(end_line - start_line) DESC, name LIMIT ?3",
+    )?;
+    let names = stmt.query_map((base, base + count, most as i64), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}

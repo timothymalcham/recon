@@ -29,6 +29,8 @@ pub struct Card {
     pub place: SharedString,
     /// The code that calls the next step, or on the last what it ends with.
     pub call: SharedString,
+    /// Where in that the name of what is called ends.
+    pub reach: usize,
     /// It was come to by matching a name, which may be another thing of that name.
     pub guess: bool,
 }
@@ -63,6 +65,32 @@ fn call_in(line: &str) -> String {
         line = line.strip_prefix(word).unwrap_or(line);
     }
     line.trim().chars().take(160).collect()
+}
+
+/// A line from where it calls `name`: a call may come after so much else on
+/// its line that there is no room to show it. What closes brackets that were
+/// opened before it is left off.
+fn call_of(line: &str, name: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let found = (!name.is_empty()).then(|| line.match_indices(name).find(|(at, _)| {
+        let after = line[at + name.len()..].trim_start_matches(['?', '!', '.']);
+        !line[..*at].ends_with(word) && (after.starts_with('(') || after.starts_with("::<") || after.starts_with('<'))
+    }));
+    let Some((at, _)) = found.flatten() else { return line.to_string() };
+    // Back over what it is called on: `this.repo.`, `settings::`.
+    let start = line[..at].char_indices().rev().take_while(|(_, c)| word(*c) || matches!(c, '.' | ':' | '?')).last().map_or(at, |(i, _)| i);
+    let start = start + (line[start..].len() - line[start..].trim_start_matches(['.', ':', '?']).len());
+    let mut deep = 0i32;
+    let end = line[start..].char_indices().find(|(_, c)| {
+        deep += match c {
+            '(' | '[' | '{' => 1,
+            ')' | ']' | '}' => -1,
+            _ => 0,
+        };
+        deep < 0
+    });
+    let said = &line[start..end.map_or(line.len(), |(i, _)| start + i)];
+    if start == 0 { said.to_string() } else { format!("\u{2026}{}", said.trim_end()) }
 }
 
 impl Way {
@@ -105,11 +133,19 @@ impl Way {
                 }
             };
             let call = if calls && at > 0 { line_of(&hop.path, at) } else { String::new() };
+            let call = match flow.hops.get(n + 1) {
+                Some(next) => call_of(&call, short(&next.name)),
+                None => call,
+            };
+            // The last step has no next one to be named for: it is the first thing called.
+            let named = flow.hops.get(n + 1).and_then(|next| call.find(&format!("{}(", short(&next.name))).map(|at| at + short(&next.name).len()));
+            let reach = named.or_else(|| call.find('(').filter(|&at| !call[..at].contains(' '))).unwrap_or(0);
             let owner = hop.name.rsplit_once("::").map(|(owner, _)| short(owner).to_string());
             cards.push(Card {
                 name: short(&hop.name).to_string().into(),
                 place: format!("{}:{}", hop.path.rsplit('/').next().unwrap_or(&hop.path), hop.line).into(),
                 call: if call.is_empty() { owner.unwrap_or_default() } else { call }.into(),
+                reach,
                 guess: hop.prov >= Prov::Heuristic as u8,
             });
         }
@@ -163,6 +199,20 @@ impl Way {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_shows_the_call_it_is_there_for() {
+        for (line, name, call) in [
+            ("folder.or_else(|| if scripted { None } else { settings::last_folder() });", "last_folder", "\u{2026}settings::last_folder()"),
+            ("this.repo.create(input);", "create", "this.repo.create(input);"),
+            ("Promise.all([this.load(a), save(b)])", "save", "\u{2026}save(b)"),
+            // Not called by that name on this line.
+            ("handlers[kind](input)", "book", "handlers[kind](input)"),
+            ("preload(x) || load(x)", "load", "\u{2026}load(x)"),
+        ] {
+            assert_eq!(call_of(line, name), call);
+        }
+    }
 
     #[test]
     fn a_line_is_cut_down_to_the_call_in_it() {

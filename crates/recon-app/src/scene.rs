@@ -12,7 +12,7 @@ use recon_core::project::PackageKind;
 /// How many blocks a view has at most, and how many parts one block is given.
 /// The layout draws fewer of the parts where there is no room for them.
 const BLOCKS: usize = 26;
-const PARTS: usize = 30;
+const PARTS: usize = 90;
 /// How many of the smaller parts are drawn when they are looked into.
 const LISTED: usize = 72;
 /// A child with this share of its parent's code is stepped through: a map
@@ -125,6 +125,8 @@ impl View {
 pub struct Near {
     pub uses: HashMap<Part, u64>,
     pub used_by: HashMap<Part, u64>,
+    /// The same for the parts inside each of those: used by it, and using it.
+    pub within: HashMap<Part, (u64, u64)>,
     /// The same by name, strongest first, whether or not each has room on the map.
     pub uses_named: Vec<String>,
     pub used_by_named: Vec<String>,
@@ -422,6 +424,32 @@ impl Scene {
         Block { part: Part::of(i), name, size: self.size(i, focus), kids, count, holds: Vec::new() }
     }
 
+    /// The names of the largest things in an item, as far as they are known.
+    pub fn largest(&self, i: usize, most: usize) -> Vec<String> {
+        let mut parts = self.parts(i, i);
+        parts.truncate(most);
+        self.names(&parts)
+    }
+
+    /// For each block of a view, the names of the others it uses, most used first.
+    pub fn uses(&self, view: &View) -> HashMap<Part, Vec<String>> {
+        let mut out: HashMap<Part, Vec<String>> = HashMap::new();
+        let names: HashMap<usize, &str> = view.blocks().filter(|b| !b.part.rest && b.part.item < self.atlas.nodes.len()).map(|b| (b.part.item, b.name.as_str())).collect();
+        if names.is_empty() {
+            return out;
+        }
+        let mut rep: Vec<u32> = (0..self.atlas.nodes.len() as u32).collect();
+        for &i in names.keys() {
+            self.stand_for(i, i, &mut rep);
+        }
+        let mut links: Vec<(u64, usize, usize)> = self.atlas.lift(&rep).into_iter().map(|l| (l.weight, l.from as usize, l.to as usize)).filter(|l| l.1 != l.2 && names.contains_key(&l.1) && names.contains_key(&l.2)).collect();
+        links.sort_by_key(|&(weight, from, to)| (std::cmp::Reverse(weight), from, to));
+        for (_, from, to) in links {
+            out.entry(Part::of(from)).or_default().push(names[&to].to_string());
+        }
+        out
+    }
+
     /// What the map shows when looking into a part of the code.
     pub fn view(&self, focus: Part) -> View {
         let of = focus.item;
@@ -574,6 +602,15 @@ impl Scene {
         if let Some(b) = home.and_then(|h| view.block(h)).filter(|_| inside) {
             b.kids.iter().for_each(|k| self.stand_for(k.item, k.item, &mut rep));
         }
+        // In the other blocks each part answers for itself too, so that only
+        // those that have to do with it are lit.
+        let mut block_of: HashMap<usize, usize> = HashMap::new();
+        for b in view.blocks().filter(|b| !b.part.rest && Some(b.part) != home) {
+            for k in b.kids.iter().filter(|k| k.item < nodes) {
+                self.stand_for(k.item, k.item, &mut rep);
+                block_of.insert(k.item, b.part.item);
+            }
+        }
         let me = match view.block(picked) {
             Some(b) if b.part.rest => {
                 let of = b.holds.clone();
@@ -582,15 +619,25 @@ impl Scene {
             }
             _ => picked.item,
         };
-        let links = self.atlas.lift(&rep);
+        // Whether it is used, the block or package at the other end, how many
+        // times, and which parts of that block.
+        type End = (bool, usize);
+        let mut ends: HashMap<End, (u64, Vec<(usize, u64)>)> = HashMap::new();
+        for l in self.atlas.lift(&rep) {
+            let (out, at) = if l.from as usize == me { (true, l.to as usize) } else if l.to as usize == me { (false, l.from as usize) } else { continue };
+            let end = ends.entry((out, block_of.get(&at).copied().unwrap_or(at))).or_default();
+            end.0 += l.weight;
+            end.1.push((at, l.weight));
+        }
+        let mut ends: Vec<(End, (u64, Vec<(usize, u64)>))> = ends.into_iter().collect();
+        ends.sort_by_key(|(end, sum)| (std::cmp::Reverse(sum.0), *end));
         // Most of what one thing uses is a handful of others; what follows
         // from a use or two is not worth lighting half the map for.
         let most = |of: &mut dyn Iterator<Item = u64>| of.max().unwrap_or(0) / 200;
-        let (floor_out, floor_in) =
-            (most(&mut links.iter().filter(|l| l.from as usize == me).map(|l| l.weight)), most(&mut links.iter().filter(|l| l.to as usize == me).map(|l| l.weight)));
-        for l in links {
-            let (out, other) = if l.from as usize == me { (true, l.to as usize) } else if l.to as usize == me { (false, l.from as usize) } else { continue };
-            if l.weight <= if out { floor_out } else { floor_in } || other == 0 {
+        let floor = |out: bool| most(&mut ends.iter().filter(|e| e.0.0 == out).map(|e| e.1.0));
+        let (floor_out, floor_in) = (floor(true), floor(false));
+        for ((out, other), (weight, inner)) in ends {
+            if weight <= if out { floor_out } else { floor_in } || other == 0 {
                 continue;
             }
             let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
@@ -601,7 +648,13 @@ impl Scene {
             if let Some(part) = self.place_in(other, view) {
                 let block = view.block_of(part).map(|b| b.part);
                 let part = if block == home && inside { part } else { block.unwrap_or(part) };
-                *parts.entry(part).or_default() += l.weight;
+                *parts.entry(part).or_default() += weight;
+                for (at, times) in inner {
+                    // What is in none of its parts is with what is left of it.
+                    let cell = if at == part.item && !part.rest { Part::rest(at) } else { Part::of(at) };
+                    let sums = near.within.entry(cell).or_default();
+                    *if out { &mut sums.0 } else { &mut sums.1 } += times;
+                }
             }
         }
         near
@@ -609,6 +662,7 @@ impl Scene {
 
     fn near_symbols(&self, picked: usize, view: &View, near: &mut Near) {
         let Some(syms) = self.file_of(picked).and_then(|f| self.file_syms.get(&f)) else { return };
+        let home = view.block_of(Part::of(picked)).map(|b| b.part);
         let mut sums: HashMap<(bool, usize), u64> = HashMap::new();
         for &(from, to, count) in &syms.links {
             let (Some(from), Some(to)) = (syms.item_of[from], syms.item_of[to]) else { continue };
@@ -625,7 +679,10 @@ impl Scene {
             let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
             named.push(self.items[other].title.clone());
             if let Some(part) = self.place_in(other, view) {
-                *parts.entry(part).or_default() += times;
+                let block = view.block_of(part).map(|b| b.part);
+                *parts.entry(if block == home { part } else { block.unwrap_or(part) }).or_default() += times;
+                let sums = near.within.entry(part).or_default();
+                *if out { &mut sums.0 } else { &mut sums.1 } += times;
             }
         }
     }
@@ -731,6 +788,13 @@ mod tests {
         let near = scene.near(lib, &view, &view);
         assert_eq!(near.uses.keys().map(|p| scene.items[p.item].title.as_str()).collect::<Vec<_>>(), ["db"]);
         assert_eq!(near.used_by_named, ["web"]);
+        // In each, the file that has to do with it.
+        let mut within: Vec<(&str, (u64, u64))> = near.within.iter().map(|(p, sums)| (scene.items[p.item].key.as_str(), *sums)).collect();
+        within.sort();
+        assert!(matches!(within[..], [("db/a.py", (1.., 0)), ("web/a.py", (0, 1..))]), "{within:?}");
+        let uses = scene.uses(&view);
+        assert_eq!((uses[&lib].as_slice(), uses.get(&Part::of(scene.find("db").unwrap()))), (["db".to_string()].as_slice(), None));
+        assert_eq!(scene.largest(lib.item, 5)[0], "a.py");
         // Inside a file, one function lights the others.
         let file = scene.file_item("lib/a.py").unwrap();
         let read = recon_core::atlas::file_view(&store, scene.items[file].file.unwrap()).unwrap();

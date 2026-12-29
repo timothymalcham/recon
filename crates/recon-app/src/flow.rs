@@ -48,6 +48,12 @@ impl Play {
         self.step = step;
     }
 
+    /// How far a step is lit as the one being read. The light goes out where
+    /// it was as the wire sets off, and comes on as the wire arrives.
+    pub fn lit(&self, step: usize, now: Instant) -> f32 {
+        (1.0 - (self.head.value(now) - step as f32).abs() / 0.4).clamp(0.0, 1.0)
+    }
+
     /// While playing by itself: the step to move to now, if it is time.
     pub fn due(&mut self, now: Instant) -> Option<usize> {
         if !self.auto || self.leaving || now < self.next_at {
@@ -92,6 +98,19 @@ impl Play {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_step_lights_as_the_wire_gets_to_it() {
+        let now = Instant::now();
+        let mut play = Play::new(3, now);
+        play.go(1, now);
+        assert_eq!((play.lit(0, now), play.lit(1, now)), (1.0, 0.0));
+        let there = now + TRAVEL;
+        assert_eq!((play.lit(0, there), play.lit(1, there)), (0.0, 1.0));
+        // Any other move is made at once.
+        play.go(0, there);
+        assert_eq!((play.lit(0, there), play.lit(1, there)), (1.0, 0.0));
+    }
 
     #[test]
     fn it_plays_to_the_end_and_stops_there() {

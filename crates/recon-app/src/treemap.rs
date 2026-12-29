@@ -16,6 +16,8 @@ const ROOM: f32 = 3600.0;
 /// The least width and height of a block, and of a part of one, with its name in it.
 const NAMED: (f32, f32) = (72.0, 26.0);
 const PART: (f32, f32) = (56.0, 22.0);
+/// A block is divided into this many at most: more are not read, only looked at.
+const MOST: usize = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
@@ -161,7 +163,7 @@ fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
     let unit = area.w * area.h / block.size.max(1) as f32;
     let cell = |part, r: Rect, size, count| Cell { part, block: Some(block.part), rect: snapped(Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }), size, count, big: false, open: false };
     let total = block.count.max(block.kids.len());
-    let mut shown = block.kids.iter().take_while(|k| k.size as f32 * unit >= ROOM).count();
+    let mut shown = block.kids.iter().take(MOST).take_while(|k| k.size as f32 * unit >= ROOM).count();
     // Fewer, until each has room for its name.
     loop {
         let used: u64 = block.kids[..shown].iter().map(|k| k.size).sum();

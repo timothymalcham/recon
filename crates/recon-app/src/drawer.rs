@@ -23,6 +23,8 @@ const LINE_H: f32 = 19.0;
 const GUTTER: f32 = 46.0;
 /// How long the band of light takes to move from one step to the next.
 const GLIDE: Duration = Duration::from_millis(320);
+/// Kept clear at the right of the code, for the bar that says how far down it is.
+const MARGIN: f32 = 14.0;
 /// The caption never grows past this many lines of text.
 const NOTE_LINES: usize = 7;
 
@@ -42,6 +44,8 @@ struct Walk {
     /// The band of light, in pixels from the top of the code.
     top: Tween,
     height: Tween,
+    /// Where the lines were when that was worked out: see [`Drawer::fold`].
+    folds: u32,
     /// Each step's note, broken into lines for the width it was last drawn at.
     notes: Vec<Vec<SharedString>>,
     notes_w: f32,
@@ -97,9 +101,15 @@ impl Shown {
 pub struct Drawer {
     shown: Option<Shown>,
     scroll: Tween,
-    /// How far long lines are pulled to the left, and how far they can be.
-    across: f32,
-    widest: f32,
+    /// The rows the lines take: a long one is folded into several. Each is
+    /// its line, the bytes of it, and how far in it starts, in letters.
+    rows: Vec<(usize, usize, usize, usize)>,
+    /// The first row of each line, and the count of all.
+    first: Vec<usize>,
+    /// How many letters fit across, as the rows were last made for, and how
+    /// many times they have been made.
+    fits: usize,
+    folds: u32,
     /// Scroll to the first marked line at the next paint.
     settle: bool,
     walk: Option<Walk>,
@@ -121,8 +131,10 @@ impl Default for Drawer {
         Drawer {
             shown: None,
             scroll: Tween::fixed(0.0),
-            across: 0.0,
-            widest: 0.0,
+            rows: Vec::new(),
+            first: Vec::new(),
+            fits: 0,
+            folds: 0,
             settle: false,
             walk: None,
             asking: false,
@@ -246,12 +258,13 @@ impl Drawer {
     pub fn start_walk(&mut self, steps: Vec<Step>, asked_to: u32) {
         self.asking = false;
         let (Some(shown), Some(first)) = (&self.shown, steps.first()) else { return };
-        let (top, height) = Self::band(shown.start, first);
+        let (top, height) = self.band(shown.start, first);
         self.walk = Some(Walk {
             steps,
             at: 0,
             top: Tween::fixed(top),
             height: Tween::fixed(height),
+            folds: self.folds,
             notes: Vec::new(),
             notes_w: 0.0,
             follow: true,
@@ -268,11 +281,12 @@ impl Drawer {
 
     /// Moves the walkthrough on or back. False at either end.
     pub fn walk_step(&mut self, forward: bool, now: Instant) -> bool {
-        let (Some(walk), Some(shown)) = (&mut self.walk, &self.shown) else { return false };
+        let (Some(walk), Some(shown)) = (&self.walk, &self.shown) else { return false };
         let to = if forward { walk.at + 1 } else { walk.at.wrapping_sub(1) };
         let Some(step) = walk.steps.get(to) else { return false };
+        let (top, height) = self.band(shown.start, step);
+        let Some(walk) = &mut self.walk else { return false };
         walk.at = to;
-        let (top, height) = Self::band(shown.start, step);
         walk.top.retarget(top, crate::geom::moving(GLIDE), now);
         walk.height.retarget(height, crate::geom::moving(GLIDE), now);
         walk.follow = true;
@@ -280,8 +294,29 @@ impl Drawer {
     }
 
     /// Where a step's lines are, in pixels from the top of the code.
-    fn band(start: u32, step: &Step) -> (f32, f32) {
-        (step.from.saturating_sub(start) as f32 * LINE_H, (step.to + 1 - step.from) as f32 * LINE_H)
+    fn band(&self, start: u32, step: &Step) -> (f32, f32) {
+        let (from, to) = (self.top_of(step.from.saturating_sub(start) as usize), self.top_of((step.to + 1).saturating_sub(start) as usize));
+        (from, (to - from).max(LINE_H))
+    }
+
+    /// Where a line starts, in pixels from the top of the code.
+    fn top_of(&self, line: usize) -> f32 {
+        let row = self.first.get(line).or(self.first.last()).copied().unwrap_or(line);
+        row as f32 * LINE_H
+    }
+
+    /// Divides the lines into rows no longer than there is room for.
+    fn fold(&mut self, fits: usize) {
+        if self.fits == fits {
+            return;
+        }
+        (self.fits, self.folds) = (fits, self.folds + 1);
+        (self.rows, self.first) = (Vec::new(), Vec::new());
+        for (n, line) in self.shown.iter().flat_map(|s| s.lines.iter().enumerate()) {
+            self.first.push(self.rows.len());
+            self.rows.extend(folded(line, fits).into_iter().map(|(from, to, inset)| (n, from, to, inset)));
+        }
+        self.first.push(self.rows.len());
     }
 
     /// The step the walkthrough is at: its number from 1, how many there
@@ -299,15 +334,14 @@ impl Drawer {
 
     /// How tall all the code is.
     fn tall(&self) -> f32 {
-        let lines = self.shown.as_ref().map_or(0, |s| s.lines.len() + usize::from(s.cut > 0) * 2);
+        let lines = self.rows.len() + self.shown.as_ref().map_or(0, |s| usize::from(s.cut > 0) * 2);
         lines as f32 * LINE_H + 12.0
     }
 
-    pub fn scroll_by(&mut self, rect: &Rect, dx: f32, dy: f32, now: Instant) {
+    pub fn scroll_by(&mut self, rect: &Rect, dy: f32, now: Instant) {
         let code = self.code_area(rect);
         let most = (self.tall() - code.h).max(0.0);
         self.scroll = Tween::fixed((self.scroll.value(now) - dy).clamp(0.0, most));
-        self.across = (self.across - dx).clamp(0.0, (self.widest + GUTTER + 16.0 - code.w).max(0.0));
     }
 
     /// What a click at a point asks for.
@@ -378,17 +412,28 @@ impl Drawer {
         }
         (self.head_h, self.caption_h) = (head_h, caption);
         let code = self.code_area(rect);
+        let one = pen.width(&"0".into(), Face::Code, BODY, window).max(1.0);
+        self.fold((((code.w - GUTTER - MARGIN) / one).floor().max(1.0) as usize).max(24));
+        // The band goes with the lines where these have moved.
+        if let (Some(walk), Some(shown)) = (&self.walk, &self.shown)
+            && walk.folds != self.folds
+        {
+            let (top, height) = self.band(shown.start, &walk.steps[walk.at]);
+            if let Some(walk) = &mut self.walk {
+                (walk.top, walk.height, walk.folds, walk.follow) = (Tween::fixed(top), Tween::fixed(height), self.folds, true);
+            }
+        }
         let tall = self.tall();
         let most = (tall - code.h).max(0.0);
         let shown = self.shown.as_ref().expect("checked above");
+        // To the top of a line, so that none is cut through under the title.
+        let whole = |at: f32| ((at / LINE_H).round() * LINE_H).clamp(0.0, most);
 
-        if std::mem::take(&mut self.settle) {
-            let one = pen.width(&"0".into(), Face::Code, BODY, window);
-            self.widest = shown.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * one;
-            if let Some(first) = shown.calls.iter().chain(&shown.writes).min() {
-                let at = first.saturating_sub(shown.start) as f32 * LINE_H;
-                self.scroll = Tween::fixed((at - code.h * 0.3).clamp(0.0, most));
-            }
+        if std::mem::take(&mut self.settle)
+            && let Some(first) = shown.calls.iter().chain(&shown.writes).min()
+        {
+            let at = self.top_of(first.saturating_sub(shown.start) as usize);
+            self.scroll = Tween::fixed(whole(at - code.h * 0.3));
         }
         if let Some(walk) = &mut self.walk
             && std::mem::take(&mut walk.follow)
@@ -399,13 +444,12 @@ impl Drawer {
             let on = top - self.scroll.target();
             let fits = on >= code.h * 0.06 && on + height <= code.h * 0.86;
             if !fits {
-                self.scroll.retarget((top - code.h * 0.2).clamp(0.0, most), crate::geom::moving(GLIDE), now);
+                self.scroll.retarget(whole(top - code.h * 0.2), crate::geom::moving(GLIDE), now);
             }
         }
         let scroll = self.scroll.value(now).clamp(0.0, most);
         // Where the light is now, in pixels from the top of the code.
         let lit = self.walk.as_ref().map(|w| (w.top.value(now), w.height.value(now)));
-        let across = self.across;
         clipped(window, &code, |window| {
             if let Some((top, height)) = lit {
                 let band = Rect { x: code.x + 1.0, y: code.y + top - scroll, w: code.w - 1.0, h: height };
@@ -414,8 +458,8 @@ impl Drawer {
             }
             let first = (scroll / LINE_H).floor().max(0.0) as usize;
             let count = (code.h / LINE_H) as usize + 2;
-            let rows = || shown.lines.iter().enumerate().skip(first).take(count).map(|(n, line)| (n, line, shown.start + n as u32, code.y + n as f32 * LINE_H - scroll));
-            for (_, _, number, y) in rows() {
+            let rows = || self.rows.iter().enumerate().skip(first).take(count).map(|(at, &(n, from, to, inset))| (at, n, (from, to, inset), shown.start + n as u32, code.y + at as f32 * LINE_H - scroll));
+            for (_, _, (from, ..), number, y) in rows() {
                 let writes = shown.writes.contains(&number);
                 if lit.is_none() && (writes || shown.calls.contains(&number)) {
                     fill(window, &Rect { x: code.x + 1.0, y, w: code.w - 1.0, h: LINE_H }, col(if writes { WRITES_LINE } else { L3 }, 1.0));
@@ -424,32 +468,38 @@ impl Drawer {
                 if shown.changed.iter().any(|(a, b)| number >= *a && number <= *b) {
                     fill(window, &Rect { x: code.x + 1.0, y, w: 2.0, h: LINE_H }, col(SOFT, 1.0));
                 }
+                // A line has one number, however many rows it takes.
+                if from > 0 {
+                    continue;
+                }
                 let tint = if writes { WRITES } else if shown.calls.contains(&number) { ACCENT_TEXT } else { SOFT };
                 pen.text_to(&number.to_string().into(), Face::Code, code.x + GUTTER - 12.0, y + 0.5, BODY, col(tint, 1.0), window, cx);
             }
-            clipped(window, &Rect { x: code.x + GUTTER, w: code.w - GUTTER, ..code }, |window| {
-                for (n, line, _, y) in rows() {
+            clipped(window, &Rect { x: code.x + GUTTER, w: code.w - GUTTER - 8.0, ..code }, |window| {
+                for (at, n, (from, to, inset), _, y) in rows() {
+                    let line = &shown.lines[n];
                     // During a walkthrough the light decides what is bright: a
                     // line is as bright as it is far inside the band.
                     let bright = lit.map_or(1.0, |(top, height)| {
-                        let mid = (n as f32 + 0.5) * LINE_H;
+                        let mid = (at as f32 + 0.5) * LINE_H;
                         0.55 + 0.45 * ((mid - top).min(top + height - mid) / (LINE_H * 0.5) + 1.0).clamp(0.0, 1.0)
                     });
-                    let x = code.x + GUTTER - across;
+                    let x = code.x + GUTTER + inset as f32 * one;
+                    let part: SharedString = if (from, to) == (0, line.len()) { line.clone() } else { line[from..to].to_string().into() };
                     match self.tones.get(n) {
                         Some(spans) => {
                             let face = |tone| if tone == crate::syntax::Tone::Comment { Face::Note } else { Face::Code };
-                            let runs: Vec<(usize, Face, gpui::Hsla)> = spans.iter().map(|&(len, tone)| (len, face(tone), col(syntax(tone), bright))).collect();
-                            pen.runs(line, x, y + 0.5, BODY, &runs, window, cx);
+                            let runs: Vec<(usize, Face, gpui::Hsla)> = within(spans, from, to).map(|(len, tone)| (len, face(tone), col(syntax(tone), bright))).collect();
+                            pen.runs(&part, x, y + 0.5, BODY, &runs, window, cx);
                         }
                         None => {
-                            pen.text(line, Face::Code, x, y + 0.5, BODY, col(TEXT, bright), window, cx);
+                            pen.text(&part, Face::Code, x, y + 0.5, BODY, col(TEXT, bright), window, cx);
                         }
                     }
                 }
             });
             if shown.cut > 0 {
-                let y = code.y + shown.lines.len() as f32 * LINE_H - scroll + 8.0;
+                let y = code.y + self.rows.len() as f32 * LINE_H - scroll + 8.0;
                 pen.text(&format!("{} more lines", shown.cut).into(), Face::Plain, code.x + GUTTER, y, SMALL, col(SOFT, 1.0), window, cx);
             }
             scrollbar(window, &code, tall, scroll);
@@ -537,5 +587,92 @@ impl Drawer {
             ));
         }
         Some(out)
+    }
+}
+
+/// A line of code in rows of so many letters at most: the bytes of each row,
+/// and how far in it starts. It is broken where the code comes apart, and
+/// inside a name only if there is no other way; what follows is set in under it.
+fn folded(line: &str, fits: usize) -> Vec<(usize, usize, usize)> {
+    let at: Vec<(usize, char)> = line.char_indices().collect();
+    if at.len() <= fits {
+        return vec![(0, line.len(), 0)];
+    }
+    let indent = at.iter().take_while(|c| c.1 == ' ').count();
+    // The words of a comment stay under each other.
+    let mark = line.trim_start();
+    let mark = ["/// ", "//! ", "// ", "# ", "* "].iter().find(|m| mark.starts_with(**m)).map(|m| m.len());
+    let inset = (indent + mark.unwrap_or(4)).min(fits / 2);
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // Whether a row may end before the letter at `i`: well, or at all.
+    let well = |i: usize| matches!(at[i - 1].1, ' ' | ',' | '(' | '{' | '[' | ';') || (at[i].1 == '.' && at[i - 1].1 != '.' && !at[i - 1].1.is_ascii_digit());
+    let apart = |i: usize| at[i].1 != ' ' && !(word(at[i - 1].1) && word(at[i].1)) && at[i - 1].1 != at[i].1;
+    let mut rows = Vec::new();
+    let mut from = 0;
+    while from < at.len() {
+        let hang = if from == 0 { 0 } else { inset };
+        let room = fits - hang;
+        let mut to = (from + room).min(at.len());
+        if to < at.len() {
+            // Not so early that the row is all but empty.
+            let begun = from + if from == 0 { indent } else { 0 };
+            let least = |share: f32| (begun + ((from + room).saturating_sub(begun) as f32 * share) as usize).max(from + 1);
+            let cut = (least(0.5)..=to).rev().find(|&i| well(i)).or_else(|| (least(0.2)..=to).rev().find(|&i| apart(i)));
+            to = cut.unwrap_or(to);
+        }
+        let byte = |i: usize| at.get(i).map_or(line.len(), |c| c.0);
+        rows.push((byte(from), byte(to), hang));
+        from = to;
+        while at.get(from).is_some_and(|c| c.1 == ' ') {
+            from += 1;
+        }
+    }
+    rows
+}
+
+/// The colours of a part of a line, from those of all of it.
+fn within(spans: &[crate::syntax::Span], from: usize, to: usize) -> impl Iterator<Item = crate::syntax::Span> + '_ {
+    let mut start = 0;
+    spans.iter().filter_map(move |&(len, tone)| {
+        let (a, b) = (start.max(from), (start + len).min(to));
+        start += len;
+        (b > a).then(|| (b - a, tone))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::Tone;
+
+    #[test]
+    fn a_long_line_is_folded_and_loses_nothing_but_spaces() {
+        assert_eq!(folded("let a = 1;", 20), [(0, 10, 0)]);
+        let line = "    let found = things.iter().filter(|t| t.name == name).map(short, \u{e9}long).collect::<Vec<_>>();";
+        for fits in [24, 30, 47, 80] {
+            let rows = folded(line, fits);
+            assert!(rows.len() > 1);
+            let mut end = 0;
+            for &(from, to, inset) in &rows {
+                assert!(line[end..from].trim().is_empty(), "left out {:?}", &line[end..from]);
+                assert!(line[from..to].chars().count() + inset <= fits);
+                end = to;
+            }
+            assert_eq!(end, line.len());
+        }
+        // Never through a name where there is another place.
+        let line = "  const booking = await this.bookingGuestsService.addGuests(bookingUid, body, user);";
+        let rows: Vec<&str> = folded(line, 54).iter().map(|r| &line[r.0..r.1]).collect();
+        assert_eq!(rows, ["  const booking = await this.bookingGuestsService", ".addGuests(bookingUid, body, user);"]);
+        assert_eq!(folded("    // one two three four five six", 24).last().map(|r| r.2), Some(7));
+        // One long word is cut where it has to be.
+        assert_eq!(folded(&"x".repeat(70), 30).iter().map(|r| r.1 - r.0).sum::<usize>(), 70);
+    }
+
+    #[test]
+    fn a_part_of_a_line_keeps_its_colours() {
+        let spans = [(4, Tone::Keyword), (6, Tone::Plain), (5, Tone::Text)];
+        assert_eq!(within(&spans, 2, 12).collect::<Vec<_>>(), [(2, Tone::Keyword), (6, Tone::Plain), (2, Tone::Text)]);
+        assert_eq!(within(&spans, 10, 15).collect::<Vec<_>>(), [(5, Tone::Text)]);
     }
 }

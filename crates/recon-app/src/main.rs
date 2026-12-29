@@ -3,6 +3,7 @@
 //! `recon-app [folder] [--db <index file>]`. With no folder it opens the one
 //! that was open last, and failing that asks for one.
 
+mod about;
 mod canvas;
 mod changed;
 mod chat;

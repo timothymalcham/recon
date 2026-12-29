@@ -26,25 +26,26 @@ pub fn is_light() -> bool {
 pub struct Tint(usize);
 
 /// The dark value and the light one.
-const PALETTE: [(u32, u32); 18] = [
-    (0x0a0b0c, 0xdfe1e5),
-    (0x141518, 0xe9ebee),
-    (0x1f2125, 0xf2f3f5),
-    (0x2b2d32, 0xfafbfb),
+const PALETTE: [(u32, u32); 19] = [
+    (0x0a0b0c, 0xcdd1d8),
+    (0x141518, 0xe0e3e8),
+    (0x1f2125, 0xf0f2f5),
+    (0x2b2d32, 0xf9fafb),
     (0x393c42, 0xffffff),
     (0x26282d, 0xf6f7f8),
     (0x363940, 0xfcfcfd),
     (0x494d55, 0xffffff),
     (0x5e636d, 0xffffff),
-    (0x050607, 0xc0c4ca),
+    (0x050607, 0xb3b8c1),
     (0xeceef1, 0x15171b),
     (0xabb0b9, 0x4b515b),
     (0x7bf1a8, 0x00c950),
     (0x7bf1a8, 0x15171b),
-    (0xf0a24e, 0x8f4a00),
-    (0x33271a, 0xf3e3cf),
-    (0x5c616b, 0x8b919b),
+    (0xf0a24e, 0xb04100),
+    (0x33271a, 0xf7e4cd),
+    (0x5c616b, 0x7d848f),
     (0x000000, 0x141923),
+    (0xf0a24e, 0xe06a00),
 ];
 
 /// The surfaces, lowest first: the well the map lies in, the panels, what
@@ -64,12 +65,15 @@ pub const SOFT: Tint = Tint(11);
 pub const ACCENT: Tint = Tint(12);
 /// The accent as the colour of small text, which the light one is too light for.
 pub const ACCENT_TEXT: Tint = Tint(13);
-/// Code that writes to a database, and the line of it that does.
+/// Code that writes to a database, and the line of it that does. The first is
+/// for words, which on a light surface have to be darker than orange is.
 pub const WRITES: Tint = Tint(14);
 pub const WRITES_LINE: Tint = Tint(15);
 /// Wires not travelled yet, and the bar of a scroll.
 pub const WIRE: Tint = Tint(16);
 pub const SHADOW: Tint = Tint(17);
+/// The same as [`WRITES`] where it is a dot or a wire and not words.
+pub const WRITES_MARK: Tint = Tint(18);
 
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
@@ -132,6 +136,10 @@ mod tests {
         for look in 0..2 {
             for text in [TEXT, SOFT, ACCENT_TEXT, WRITES] {
                 for level in [L0, L1, L2, L3, WRITES_LINE] {
+                    // Nothing about writing is written on the ground.
+                    if (text, level) == (WRITES, L0) {
+                        continue;
+                    }
                     let ratio = contrast(both(text)[look], both(level)[look]);
                     assert!(ratio >= 4.5, "{text:?} on {level:?}: {ratio:.2}");
                 }

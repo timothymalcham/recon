@@ -142,6 +142,35 @@ impl Pen {
         }
     }
 
+    /// As `fit`, but both ends are kept: names that start alike often end differently.
+    pub fn fit_ends(&self, text: &str, face: Face, size: Size, room: f32, window: &mut Window) -> SharedString {
+        let whole: SharedString = text.to_string().into();
+        if self.width(&whole, face, size, window) <= room {
+            return whole;
+        }
+        let end = self.fit_end(text, face, size, room * 0.55, window);
+        let end = end.trim_start_matches('\u{2026}').to_string();
+        let left = room - self.width(&end.clone().into(), face, size, window);
+        format!("{}{end}", self.fit(text, face, size, left, window)).into()
+    }
+
+    /// As `fit`, for a call: where its name, which ends at `reach`, would be
+    /// cut off, what it is called on is left out instead, a part at a time.
+    pub fn fit_call(&self, text: &str, reach: usize, size: Size, room: f32, window: &mut Window) -> SharedString {
+        let mut from = 0;
+        loop {
+            let said = if from == 0 { text.to_string() } else { format!("\u{2026}{}", &text[from..]) };
+            let name_end = reach.saturating_sub(from) + if from == 0 { 0 } else { '\u{2026}'.len_utf8() };
+            let shown: SharedString = said.get(..name_end).unwrap_or("").to_string().into();
+            // With room for the mark that says it goes on.
+            let next = text.get(from..reach).and_then(|t| t.find(['.', ':'])).map(|at| from + at + 1);
+            match next.filter(|_| self.width(&shown, Face::Code, size, window) + 8.0 > room) {
+                Some(next) => from = next + text[next..].len() - text[next..].trim_start_matches([':', '.']).len(),
+                None => return self.fit(&said, Face::Code, size, room, window),
+            }
+        }
+    }
+
     /// As `fit`, but what is left out is the middle, up to where the last part
     /// of a path starts: `/bookings/…/guests`.
     pub fn fit_middle(&self, text: &str, face: Face, size: Size, room: f32, window: &mut Window) -> SharedString {

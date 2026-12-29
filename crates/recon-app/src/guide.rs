@@ -105,6 +105,8 @@ enum Look {
     Route { chosen: bool, writes: bool },
     /// A program, command, library or function, set in by so much.
     Place { chosen: bool, indent: f32 },
+    /// What several paths under it come to.
+    Ways { indent: f32 },
     /// Another path from the chosen entry point.
     Way { chosen: bool, writes: bool, indent: f32 },
     TableHeads,
@@ -230,6 +232,26 @@ pub fn touches(flow: &Flow) -> (String, bool) {
         parts.retain(|p| p != "sends the reply");
     }
     (parts.join(", "), writes)
+}
+
+/// The paths that come to the same, together, in the order each is first come to.
+fn alike(named: &[(String, bool)]) -> Vec<(&str, Vec<usize>)> {
+    let mut out: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (f, (said, _)) in named.iter().enumerate() {
+        match out.iter_mut().find(|(other, _)| *other == said) {
+            Some((_, them)) => them.push(f),
+            None => out.push((said, vec![f])),
+        }
+    }
+    out
+}
+
+/// A name from where it parts with the one most like it, at the start of a
+/// word, if they have more than a word or so in common.
+fn parted<'a>(name: &'a str, others: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let shared = others.filter(|o| *o != name).map(|o| name.bytes().zip(o.bytes()).take_while(|(a, b)| a == b).count()).max()?;
+    let at = (1..=shared.min(name.len().saturating_sub(1))).rev().find(|&i| name.is_char_boundary(i) && (name[i..].starts_with(char::is_uppercase) || name[..i].ends_with('_')))?;
+    (at >= 10).then(|| &name[at..])
 }
 
 /// With its first letter a capital one.
@@ -710,17 +732,36 @@ impl Guide {
             return;
         }
         let named: Vec<(String, bool)> = self.flows.iter().map(touches).collect();
-        for (f, flow) in self.flows.iter().enumerate() {
-            let (said, writes) = &named[f];
-            let last = flow.hops.last().map(|h| crate::canvas::short(&h.name).to_string()).unwrap_or_default();
-            let said = if said.is_empty() { last.clone() } else { sentence(said) };
-            let room = list.width - RIGHT - 12.0 - indent;
-            let name = list.pen.fit(&said, Face::Plain, BODY, room, window);
-            // Two that come to the same are told apart by the function that does it.
-            let twin = named.iter().filter(|n| n.0 == named[f].0).count() > 1 && said != last;
-            let left = room - list.pen.width(&name, Face::Plain, BODY, window) - 8.0;
-            let by = if twin && left > 40.0 { list.pen.fit(&last, Face::Plain, SMALL, left, window) } else { "".into() };
-            list.push(ROW, Some(Act::Flow(f)), Look::Way { chosen: self.flow == Some(f), writes: *writes, indent }, name, by, "".into());
+        for (said, them) in alike(&named) {
+            let same = them.len() > 1 && !said.is_empty();
+            // Those that come to the same are listed under it, by the functions that do it.
+            let indent = if same {
+                let said = list.pen.fit(&sentence(said), Face::Plain, SMALL, list.width - RIGHT - 28.0 - indent, window);
+                list.push(ROW, None, Look::Ways { indent }, said, them.len().to_string().into(), "".into());
+                indent + 10.0
+            } else {
+                indent
+            };
+            let ends: Vec<Vec<&str>> = them.iter().map(|&f| self.flows[f].hops.iter().rev().map(|h| crate::canvas::short(&h.name)).collect()).collect();
+            for (n, &f) in them.iter().enumerate() {
+                let last = ends[n].first().copied().unwrap_or_default();
+                let writes = named[f].1;
+                let name = if same || said.is_empty() { last.to_string() } else { sentence(said) };
+                let room = list.width - RIGHT - 12.0 - indent;
+                let long = list.pen.width(&name.clone().into(), Face::Plain, BODY, window) > room;
+                let own = parted(&name, ends.iter().filter_map(|end| end.first().copied())).filter(|_| same && long);
+                let name = if let Some(own) = own {
+                    list.pen.fit(&format!("\u{2026}{own}"), Face::Plain, BODY, room, window)
+                } else if same {
+                    list.pen.fit_ends(&name, Face::Plain, BODY, room, window)
+                } else { list.pen.fit(&name, Face::Plain, BODY, room, window) };
+                // The same function by two ways: by the first that is not on both.
+                let twin = ends.iter().enumerate().find(|(m, end)| *m != n && end.first() == ends[n].first()).map(|(_, end)| end);
+                let through = twin.and_then(|twin| ends[n].iter().enumerate().find(|(i, hop)| twin.get(*i) != Some(hop)).map(|(_, hop)| format!("from {hop}")));
+                let left = room - list.pen.width(&name, Face::Plain, BODY, window) - 8.0;
+                let by = through.filter(|_| left > 40.0).map(|t| list.pen.fit(&t, Face::Plain, SMALL, left, window)).unwrap_or_default();
+                list.push(ROW, Some(Act::Flow(f)), Look::Way { chosen: self.flow == Some(f), writes, indent }, name, by, "".into());
+            }
         }
         list.y += 4.0;
     }
@@ -1022,7 +1063,7 @@ impl Guide {
             let y = rail.y + rail.h - FOOT_H;
             rule(window, rail.x, y, rail.w - 1.0, col(LOW, 1.0));
             rule(window, rail.x, y + 1.0, rail.w - 1.0, col(top_of(L1), 1.0));
-            dot(window, rail.x + 17.0, y + 15.5, 6.0, col(crate::theme::WRITES, 1.0));
+            dot(window, rail.x + 17.0, y + 15.5, 6.0, col(crate::theme::WRITES_MARK, 1.0));
             pen.text(&"Writes data".into(), Face::Plain, rail.x + 26.0, y + 7.0, SMALL, col(SOFT, 1.0), window, cx);
         }
     }
@@ -1083,12 +1124,16 @@ impl Guide {
                 pen.text(&row.first, Face::Plain, x + LEFT, y + 10.0, SMALL, soft, window, cx);
                 pen.text_to(&row.second, Face::Plain, right, y + 10.0, SMALL, soft, window, cx);
             }
+            Look::Ways { indent } => {
+                pen.text(&row.first, Face::Plain, x + indent, sy, SMALL, soft, window, cx);
+                pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
+            }
             Look::Route { writes, .. } => {
                 pen.text(&row.second, Face::Plain, x + LEFT, sy, SMALL, soft, window, cx);
                 pen.text(&row.first, Face::Plain, x + LEFT + VERB, ty, BODY, text, window, cx);
                 pen.text_to(&row.third, Face::Plain, if writes { right - 14.0 } else { right }, sy, SMALL, soft, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES, 1.0));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, 1.0));
                 }
             }
             Look::Place { indent, .. } => {
@@ -1102,7 +1147,7 @@ impl Guide {
                 let w = pen.text(&row.first, Face::Plain, x + indent, ty, BODY, if chosen { text } else { soft }, window, cx);
                 pen.text(&row.second, Face::Plain, x + indent + w + 8.0, sy, SMALL, soft, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES, 1.0));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, 1.0));
                 }
             }
             Look::TableHeads => {
@@ -1128,8 +1173,17 @@ impl Guide {
                 pen.text(&row.first, Face::Plain, x + indent, y, size, ink, window, cx);
             }
             Look::Link => {
-                pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
-                pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
+                // What there is to press is underlined: the word at the end if there is one.
+                let w = pen.text(&row.first, Face::Plain, x + LEFT, ty, BODY, text, window, cx);
+                let line = if over { text } else { col(crate::theme::WIRE, 1.0) };
+                if row.act.is_none() {
+                    pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
+                } else if row.second.is_empty() {
+                    rule(window, x + LEFT, ty + BODY.line - 1.0, w, line);
+                } else {
+                    let w = pen.text_to(&row.second, Face::Plain, right, sy, SMALL, if over { text } else { soft }, window, cx);
+                    rule(window, right - w, sy + SMALL.line - 1.0, w, line);
+                }
             }
             Look::File { open } => {
                 pen.text(&row.first, if open { Face::Strong } else { Face::Plain }, x + LEFT, ty, BODY, if row.act.is_some() { text } else { soft }, window, cx);
@@ -1252,6 +1306,14 @@ mod tests {
     }
 
     #[test]
+    fn names_that_begin_alike_are_told_apart() {
+        let both = ["getByUidWithAttendeesAndUserAndEvent", "getByUidWithAttendeesWithBookingSeatAndUserAndEvent", "getRecurringByUid"];
+        let of = |n: usize| super::parted(both[n], both.iter().copied());
+        assert_eq!((of(0), of(1), of(2)), (Some("AndUserAndEvent"), Some("WithBookingSeatAndUserAndEvent"), None));
+        assert_eq!(super::parted("", ["a"].into_iter()), None);
+    }
+
+    #[test]
     fn each_kind_of_boundary_gets_a_place_before_any_gets_two() {
         let found = vec![
             flow(Boundary::Filesystem, "std::fs"),
@@ -1264,6 +1326,12 @@ mod tests {
         let kept: Vec<String> = varied(found, 4).iter().map(|f| touches(f).0).collect();
         // One of each, then a second for files; in the order the index ranked them.
         assert_eq!(kept, vec!["uses files (std::fs)", "uses files (std::fs)", "calls the network (reqwest)", "runs another program (std::process::Command)"]);
+    }
+
+    #[test]
+    fn paths_that_come_to_the_same_are_put_together() {
+        let named = ["a", "b", "a", "c", "b"].map(|s| (s.to_string(), false));
+        assert_eq!(alike(&named), [("a", vec![0, 2]), ("b", vec![1, 4]), ("c", vec![3])]);
     }
 
     #[test]
