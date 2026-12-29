@@ -332,7 +332,7 @@ impl MapView {
         // The names on it come once those that were there have gone.
         let told = |seen: f32| ((seen - HANDOVER) / (1.0 - HANDOVER)).clamp(0.0, 1.0);
         for (name, x, y) in &self.plan.heads {
-            self.pen.text(&(*name).into(), Face::Plain, area.x + x, area.y + y, SMALL, col(SOFT, told(fresh) * alpha), window, cx);
+            self.pen.text(&(*name).into(), Face::Strong, area.x + x, area.y + y + 3.0, TITLE, col(TEXT, told(fresh) * alpha), window, cx);
         }
         for card in &self.doors {
             let r = match self.turn.as_ref().map(|t| (&t.how, t.start)) {
@@ -379,6 +379,9 @@ impl MapView {
         }
         let pen = &self.pen;
         raise(window, &r, look.level, if cell.block.is_some() { 4.0 } else { 8.0 }, a);
+        // What the next click goes into has the mark of what goes somewhere.
+        const INTO: f32 = 16.0;
+        let into = look.ring && (cell.part.rest || self.scene.as_ref().is_some_and(|s| s.openable(cell.part.item)));
         // Cut to the room it will have, so that a name does not flicker
         // through every shorter form of itself as its cell grows.
         let (w, h) = (cell.rect.w, cell.rect.h);
@@ -403,6 +406,8 @@ impl MapView {
             let top = if h < HEAD + 6.0 { ((h - BODY.line) / 2.0).floor() } else { 11.0 };
             // What stands for several has no name of its own.
             let (face, tint) = if cell.part.rest && !look.strong { (Face::Plain, SOFT) } else { (Face::Strong, TEXT) };
+            let into = into && pen.width(&b.name.clone().into(), face, BODY, window) <= w - 24.0 - INTO;
+            let w = if into { w - INTO } else { w };
             let name = pen.fit(&b.name, face, BODY, w - 24.0, window);
             let wide = pen.width(&name, face, BODY, window);
             let size = format!("{} lines", compact(cell.size));
@@ -428,6 +433,9 @@ impl MapView {
                     pen.text(headline, Face::Plain, r.x + x + said_w + 16.0, r.y + top + 1.5, SMALL, col(SOFT, soft), window, cx);
                 }
                 body(window, cx);
+                if into {
+                    surface::chevron(window, r.x + r.w - 16.0, r.y + top + BODY.line / 2.0, false, col(TEXT, look.ink));
+                }
             });
             return;
         };
@@ -443,6 +451,7 @@ impl MapView {
             view.block(block).and_then(|b| b.kids.iter().find(|k| k.item == cell.part.item)).map(|k| k.name.clone()).unwrap_or_default()
         };
         let face = if look.strong { Face::Strong } else { Face::Plain };
+        let into = into && pen.width(&name.clone().into(), face, BODY, window) <= w - 16.0 - INTO;
         let cut = pen.fit(&name, face, BODY, w - 16.0, window);
         // Three letters and an ellipsis say nothing.
         if cut.as_ref() != name && cut.chars().count() < 5 {
@@ -457,6 +466,9 @@ impl MapView {
                 pen.text(said, Face::Plain, r.x + 10.0, r.y + 27.0, SMALL, *ink, window, cx);
             }
             body(window, cx);
+            if into {
+                surface::chevron(window, r.x + r.w - 14.0, r.y + top + BODY.line / 2.0, false, col(TEXT, look.ink));
+            }
         });
     }
 
@@ -701,6 +713,8 @@ impl MapView {
         /// Around a name, and between two of them.
         const IN: f32 = 10.0;
         const APART: f32 = 18.0;
+        // Only a button has an edge for its name to stand off from.
+        let inset = |hot: &Option<Hot>| if hot.is_some() { IN } else { 0.0 };
         let pen = &self.pen;
         let trail = if self.timeline.is_open() { vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default()))), ("Timeline".to_string(), None)] } else { self.crumbs() };
         let last = trail.len() - 1;
@@ -711,10 +725,10 @@ impl MapView {
         let count = self.guide.flows.len();
         let ways: Option<SharedString> = (self.playing() && self.pointed.is_none() && count > 1).then(|| format!("Path {} of {count}", self.guide.flow.unwrap_or(0) + 1).into());
         let ways_w = ways.as_ref().map_or(0.0, |w| pen.width(w, Face::Plain, BODY, window) + 36.0);
-        let right = right - if ways.is_some() { ways_w + 10.0 } else { 0.0 };
+        let right = right - if ways.is_some() { ways_w + 16.0 } else { 0.0 };
         // Where there is no room for all of it, what is left out is the middle.
         let wide = |trail: &[(String, Option<Hot>)], window: &mut Window| -> f32 {
-            let names: f32 = trail.iter().map(|(name, _)| pen.width(&name.clone().into(), Face::Plain, BODY, window) + IN * 2.0).sum();
+            let names: f32 = trail.iter().map(|(name, hot)| pen.width(&name.clone().into(), Face::Plain, BODY, window) + inset(hot) * 2.0).sum();
             names + APART * trail.len().saturating_sub(1) as f32
         };
         let mut at = 1;
@@ -727,14 +741,16 @@ impl MapView {
             at = 1;
         }
         let last = trail.len() - 1;
+        let plain = trail[last].1.is_none();
         for (n, (name, hot)) in trail.into_iter().enumerate() {
             let here = n == last && last > 0;
             let face = if here && hot.is_none() { Face::Strong } else { Face::Plain };
             // Something is left for those after it.
             let after = if n < last { 64.0 } else { 0.0 };
-            let name = pen.fit_middle(&name, face, BODY, (right - x - IN * 2.0 - after).max(0.0), window);
-            let w = pen.width(&name, face, BODY, window) + IN * 2.0;
-            if x + w > right + 1.0 || w <= IN * 2.0 + 10.0 && name.as_ref() == "\u{2026}" && here {
+            let around = inset(&hot) * 2.0;
+            let name = pen.fit_middle(&name, face, BODY, (right - x - around - after).max(0.0), window);
+            let w = pen.width(&name, face, BODY, window) + around;
+            if x + w > right + 1.0 || w <= around + 10.0 && name.as_ref() == "\u{2026}" && here {
                 break;
             }
             let r = Rect { x, y, w, h: BUTTON_H };
@@ -742,9 +758,7 @@ impl MapView {
                 button(window, &r, self.hot_hover == Some(hot), 1.0);
                 self.hot.push((r, hot));
             }
-            // What is not a button starts where the edge of one would.
-            let text_x = if n == 0 && hot.is_none() { x } else { x + IN };
-            pen.text(&name, face, text_x, y + 6.0, BODY, col(if hot.is_some() || n == last { TEXT } else { SOFT }, 1.0), window, cx);
+            pen.text(&name, face, x + around / 2.0, y + 6.0, BODY, col(if hot.is_some() || n == last { TEXT } else { SOFT }, 1.0), window, cx);
             x += w;
             if n < last {
                 surface::chevron(window, x + APART / 2.0, y + BUTTON_H / 2.0, false, col(SOFT, 1.0));
@@ -752,7 +766,7 @@ impl MapView {
             }
         }
         if let Some(said) = ways {
-            let r = Rect { x: x + 6.0, y, w: ways_w, h: BUTTON_H };
+            let r = Rect { x: x + if plain { 14.0 } else { 8.0 }, y, w: ways_w, h: BUTTON_H };
             button(window, &r, self.guide.ways_open || self.hot_hover == Some(Hot::Ways), 1.0);
             pen.text(&said, Face::Plain, r.x + 12.0, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
             surface::chevron(window, r.x + r.w - 15.0, y + BUTTON_H / 2.0 + 0.5, true, col(SOFT, 1.0));

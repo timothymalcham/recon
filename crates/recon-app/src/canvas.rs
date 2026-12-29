@@ -248,6 +248,9 @@ pub struct MapView {
     code_stale: bool,
     pub chat: Chat,
     press: Option<Press>,
+    /// The click before went into something, so what is under the pointer now
+    /// is not what a double click was aimed at.
+    went_in: bool,
     /// What can be pressed outside the panels, as drawn in the last frame.
     pub(crate) hot: Vec<(Rect, Hot)>,
     pub(crate) hot_hover: Option<Hot>,
@@ -437,6 +440,7 @@ impl MapView {
             code_stale: true,
             chat: Chat::default(),
             press: None,
+            went_in: false,
             hot: Vec::new(),
             hot_hover: None,
             ai: None,
@@ -1786,10 +1790,10 @@ impl MapView {
     }
 
     /// A click at a point in the window, as the mouse would make it.
-    pub fn click_at(&mut self, x: f32, y: f32) {
+    pub fn click_at(&mut self, x: f32, y: f32, click_count: usize) {
         let position = point(px(x), px(y));
-        self.mouse_down(&MouseDownEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1, first_mouse: false });
-        self.mouse_up(&MouseUpEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1 });
+        self.mouse_down(&MouseDownEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count, first_mouse: false });
+        self.mouse_up(&MouseUpEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count });
     }
 
     /// A turn of the wheel at a point in the window.
@@ -1943,14 +1947,18 @@ impl MapView {
         }
     }
 
-    /// A click selects what is clicked, whatever that is, or lets go of it if
-    /// it is selected. Twice looks into it.
+    /// A click selects what is clicked, whatever that is. The next one on it
+    /// goes into it, whether at once or later. A click beside everything lets go.
     fn click_part(&mut self, part: Part, twice: bool) {
-        if twice {
+        if twice && self.went_in {
+            return;
+        }
+        self.went_in = twice || self.selected == Some(part);
+        if self.went_in {
             self.open_part(part);
             return;
         }
-        self.select((self.selected != Some(part)).then_some(part));
+        self.select(Some(part));
         if self.code_open() && self.selected.is_some() {
             self.show_code();
         }

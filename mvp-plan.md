@@ -860,8 +860,8 @@ Not done: the moves have not been watched at full speed by hand. A path opened f
 - **Nothing is sunk into anything.** Every surface stands on the one under it. The choice between Code and Ask, and those in the settings, are flat words with the chosen one raised.
 - **A line under the map says what is looked at.** What is pointed at or selected is said there in full: its size, what it is for or what it holds, and what can be done with it. The bar has only where the reader is and where they can go.
 - **Routes, Tables and Changes are buttons** over the map, and no longer look like blocks of code.
-- **A click selects what was clicked**, a second lets go of it, and a double click looks inside. A click on a file used to select the package it is in.
-- **The map says less.** One size of name, always whole but for a few in the smallest window: a part without room for its name goes in with "12 more". A description is shown where all of it fits or not at all.
+- **A click selects what was clicked, and the next click on it goes inside**, as a double click does. What is selected has an arrow in its corner if there is something inside it. A click beside everything, or Escape, lets go. A click on a file used to select the package it is in.
+- **The map says less.** The groups of blocks have titles in the largest size. Blocks have one size of name, always whole but for a few in the smallest window: a part without room for its name goes in with "12 more". A description is shown where all of it fits or not at all.
 - **The page of routes says what each one does and what it touches**, from the comment over it and the paths from it, read on a thread the first time the page is opened. Where there are too many for that (cal.com's 362), it is said under the page for the one pointed at. A start that comes from the settings, as in `/{settings.API_V1_STR}/users`, is a heading like any other.
 - **A path ends in one short line for each thing it touches.** The small map only outlines where the reader is.
 - **Uses are said in words**: "Used by canvas.rs 32 times".

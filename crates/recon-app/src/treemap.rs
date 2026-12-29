@@ -7,7 +7,7 @@ use crate::scene::{Part, View};
 const SIDE: f32 = 16.0;
 const TOP: f32 = 14.0;
 /// The height of a heading, and the space between blocks.
-const LABEL: f32 = 26.0;
+const LABEL: f32 = 34.0;
 const GAP: f32 = 10.0;
 /// A heading's blocks are never squeezed flatter than this.
 const FLAT: f32 = 52.0;

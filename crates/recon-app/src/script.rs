@@ -12,7 +12,7 @@
 //! map what the page is about), `ways` (list the paths from where this one
 //! starts), `entry:<name>` (click an entry point), `flow:<n>` (choose its nth path), `step:<n>`, `play` (play
 //! or pause), `code` (open or close the code panel) and `closeflow`.
-//! `click:<x>,<y>`, `point:<x>,<y>`, `wheel:<x>,<y>,<dy>` and `key:<name>` go
+//! `click:<x>,<y>`, `double:<x>,<y>`, `point:<x>,<y>`, `wheel:<x>,<y>,<dy>` and `key:<name>` go
 //! through the same handlers as the mouse and keyboard.
 //!
 //! For the chat: `chat` (open or close it), `type:<text>` (into the question
@@ -365,10 +365,14 @@ impl Script {
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 400);
                 }
-                "click" | "wheel" => {
+                "click" | "double" | "wheel" => {
                     let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
                     match (verb, n.as_slice()) {
-                        ("click", [x, y]) => view.click_at(*x, *y),
+                        ("click", [x, y]) => view.click_at(*x, *y, 1),
+                        ("double", [x, y]) => {
+                            view.click_at(*x, *y, 1);
+                            view.click_at(*x, *y, 2);
+                        }
                         ("wheel", [x, y, dy]) => view.wheel_at(*x, *y, *dy),
                         _ => eprintln!("script: {verb} needs numbers, got {arg:?}"),
                     }
