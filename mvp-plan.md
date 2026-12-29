@@ -784,7 +784,20 @@ Not done:
 - A Django relation followed backwards (`user.entry_set.all()`), and a manager's own `self.filter()`, name no table.
 - Drizzle, tables made with SQLAlchemy's `Table(...)`, and SQL kept in a constant or built up in pieces.
 - The same table named by its model in one place and in SQL in another is two entries when the names differ by more than case. cal.com's `User` is the table `users`, and three functions that name it so are listed apart.
-- The rail has no list of tables to click. It is on the command line only.
+
+**Phase 14. Tables in the rail.** **Built, and checked by tests, by walking the other way on three projects, and by script in the app on five. No model was called.** Phase 13 could say who touches a table on the command line only.
+
+- **A Tables section** sits above the entry points, with the most used tables first and how many functions read and write each. It is left out where the code names no table. Opening one lists the routes and programs that reach it, those that write it first, each with its way there. Clicking one plays that way on the map and ends at the table.
+- **The box at the top finds tables too.**
+- **Each way ends at a write where there is one.** The nearest function a route reaches may only read, with one that writes a step further on, so writers and readers are looked for separately.
+- **Name matches are never followed here**, only counted: "9 more may, going by a name that matches". Before, a route was judged by its cheapest way alone, so one with a sure way and a cheaper guess counted as a guess.
+- **Code outside any function counts.** A script that asks the database at its top level is now found.
+- Names that differ only in case are one table, so cal.com has 83 and not 87.
+- A table that no route or program is known to reach lists the functions that touch it instead.
+
+Checked: from each route of cal.com, the Django site and the FastAPI template whose name is its own, every path without a guess was walked forward to its end. Of the 596 pairs of a route and a table that gave, all were in the table's own list, and none was missing its write. Opening cal.com's most used table takes about 23 ms. A route added to a file while a table was open appeared in the list.
+
+Not done: opening a table does not light the files that touch it on the map, and the chat is not told which routes reach a table, only which functions touch it.
 
 ## Left out on purpose
 

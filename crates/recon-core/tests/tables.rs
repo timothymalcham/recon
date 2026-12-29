@@ -362,6 +362,83 @@ fn sql_in_the_code_names_its_tables() {
     assert_eq!(all, "notes  touched by 3 functions: 2 read, 1 write\ntags  touched by 2 functions: 1 read, 1 write\n");
     let notes = query::tables_text(&repo.store, Some("notes"), 9).unwrap();
     assert!(notes.contains("written by:\n  save  src/main.rs:13\n"), "{notes}");
-    assert!(notes.contains("entry points that come to a write: 1\n  notes  main > save\n"), "{notes}");
-    assert!(notes.contains("entry points that come to it at all: 1\n  notes  main > "), "{notes}");
+    assert!(notes.contains("entry points that write it: 1\n  notes  main > save\n"), "{notes}");
+}
+
+const ROUTES: &str = "from fastapi import FastAPI
+from sqlmodel import Session, select
+
+from app.models import Item, User
+
+app = FastAPI()
+
+
+def stored(session: Session, item: Item):
+    session.add(item)
+
+
+@app.get('/items')
+def items(session: Session):
+    return session.exec(select(Item)).all()
+
+
+@app.post('/items')
+def add(session: Session, body):
+    session.exec(select(Item)).first()
+    stored(session, body)
+
+
+@app.get('/users')
+def users(session: Session):
+    return session.exec(select(User)).all()
+
+
+@app.post('/guess')
+def guess(thing):
+    thing.archive_everything()
+
+
+class Archive:
+    def archive_everything(self, session: Session):
+        session.exec(select(User)).all()
+";
+
+/// A script whose own code, outside any function, asks the database.
+const SCRIPT: &str = "import sqlite3
+
+db = sqlite3.connect('x')
+db.execute('SELECT id FROM item')
+
+if __name__ == '__main__':
+    print('done')
+";
+
+#[test]
+fn a_table_says_which_entry_points_come_to_it() {
+    let repo = build("reach", &[("app/__init__.py", ""), ("app/models.py", SQLMODEL), ("app/api.py", ROUTES), ("count.py", SCRIPT)]);
+    let said = |table: &str| -> Vec<(String, u8, usize)> {
+        query::reach_table(&repo.store, table).unwrap().ways.iter().map(|w| (w.way.entry.name.clone(), w.access, w.way.hops.len())).collect()
+    };
+    let items = said("Item");
+    // What writes comes first, by its way to the write and not to the nearer read.
+    assert_eq!(items[0], ("POST /items".to_string(), 3, 2));
+    assert!(items.contains(&("GET /items".to_string(), 1, 1)), "{items:?}");
+    // The script says `item`, which is the same table, in code of its own.
+    assert!(items.iter().any(|w| w.0.contains("count") && w.1 == 1), "{items:?}");
+    assert_eq!(items.len(), 3, "{items:?}");
+
+    // A way that rests on a name match is counted, not listed.
+    let users = query::reach_table(&repo.store, "User").unwrap();
+    assert_eq!(said("User"), vec![("GET /users".to_string(), 1, 1)]);
+    assert_eq!(users.maybe, 1);
+
+    let tables = query::tables(&repo.store).unwrap();
+    let named: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(named, vec!["Item", "User"]);
+    assert_eq!((tables[0].readers, tables[0].writers, tables[0].users), (3, 1, 4));
+
+    // As a flow, a way ends with everything its last function does there.
+    let flow = query::flow_of_way(&repo.store, &users.ways[0].way).unwrap();
+    assert_eq!(query::tables_said(&flow.tables, 3), "reads User");
+    assert!(!flow.boundaries.is_empty());
 }

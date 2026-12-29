@@ -51,6 +51,9 @@
 //! `affected:<n>` plays the way from the nth listed entry point that runs
 //! the change to the code that changed.
 //!
+//! For the tables: `table:<name>` lists in the rail what comes to one, or
+//! puts the list away, and `table:<n>` plays the way from the nth of them.
+//!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
 //! `type` call the view directly and skip both.
@@ -344,6 +347,20 @@ impl Script {
                     match view.affected_at(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)) {
                         Some(i) => view.act(crate::guide::Act::Affected(i)),
                         None => eprintln!("script: no entry point {arg:?} runs the change"),
+                    }
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 500);
+                }
+                "table" => {
+                    // `table:<name>` lists what comes to a table; `table:<n>` plays the nth way in.
+                    match (arg.parse::<usize>(), view.guide.tables.iter().position(|t| t.name.eq_ignore_ascii_case(arg))) {
+                        (_, Some(t)) => {
+                            let started = Instant::now();
+                            view.act(crate::guide::Act::Table(t));
+                            eprintln!("table {arg}: {} ways in, in {:.1} ms", view.guide.reach.ways.len(), started.elapsed().as_secs_f32() * 1000.0);
+                            view.guide.seek_table();
+                        }
+                        (Ok(n), None) => view.act(crate::guide::Act::TableWay(n.saturating_sub(1))),
+                        _ => eprintln!("script: no table called {arg:?}"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);
                 }

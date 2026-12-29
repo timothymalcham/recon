@@ -1,7 +1,8 @@
 //! The rail down the left: where to start, where the program starts, the
 //! paths from a chosen start to code that leaves the process, the steps of a
 //! chosen path, and the domains the map is grouped into. Entry points and
-//! paths come from the index. "Start here" and the domains are the model's,
+//! paths come from the index, and so do the database tables, each with the
+//! entry points that come to it. "Start here" and the domains are the model's,
 //! asked for by the reader, shown as given and marked as such.
 
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use std::sync::Arc;
 use gpui::{App, Bounds, ContentMask, SharedString, Window, point, px, size};
 use recon_ai::cards::{Domain, Suggested};
 use recon_core::project::EntryKind;
-use recon_core::query::{EntryPoint, Flow, Hit, tables_said};
+use recon_core::model::{READS, WRITES};
+use recon_core::query::{EntryPoint, Flow, Hit, Table, TableReach, tables_said};
 use recon_core::resolve::boundary::Boundary;
 
 use crate::changed::{Loaded, Since, tint};
@@ -27,6 +29,12 @@ const PAD: f32 = 18.0;
 const FIRST: usize = 8;
 /// How many entry points that run a change are listed before "Show all".
 const FIRST_RAN: usize = 4;
+/// How many tables, and how many of the entry points that come to one, are
+/// listed before "Show all".
+const FIRST_TABLES: usize = 5;
+/// How many of the functions that touch a table are listed when no entry
+/// point is known to come to it.
+const MOST_TOUCHERS: usize = 8;
 /// How many of a changed file's functions and types are listed.
 const MOST_SYMS: usize = 18;
 /// How many paths are worked out from one start.
@@ -75,6 +83,16 @@ pub enum Act {
     Affected(usize),
     /// List every entry point that runs the change.
     AllAffected,
+    /// List what comes to the nth database table, or put the list away.
+    Table(usize),
+    /// Play the way from the nth listed entry point to the chosen table.
+    TableWay(usize),
+    /// Read the nth function that touches the chosen table.
+    TableCode(usize),
+    /// List every table, or only the first few again.
+    AllTables,
+    /// List every entry point that comes to the chosen table.
+    AllTableWays,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +118,9 @@ enum Look {
     ChangedSym { status: Status },
     /// An entry point that runs the change.
     Ran { status: Status, chosen: bool },
+    Table { chosen: bool },
+    /// An entry point that comes to the chosen table.
+    TableWay { writes: bool, chosen: bool },
 }
 
 struct Row {
@@ -171,6 +192,17 @@ pub struct Guide {
     /// its file, since two packages may each have a route called `/`.
     pub ran: Option<(String, String)>,
     ran_all: bool,
+    /// The database tables the code touches, most used first.
+    pub tables: Vec<Table>,
+    /// The table whose readers and writers are listed, and what they are.
+    pub table: Option<usize>,
+    pub reach: TableReach,
+    /// The entry point whose way to the table is on the map, as `ran`.
+    came: Option<(String, String)>,
+    tables_all: bool,
+    ways_all: bool,
+    /// Bring the chosen table into view at the next paint.
+    seek_table: bool,
 }
 
 const KINDS: [(EntryKind, &str); 4] =
@@ -198,6 +230,35 @@ pub fn touches(flow: &Flow) -> String {
         })
         .collect();
     parts.join("  +  ")
+}
+
+/// An entry point's name in the room there is. A route keeps its method and
+/// the end of its path, which say most.
+fn entry_name(pen: &Pen, name: &str, kind: EntryKind, room: f32, window: &mut Window) -> SharedString {
+    match name.split_once(' ').filter(|_| kind == EntryKind::Route) {
+        Some((method, path)) => {
+            let lead: SharedString = format!("{method} ").into();
+            let taken = pen.width(&lead, Face::Plain, 12.0, window);
+            format!("{lead}{}", pen.fit_end(path, Face::Plain, 12.0, room - taken, window)).into()
+        }
+        None => pen.fit_end(name, Face::Plain, 12.0, room, window),
+    }
+}
+
+/// What is done to a table, in a word or two.
+fn does(access: u8) -> &'static str {
+    match (access & READS != 0, access & WRITES != 0) {
+        (true, true) => "reads, writes",
+        (true, false) => "reads",
+        (false, true) => "writes",
+        (false, false) => "uses",
+    }
+}
+
+/// How many functions read a table and how many write it.
+fn table_counts(t: &Table) -> String {
+    let parts: Vec<String> = [(t.readers, "read"), (t.writers, "write")].iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    if parts.is_empty() { format!("{} use", t.users) } else { parts.join(" \u{b7} ") }
 }
 
 /// Picks `keep` flows from those found, in the order found, but taking one
@@ -345,6 +406,125 @@ impl Guide {
         self.ran.as_ref().is_some_and(|(entry, path)| *entry == a.entry && *path == a.path)
     }
 
+    /// Takes the tables. The one that was open stays open if it is still there.
+    pub fn set_tables(&mut self, tables: Vec<Table>) {
+        let open = self.table.and_then(|t| self.tables.get(t)).map(|t| t.name.clone());
+        self.table = open.and_then(|name| tables.iter().position(|t| t.name.eq_ignore_ascii_case(&name)));
+        self.tables = tables;
+        self.stale = true;
+    }
+
+    /// Lists what comes to a table, or with None puts the list away.
+    pub fn open_table(&mut self, table: Option<usize>, reach: TableReach) {
+        if self.table != table {
+            self.ways_all = false;
+        }
+        self.table = table;
+        self.reach = reach;
+        self.stale = true;
+    }
+
+    /// The chosen table was picked by name and may be far down the rail.
+    pub fn seek_table(&mut self) {
+        self.seek_table = true;
+    }
+
+    /// The entry point whose way to the table is on the map, if one is.
+    pub fn set_came(&mut self, came: Option<(String, String)>) {
+        if self.came != came {
+            self.came = came;
+            self.stale = true;
+        }
+    }
+
+    /// Whether a way to the chosen table is on the map.
+    pub fn table_playing(&self) -> bool {
+        self.came.is_some()
+    }
+
+    /// Whether this entry point's way to the table is the one on the map.
+    pub fn comes(&self, e: &EntryPoint) -> bool {
+        self.came.as_ref().is_some_and(|(entry, path)| *entry == e.name && *path == e.path)
+    }
+
+    /// The rows of "Tables", none where the code names no table. Each row's
+    /// `y` is the gap above it.
+    fn table_rows(&self, pen: &Pen, room: f32, window: &mut Window) -> Vec<Row> {
+        let mut out: Vec<Row> = Vec::new();
+        if self.tables.is_empty() {
+            return out;
+        }
+        let mut add = |gap: f32, h: f32, act: Option<Act>, look: Look, first: SharedString, second: SharedString| out.push(Row { y: gap, h, act, look, first, second });
+        add(0.0, 30.0, None, Look::Section, "TABLES".into(), self.tables.len().to_string().into());
+        let short = self.tables.len() > FIRST_TABLES + 2;
+        let limit = if self.tables_all || !short { self.tables.len() } else { FIRST_TABLES };
+        for (t, table) in self.tables.iter().enumerate() {
+            let chosen = self.table == Some(t);
+            if t >= limit && !chosen {
+                continue;
+            }
+            let count: SharedString = table_counts(table).into();
+            let count_w = pen.width(&count, Face::Plain, 10.5, window);
+            add(0.0, 25.0, Some(Act::Table(t)), Look::Table { chosen }, pen.fit(&table.name, Face::Plain, 12.5, room - 14.0 - count_w, window), count);
+            if !chosen {
+                continue;
+            }
+            let reach = &self.reach;
+            let body = Look::Body { indent: 14.0, faint: false };
+            let faint = Look::Body { indent: 14.0, faint: true };
+            let touched = if table.users == 1 { "1 function touches it.".to_string() } else { format!("{} functions touch it.", table.users) };
+            let said = if reach.ways.is_empty() {
+                format!("{touched} No route or program is known to reach it.")
+            } else {
+                format!("{touched} {} {} it:", reach.said(), if reach.ways.len() == 1 { "reaches" } else { "reach" })
+            };
+            let mut gap = 4.0;
+            for line in pen.wrap(&said, Face::Plain, 11.5, room - 18.0, window) {
+                add(std::mem::take(&mut gap), 18.0, None, body, line, "".into());
+            }
+            let ways = if self.ways_all || reach.ways.len() <= FIRST_TABLES + 1 { reach.ways.len() } else { FIRST_TABLES };
+            for (n, w) in reach.ways.iter().enumerate() {
+                let on = self.comes(&w.way.entry);
+                if n >= ways && !on {
+                    continue;
+                }
+                let does = does(w.access);
+                let does_w = pen.width(&does.into(), Face::Plain, 10.0, window);
+                let name = entry_name(pen, &w.way.entry.name, w.way.entry.kind, room - 26.0 - does_w, window);
+                add(0.0, 22.0, Some(Act::TableWay(n)), Look::TableWay { writes: w.access & WRITES != 0, chosen: on }, name, does.into());
+                let way: Vec<&str> = w.way.hops.iter().map(|h| h.name.as_str()).collect();
+                add(0.0, 17.0, Some(Act::TableWay(n)), faint, pen.fit_end(&way.join(" \u{2192} "), Face::Plain, 11.0, room - 18.0, window), "".into());
+            }
+            if reach.ways.len() > ways {
+                add(0.0, 24.0, Some(Act::AllTableWays), Look::Part, format!("Show all {}", reach.ways.len()).into(), "".into());
+            }
+            if reach.maybe > 0 {
+                let said = format!("{} more may, going by a name that matches.", reach.maybe);
+                for line in pen.wrap(&said, Face::Plain, 11.0, room - 18.0, window) {
+                    add(2.0, 16.0, None, faint, line, "".into());
+                }
+            }
+            // With no way in to show, where the code touches it is what is left.
+            if reach.ways.is_empty() {
+                for (n, by) in reach.touchers.iter().enumerate().take(MOST_TOUCHERS) {
+                    let does = does(by.access);
+                    let does_w = pen.width(&does.into(), Face::Plain, 10.0, window);
+                    let name = pen.fit_end(&by.name, Face::Plain, 12.0, room - 26.0 - does_w, window);
+                    add(0.0, 22.0, Some(Act::TableCode(n)), Look::TableWay { writes: by.access & WRITES != 0, chosen: false }, name, does.into());
+                }
+                if reach.touchers.len() > MOST_TOUCHERS {
+                    add(0.0, 18.0, None, faint, format!("and {} more functions", reach.touchers.len() - MOST_TOUCHERS).into(), "".into());
+                }
+            }
+            add(0.0, 6.0, None, faint, "".into(), "".into());
+        }
+        if short {
+            let said = if self.tables_all { "Show fewer".to_string() } else { format!("Show all {}", self.tables.len()) };
+            add(0.0, 24.0, Some(Act::AllTables), Look::All, said.into(), "".into());
+        }
+        out
+    }
+
     pub fn set_told(&mut self, told: Option<String>, asking: bool) {
         if self.told != told || self.asking_told != asking {
             (self.told, self.asking_told) = (told, asking);
@@ -392,15 +572,7 @@ impl Guide {
                 if n >= limit && !chosen {
                     continue;
                 }
-                // A route keeps its method and the end of its path, which say most.
-                let name: SharedString = match a.entry.split_once(' ').filter(|_| a.kind == EntryKind::Route) {
-                    Some((method, path)) => {
-                        let lead: SharedString = format!("{method} ").into();
-                        let taken = pen.width(&lead, Face::Plain, 12.0, window);
-                        format!("{lead}{}", pen.fit_end(path, Face::Plain, 12.0, room - 66.0 - taken, window)).into()
-                    }
-                    None => pen.fit_end(&a.entry, Face::Plain, 12.0, room - 66.0, window),
-                };
+                let name = entry_name(pen, &a.entry, a.kind, room - 66.0, window);
                 add(0.0, 22.0, Some(Act::Affected(i)), Look::Ran { status: a.status, chosen }, name, a.status.label().into());
                 let way: Vec<&str> = a.hops.iter().map(|h| h.name.as_str()).collect();
                 let way = format!("{}{}", way.join(" \u{2192} "), if a.guess { "  \u{b7}  by name" } else { "" });
@@ -599,6 +771,14 @@ impl Guide {
                 let place = if e.line > 1 { format!("{}:{}", e.path, e.line) } else { e.path.clone() };
                 push(42.0, Some(Act::Entry(i)), Look::Entry { chosen: false }, pen.fit(&e.name, Face::Strong, 13.0, room - 8.0, window), pen.fit_end(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
             }
+            let tables: Vec<usize> = (0..self.tables.len()).filter(|&t| self.tables[t].name.to_lowercase().contains(&wanted)).collect();
+            if !tables.is_empty() {
+                y += 6.0;
+                push(30.0, None, Look::Section, "TABLES".into(), tables.len().to_string().into(), &mut y);
+            }
+            for &t in tables.iter().take(6) {
+                push(25.0, Some(Act::Table(t)), Look::Table { chosen: false }, pen.fit(&self.tables[t].name, Face::Plain, 12.5, room - 110.0, window), table_counts(&self.tables[t]).into(), &mut y);
+            }
             if !self.found.is_empty() {
                 y += 6.0;
                 push(30.0, None, Look::Section, "FUNCTIONS".into(), "paths from".into(), &mut y);
@@ -607,9 +787,9 @@ impl Guide {
                 let place = format!("{}:{}", hit.path, hit.line);
                 push(42.0, Some(Act::Pick(n)), Look::Entry { chosen: false }, pen.fit(&hit.name, Face::Strong, 13.0, room - 8.0, window), pen.fit_end(&place, Face::Plain, 11.0, room - 8.0, window), &mut y);
             }
-            if entries.is_empty() && self.found.is_empty() {
+            if entries.is_empty() && self.found.is_empty() && tables.is_empty() {
                 y += 6.0;
-                push(20.0, None, Look::Note, "No entry point or function by that name.".into(), "".into(), &mut y);
+                push(20.0, None, Look::Note, "Nothing by that name was found.".into(), "".into(), &mut y);
             }
             self.height = y + 16.0;
             self.rows = rows;
@@ -693,6 +873,14 @@ impl Guide {
             push(24.0, Some(Act::SuggestDomains), Look::All, "Group again".into(), "".into(), &mut y);
         }
         y += 8.0;
+        let tables = self.table_rows(pen, room, window);
+        for row in &tables {
+            y += row.y;
+            push(row.h, row.act, row.look, row.first.clone(), row.second.clone(), &mut y);
+        }
+        if !tables.is_empty() {
+            y += 8.0;
+        }
         push(30.0, None, Look::Section, "ENTRY POINTS".into(), "".into(), &mut y);
         if self.entries.is_empty() {
             for line in pen.wrap("No program, route, command or library root was found in this folder.", Face::Plain, 11.5, room, window) {
@@ -829,6 +1017,15 @@ impl Guide {
             self.ran_all = true;
             self.stale = true;
         }
+        if act == Act::AllTables {
+            self.tables_all = !self.tables_all;
+            self.seek_table = !self.tables_all;
+            self.stale = true;
+        }
+        if act == Act::AllTableWays {
+            self.ways_all = true;
+            self.stale = true;
+        }
         Some(act)
     }
 
@@ -864,6 +1061,13 @@ impl Guide {
                 self.scroll = row.y + row.h - body.h + 40.0;
             }
         }
+        if std::mem::take(&mut self.seek_table) {
+            // The chosen table, or with none chosen the top of the list.
+            let at = self.rows.iter().find(|r| matches!(r.look, Look::Table { chosen: true })).or_else(|| self.rows.iter().find(|r| matches!(r.look, Look::Table { .. })));
+            if let Some(row) = at.filter(|r| r.y < self.scroll || r.y + r.h * 4.0 > self.scroll + body.h) {
+                self.scroll = row.y - 44.0;
+            }
+        }
         self.scroll = self.scroll.clamp(0.0, most);
 
         fill(window, rail, col(RAIL, 1.0));
@@ -884,7 +1088,8 @@ impl Guide {
         round(window, &find, 6.0, col(if self.finding { ACCENT } else { BOX_BORDER }, if self.finding { 0.7 } else { 1.0 }));
         round(window, &Rect { x: find.x + 1.0, y: find.y + 1.0, w: find.w - 2.0, h: find.h - 2.0 }, 5.0, col(PANEL, 1.0));
         if self.find.text.is_empty() {
-            pen.text(&"Find a function or entry point".into(), Face::Plain, find.x + 10.0, find.y + 7.0, 12.0, col(TEXT_FAINT, 1.0), window, cx);
+            let ask = if self.tables.is_empty() { "Find a function or entry point" } else { "Find a route, table or function" };
+            pen.text(&ask.into(), Face::Plain, find.x + 10.0, find.y + 7.0, 12.0, col(TEXT_FAINT, 1.0), window, cx);
             let key: SharedString = "\u{2318}F".into();
             let w = pen.width(&key, Face::Plain, 11.0, window);
             if !self.finding {
@@ -1027,6 +1232,23 @@ impl Guide {
                         let w = pen.width(&row.second, Face::Plain, 10.0, window);
                         pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 5.0, 10.0, col(tint(status), 0.9), window, cx);
                     }
+                    Look::Table { chosen } => {
+                        if chosen || hovered {
+                            band(0.0, if chosen { 0.95 } else { 0.5 }, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 2.0, top + 4.0, 12.5, col(TEXT, if chosen { 1.0 } else { 0.9 }), window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.5, window);
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 6.0, 10.5, col(TEXT_FAINT, 1.0), window, cx);
+                    }
+                    Look::TableWay { writes, chosen } => {
+                        if chosen || hovered {
+                            band(8.0, if chosen { 0.8 } else { 0.45 }, window);
+                        }
+                        pen.text(&row.first, Face::Plain, x + 14.0, top + 3.5, 12.0, col(TEXT, if chosen { 1.0 } else { 0.88 }), window, cx);
+                        let w = pen.width(&row.second, Face::Plain, 10.0, window);
+                        let color = if writes { col(INCOMING, 0.95) } else { col(TEXT_FAINT, 1.0) };
+                        pen.text(&row.second, Face::Plain, rail.x + rail.w - PAD - w, top + 5.0, 10.0, color, window, cx);
+                    }
                     Look::ChangedSym { status } => {
                         if hovered {
                             band(14.0, 0.45, window);
@@ -1091,6 +1313,15 @@ impl Guide {
             if let Some(told) = &self.told {
                 out.push(format!("  the change, as told: {told}"));
             }
+        }
+        if !self.tables.is_empty() {
+            let listed: Vec<String> = self.rows.iter().filter(|r| matches!(r.look, Look::Table { .. })).map(|r| format!("{} ({})", r.first, r.second)).collect();
+            out.push(format!("  tables: {} | {}", self.tables.len(), listed.join(", ")));
+        }
+        if let Some(t) = self.table.and_then(|t| self.tables.get(t)) {
+            let r = &self.reach;
+            let ways: Vec<String> = r.ways.iter().take(6).map(|w| format!("{}{} {}", if self.comes(&w.way.entry) { "> " } else { "" }, w.way.entry.name, does(w.access))).collect();
+            out.push(format!("  table {}: {} functions; {} and {} by name | {}", t.name, r.touchers.len(), if r.ways.is_empty() { "no way in".into() } else { r.said() }, r.maybe, ways.join(", ")));
         }
         let Some(chosen) = self.chosen else { return out };
         out.push(format!("  from {} ({} flows)", self.entries[chosen].name, self.flows.len()));

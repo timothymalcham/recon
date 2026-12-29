@@ -510,25 +510,38 @@ pub fn touched_by(store: &Store, node: i64) -> Result<Vec<Touch>> {
 }
 
 /// A function that touches a table.
+#[derive(Clone)]
 pub struct Toucher {
-    pub sym: Option<i64>,
+    /// The function, or a negated file id for a file's own code.
+    pub node: i64,
     pub name: String,
     pub path: String,
     pub line: u32,
     pub access: u8,
 }
 
-/// Every table that code outside the tests touches, most used first, each
-/// with how many functions read it, change it, and touch it at all.
-pub fn tables(store: &Store) -> Result<Vec<(String, usize, usize, usize)>> {
-    let mut stmt = store.conn.prepare(
-        "SELECT t.name, SUM(t.access & 1 != 0), SUM(t.access & 2 != 0), COUNT(*)
+/// A table and how many functions outside the tests read it, change it, and
+/// touch it at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
+    pub name: String,
+    pub readers: usize,
+    pub writers: usize,
+    pub users: usize,
+}
+
+/// Every table that code outside the tests touches, most used first. Names
+/// that differ only in case are one table: a model is `Item` where the SQL
+/// that made its table says `item`, and the model's spelling is the one kept.
+pub fn tables(store: &Store) -> Result<Vec<Table>> {
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT MIN(t.name), COUNT(DISTINCT CASE WHEN t.access & 1 THEN t.src_sym END),
+                COUNT(DISTINCT CASE WHEN t.access & 2 THEN t.src_sym END), COUNT(DISTINCT t.src_sym)
          FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym JOIN files f ON f.id = COALESCE(s.file_id, -t.src_sym)
-         WHERE f.flags & 2 = 0 GROUP BY t.name ORDER BY COUNT(*) DESC, t.name",
+         WHERE f.flags & 2 = 0 GROUP BY t.name COLLATE NOCASE ORDER BY 4 DESC, 1",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize))
-    })?;
+    let count = |r: &rusqlite::Row, at: usize| r.get::<_, i64>(at).map(|n| n as usize);
+    let rows = stmt.query_map([], |r| Ok(Table { name: r.get(0)?, readers: count(r, 1)?, writers: count(r, 2)?, users: count(r, 3)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -536,7 +549,7 @@ pub fn tables(store: &Store) -> Result<Vec<(String, usize, usize, usize)>> {
 /// first. A name that differs only in case is taken for the same table.
 pub fn touchers(store: &Store, table: &str) -> Result<Vec<Toucher>> {
     let mut stmt = store.conn.prepare_cached(
-        "SELECT s.id, COALESCE(p.name, ''), COALESCE(s.name, '(file scope)'), f.path, t.line, t.access
+        "SELECT t.src_sym, COALESCE(p.name, ''), COALESCE(s.name, '(file scope)'), f.path, t.line, t.access
          FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym LEFT JOIN symbols p ON p.id = s.parent_id
          JOIN files f ON f.id = COALESCE(s.file_id, -t.src_sym)
          WHERE t.name = ?1 COLLATE NOCASE AND f.flags & 2 = 0
@@ -545,9 +558,82 @@ pub fn touchers(store: &Store, table: &str) -> Result<Vec<Toucher>> {
     let rows = stmt.query_map([table], |r| {
         let (owner, name): (String, String) = (r.get(1)?, r.get(2)?);
         let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
-        Ok(Toucher { sym: r.get(0)?, name, path: r.get(3)?, line: r.get(4)?, access: r.get(5)? })
+        Ok(Toucher { node: r.get(0)?, name, path: r.get(3)?, line: r.get(4)?, access: r.get(5)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An entry point from which a table is come to, and what is done to it on
+/// the way: the bits of [`READS`] and [`WRITES`], or neither when that is
+/// not known.
+#[derive(Clone)]
+pub struct TableWay {
+    pub access: u8,
+    /// To the nearest code that changes the table where some does, else to
+    /// the nearest that reads it.
+    pub way: Way,
+}
+
+/// What touches a table, and the entry points that come to it.
+#[derive(Clone, Default)]
+pub struct TableReach {
+    pub touchers: Vec<Toucher>,
+    /// Those that change it first, and of those the routes before the
+    /// programs, each by the shortest ways first.
+    pub ways: Vec<TableWay>,
+    /// Entry points that come to it only by way of a name match. They are
+    /// counted and not listed: over many calls, one coincidence is enough to
+    /// lead anywhere.
+    pub maybe: usize,
+}
+
+impl TableReach {
+    /// "40 routes and 2 programs", or nothing when none comes to it.
+    pub fn said(&self) -> String {
+        use crate::project::EntryKind;
+        let kinds = [EntryKind::Route, EntryKind::Binary, EntryKind::Script];
+        let counted = kinds.iter().map(|k| (k, self.ways.iter().filter(|w| w.way.entry.kind == *k).count())).filter(|c| c.1 > 0);
+        let parts: Vec<String> = counted.map(|(k, n)| format!("{n} {}{}", k.label(), if n == 1 { "" } else { "s" })).collect();
+        match parts.as_slice() {
+            [first, middle, last] => format!("{first}, {middle} and {last}"),
+            _ => parts.join(" and "),
+        }
+    }
+}
+
+/// Works out who touches a table and which entry points come to it.
+pub fn reach_table(store: &Store, table: &str) -> Result<TableReach> {
+    let touchers = touchers(store, table)?;
+    let mut ways: Vec<TableWay> = Vec::new();
+    let mut at: std::collections::HashMap<(i64, i64, String), usize> = std::collections::HashMap::new();
+    let key = |e: &EntryPoint| (e.file, e.sym.unwrap_or(0), e.name.clone());
+    // Each is asked about on its own: the nearest function an entry point
+    // comes to may only read, with one that writes a step further on.
+    for access in [WRITES, READS, 0] {
+        let these: Vec<i64> = touchers.iter().filter(|t| if access == 0 { t.access == 0 } else { t.access & access != 0 }).map(|t| t.node).collect();
+        for way in walk_back(store, &these, true)? {
+            match at.get(&key(&way.entry)) {
+                Some(&n) => ways[n].access |= access,
+                None => {
+                    at.insert(key(&way.entry), ways.len());
+                    ways.push(TableWay { access, way });
+                }
+            }
+        }
+    }
+    let all: Vec<i64> = touchers.iter().map(|t| t.node).collect();
+    let maybe = walk_back(store, &all, false)?.iter().filter(|w| !at.contains_key(&key(&w.entry))).count();
+    ways.sort_by_key(|w| (w.access & WRITES == 0, w.way.entry.kind != crate::project::EntryKind::Route, w.way.hops.len()));
+    Ok(TableReach { touchers, ways, maybe })
+}
+
+/// A way as a flow, with what the function at its end reaches.
+pub fn flow_of_way(store: &Store, way: &Way) -> Result<Flow> {
+    let mut marks = store.conn.prepare_cached("SELECT kind, lib, line FROM boundaries WHERE src_sym = ?1 ORDER BY kind")?;
+    let boundaries = marks
+        .query_map([way.target], |r| Ok((Boundary::from_u8(r.get(0)?), r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Flow { hops: way.hops.clone(), boundaries, tables: touched_by(store, way.target)?, name_matched: way.name_matched })
 }
 
 /// Every table as text, or with a name, what touches that one and which
@@ -556,15 +642,15 @@ pub fn tables_text(store: &Store, table: Option<&str>, limit: usize) -> Result<S
     let mut out = String::new();
     let Some(table) = table else {
         let found = tables(store)?;
-        for (name, readers, writers, all) in found.iter().take(limit) {
-            out.push_str(&format!("{name}  touched by {all} functions: {readers} read, {writers} write\n"));
+        for t in found.iter().take(limit) {
+            out.push_str(&format!("{}  touched by {} functions: {} read, {} write\n", t.name, t.users, t.readers, t.writers));
         }
         if found.len() > limit {
             out.push_str(&format!("(+{} more)\n", found.len() - limit));
         }
         return Ok(if out.is_empty() { "no tables were found\n".to_string() } else { out });
     };
-    let found = touchers(store, table)?;
+    let TableReach { touchers: found, ways, maybe } = reach_table(store, table)?;
     if found.is_empty() {
         return Ok(format!("nothing was found that touches a table called {table}\n"));
     }
@@ -581,30 +667,22 @@ pub fn tables_text(store: &Store, table: Option<&str>, limit: usize) -> Result<S
             out.push_str(&format!("  (+{} more)\n", of.len() - limit));
         }
     }
-    let starts: Vec<i64> = found.iter().filter_map(|t| t.sym).collect();
-    let writers: std::collections::HashSet<i64> = found.iter().filter(|t| t.access & WRITES != 0).filter_map(|t| t.sym).collect();
-    // Writers are asked about on their own: the nearest function an entry
-    // point reaches may only read, with one that writes a step further.
-    let writing: Vec<i64> = writers.iter().copied().collect();
-    for (what, ways) in [("entry points that come to a write", ways_to(store, &writing)?), ("entry points that come to it at all", ways_to(store, &starts)?)] {
+    let (writing, other): (Vec<&TableWay>, Vec<&TableWay>) = ways.iter().partition(|w| w.access & WRITES != 0);
+    for (what, ways) in [("entry points that write it", writing), ("entry points that read or use it and do not write it", other)] {
         if ways.is_empty() {
             continue;
         }
-        // A way that rests on a name match is counted and not shown: over
-        // many calls, one coincidence is enough to lead anywhere.
-        let mut sure: Vec<&Way> = ways.iter().filter(|w| w.name_matched == 0).collect();
-        sure.sort_by_key(|w| w.hops.len());
-        out.push_str(&format!("{what}: {}\n", sure.len()));
-        for w in sure.iter().take(limit) {
-            let hops: Vec<&str> = w.hops.iter().map(|h| h.name.as_str()).collect();
-            out.push_str(&format!("  {}  {}\n", w.entry.name, hops.join(" > ")));
+        out.push_str(&format!("{what}: {}\n", ways.len()));
+        for TableWay { way, .. } in ways.iter().take(limit) {
+            let hops: Vec<&str> = way.hops.iter().map(|h| h.name.as_str()).collect();
+            out.push_str(&format!("  {}  {}\n", way.entry.name, hops.join(" > ")));
         }
-        if sure.len() > limit {
-            out.push_str(&format!("  (+{} more)\n", sure.len() - limit));
+        if ways.len() > limit {
+            out.push_str(&format!("  (+{} more)\n", ways.len() - limit));
         }
-        if ways.len() > sure.len() {
-            out.push_str(&format!("  (and {} that may, by a name match only)\n", ways.len() - sure.len()));
-        }
+    }
+    if maybe > 0 {
+        out.push_str(&format!("(and {maybe} more that may come to it, by a name match only)\n"));
     }
     Ok(out)
 }
@@ -781,6 +859,12 @@ pub struct Way {
 /// since what it calls afterwards still runs. Libraries are not listed: a
 /// library is entered wherever its callers choose.
 pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
+    walk_back(store, targets, false)
+}
+
+/// The walk of [`ways_to`]. A target may also be a negated file id, for a
+/// file's own code. When `sure`, no step that rests on a name match is taken.
+fn walk_back(store: &Store, targets: &[i64], sure: bool) -> Result<Vec<Way>> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, HashSet};
     const MAX_COST: u32 = 14;
@@ -833,6 +917,11 @@ pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
     let mut classes: HashSet<i64> = HashSet::new();
     let mut heap = BinaryHeap::new();
     for &target in targets {
+        if target < 0 {
+            best.insert(target, Best { cost: 0, next: None, prov: 0, line: 0, target, rendered: false });
+            heap.push(Reverse((0u32, target)));
+            continue;
+        }
         let Ok(kind) = kind_of.query_row([target], |r| r.get::<_, u8>(0)) else { continue };
         if kind == SymKind::Class as u8 {
             classes.insert(target);
@@ -870,6 +959,9 @@ pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
             }
         }
         for (src, prov, line, class, step, rendered) in back {
+            if sure && prov >= Prov::Heuristic as u8 {
+                continue;
+            }
             let total = cost + step;
             let slot = best.entry(src).or_insert(Best { cost: u32::MAX, next: None, prov: 0, line: 0, target, rendered: false });
             if total < slot.cost {

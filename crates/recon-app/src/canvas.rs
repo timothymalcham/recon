@@ -165,7 +165,8 @@ pub struct MapView {
     /// Places an answer pointed at, shown as a path in place of one of the guide's.
     pointed: Option<query::Flow>,
     /// The pointed path is the way from an entry point to code that changed,
-    /// so its steps are calls. What is said of its last step: "changed
+    /// or to a table, so its steps are calls. What is said of its last step
+    /// besides what it reaches, which may be nothing: "changed
     /// since the last commit".
     pointed_ran: Option<String>,
     /// What names the path on the map: its stops, joined. Empty for a pointed one.
@@ -1724,6 +1725,10 @@ impl MapView {
         // since the index may have given it another id; one that is gone is dropped.
         let picks: Vec<(String, String, u32)> = self.guide.picks().iter().map(|e| (e.name.clone(), e.path.clone(), e.line)).collect();
         self.guide.set_entries(entries, &repo);
+        let tables = self.reader().and_then(|r| query::tables(r).ok()).unwrap_or_default();
+        self.guide.set_tables(tables);
+        let open = self.guide.table;
+        self.open_table(open);
         for (name, path, line) in picks {
             let again = self
                 .reader()
@@ -1764,7 +1769,7 @@ impl MapView {
     pub fn act(&mut self, act: Act) {
         self.now = Instant::now();
         // What the rail goes to is on the map, which the timeline is over.
-        let asks_only = matches!(act, Act::Timeline | Act::SuggestStart | Act::SuggestDomains | Act::All(_) | Act::AllChanged | Act::Since | Act::Seen | Act::TellChanges);
+        let asks_only = matches!(act, Act::Timeline | Act::SuggestStart | Act::SuggestDomains | Act::All(_) | Act::AllChanged | Act::Since | Act::Seen | Act::TellChanges | Act::Table(_) | Act::AllTables | Act::AllTableWays);
         if self.timeline.is_open() && !asks_only {
             self.show_timeline(false);
         }
@@ -1827,6 +1832,91 @@ impl MapView {
             Act::TellChanges => self.tell_changes(true),
             Act::Affected(i) => self.play_affected(i),
             Act::AllAffected => {}
+            Act::Table(t) => {
+                // A way on the map leads to the table that was open.
+                if self.guide.table_playing() {
+                    self.close_flow();
+                    self.relayout();
+                    self.relight();
+                }
+                if self.guide.find.text.is_empty() && self.guide.table == Some(t) {
+                    self.open_table(None);
+                    return;
+                }
+                if !self.guide.find.text.is_empty() {
+                    self.guide.clear_find();
+                    self.guide.seek_table();
+                }
+                self.open_table(Some(t));
+            }
+            Act::TableWay(n) => self.play_table_way(n),
+            Act::TableCode(n) => {
+                if let Some(by) = self.guide.reach.touchers.get(n) {
+                    let (path, line) = (by.path.clone(), by.line);
+                    self.go_cite(&path, line);
+                }
+            }
+            Act::AllTables | Act::AllTableWays => {}
+        }
+    }
+
+    // ---- tables ------------------------------------------------------------------
+
+    /// Lists in the rail what comes to a table, or puts the list away.
+    pub fn open_table(&mut self, table: Option<usize>) {
+        let name = table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone());
+        let reach = name.and_then(|name| query::reach_table(self.reader()?, &name).ok()).unwrap_or_default();
+        self.guide.open_table(table, reach);
+    }
+
+    /// Plays the way from an entry point to the chosen table. Asked for
+    /// again while it plays, it is put away.
+    fn play_table_way(&mut self, n: usize) {
+        let Some(name) = self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| t.name.clone()) else { return };
+        let Some(way) = self.guide.reach.ways.get(n).map(|w| w.way.clone()) else { return };
+        if self.guide.comes(&way.entry) && self.play.as_ref().is_some_and(|p| !p.leaving) {
+            self.close_flow();
+            self.relayout();
+            self.relight();
+            return;
+        }
+        let Some(mut flow) = self.reader().and_then(|r| query::flow_of_way(r, &way).ok()) else { return };
+        flow.hops.retain(|h| self.scene.as_ref().is_some_and(|s| s.file_item(&h.path).is_some()));
+        if flow.hops.is_empty() {
+            return;
+        }
+        // The title names the table that was asked about; the code at the end
+        // of the way says all that is touched there.
+        let asked: Vec<query::Touch> = flow.tables.iter().filter(|t| t.name.eq_ignore_ascii_case(&name)).cloned().collect();
+        let touch = format!("Database \u{b7} {}", query::tables_said(&asked, 1));
+        self.play_way(flow, String::new(), way.entry.name.clone(), touch);
+        self.guide.set_came(Some((way.entry.name, way.entry.path)));
+    }
+
+    /// Puts a way the index knows on the map in place of one of the guide's
+    /// paths, and plays it. `ran` is said of its last step.
+    fn play_way(&mut self, flow: query::Flow, ran: String, title: String, touch: String) {
+        self.now = Instant::now();
+        self.close_flow();
+        self.guide.choose_domain(None);
+        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guide.light_changed(false);
+        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
+        self.guesses = flow.hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
+        self.pointed = Some(flow);
+        self.pointed_ran = Some(ran);
+        let mut play = Play::new(self.now);
+        play.auto = !crate::geom::reduced();
+        self.play = Some(play);
+        self.flow_title = title.into();
+        self.flow_touch = touch.into();
+        self.flow_id.clear();
+        self.selected = None;
+        self.relayout();
+        self.frame_flow();
+        self.relight();
+        if self.drawer.is_open() {
+            self.show_code();
         }
     }
 
@@ -2049,29 +2139,10 @@ impl MapView {
         if let Some(first) = against.get_mut(0..1) {
             first.make_ascii_lowercase();
         }
-        self.close_flow();
-        self.guide.choose_domain(None);
-        self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
-        self.guide.light_changed(false);
-        self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
-        self.guesses = hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
-        let name_matched = self.guesses.iter().filter(|g| **g).count();
-        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), tables: Vec::new(), name_matched });
-        self.pointed_ran = Some(format!("{} {against}", a.status.label()));
+        let name_matched = hops.iter().filter(|h| h.prov >= Prov::Heuristic as u8).count();
+        let flow = query::Flow { hops, boundaries: Vec::new(), tables: Vec::new(), name_matched };
+        self.play_way(flow, format!("{} {against}", a.status.label()), a.entry.clone(), format!("{}, {}", a.reaches, a.status.label()));
         self.guide.set_ran(Some((a.entry.clone(), a.path.clone())));
-        let mut play = Play::new(self.now);
-        play.auto = !crate::geom::reduced();
-        self.play = Some(play);
-        self.flow_title = a.entry.clone().into();
-        self.flow_touch = format!("{}, {}", a.reaches, a.status.label()).into();
-        self.flow_id.clear();
-        self.selected = None;
-        self.relayout();
-        self.frame_flow();
-        self.relight();
-        if self.drawer.is_open() {
-            self.show_code();
-        }
     }
 
     /// Works out which items on the map have changed. Done again whenever
@@ -2538,6 +2609,7 @@ impl MapView {
         self.pointed = None;
         self.pointed_ran = None;
         self.guide.set_ran(None);
+        self.guide.set_came(None);
         // A path has the map to itself.
         self.guide.choose_domain(None);
         self.domain_mix.retarget(0.0, Duration::from_millis(200), self.now);
@@ -2567,6 +2639,7 @@ impl MapView {
         self.pointed = None;
         self.pointed_ran = None;
         self.guide.set_ran(None);
+        self.guide.set_came(None);
         self.guide.set_flow(None);
         self.guide.set_deeper(false);
     }
@@ -2818,7 +2891,7 @@ impl MapView {
                 }
             }
             None => {
-                let mut said: Vec<String> = ran.into_iter().collect();
+                let mut said: Vec<String> = ran.into_iter().filter(|r| !r.is_empty()).collect();
                 for (kind, lib, line) in &flow.boundaries {
                     exits.push(*line);
                     let what = match kind {
