@@ -4,6 +4,7 @@
 mod js;
 mod python;
 mod rust;
+pub mod sql;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -99,6 +100,28 @@ impl<'a> Ctx<'a> {
             line: node.start_position().row as u32 + 1,
             count: 1,
         });
+    }
+
+    /// Notes a place that seems to ask something of a database table. The
+    /// same thing asked twice in one function is one entry.
+    pub fn add_ask(&mut self, how: AskHow, name: &str, verb: &str, access: u8, node: Node) {
+        if name.is_empty() || name.len() > 80 {
+            return;
+        }
+        let from = self.cur();
+        if let Some(same) = self.out.asks.iter_mut().rev().take(40).find(|a| a.from == from && a.how == how && a.name == name && a.verb == verb) {
+            same.access |= access;
+            return;
+        }
+        let line = node.start_position().row as u32 + 1;
+        self.out.asks.push(Ask { from, how, name: name.to_string(), verb: verb.to_string(), access, line });
+    }
+
+    /// Notes the tables named in a piece of SQL.
+    pub fn add_sql(&mut self, sql: &str, node: Node) {
+        for (name, access) in sql::tables(sql) {
+            self.add_ask(AskHow::Table, &name, "sql", access, node);
+        }
     }
 
     pub fn add_import(&mut self, module: &str, name: &str, alias: &str, flags: u8, node: Node) {

@@ -2056,7 +2056,7 @@ impl MapView {
         self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guesses = hops.iter().map(|h| h.prov >= Prov::Heuristic as u8).collect();
         let name_matched = self.guesses.iter().filter(|g| **g).count();
-        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched });
+        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), tables: Vec::new(), name_matched });
         self.pointed_ran = Some(format!("{} {against}", a.status.label()));
         self.guide.set_ran(Some((a.entry.clone(), a.path.clone())));
         let mut play = Play::new(self.now);
@@ -2832,6 +2832,11 @@ impl MapView {
                             continue;
                         }
                     };
+                    if *kind == Boundary::Database && !flow.tables.is_empty() {
+                        exits.extend(flow.tables.iter().map(|t| t.line).filter(|l| l != line));
+                        said.push(format!("{} through {lib}", query::tables_said(&flow.tables, 4)));
+                        continue;
+                    }
                     said.push(format!("reaches {what} through {lib} on line {line}"));
                 }
                 format!("Step {} of {}  \u{b7}  {}", step + 1, flow.hops.len(), said.join(", "))
@@ -3687,11 +3692,19 @@ impl MapView {
             self.chips.borrow_mut().push((Rect { x: x - 4.0, y: y - 4.0, w: w + 8.0, h: 24.0 }, chip));
             w
         };
+        // What the buttons at the top right take, so that what is written at the
+        // top left stops short of them.
+        let buttons = if self.view.2 > 420.0 {
+            self.ui_width(&"Timeline".into(), false, 11.5, window) + 28.0 + if self.chat.is_open() { 0.0 } else { 64.0 }
+        } else {
+            0.0
+        };
+        let free = self.view.2 - 58.0 - buttons;
         if let (Some(play), Some(flow)) = (playing, flow_of(&self.pointed, &self.guide))
             && let Some(hop) = flow.hops.get(play.step)
         {
             let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
-            let room = (self.view.2 - 56.0).min(560.0);
+            let room = free.min(560.0);
             let title = if self.flow_touch.is_empty() { self.flow_title.to_string() } else { format!("{}  \u{2192}  {}", self.flow_title, self.flow_touch) };
             let title = self.pen.fit(&title, Face::Strong, 13.0, room, window);
             let word = if self.pointed.is_some() && self.pointed_ran.is_none() { "Stop" } else { "Step" };
@@ -3730,7 +3743,7 @@ impl MapView {
             && let Some((d, domain)) = self.guide.domain.and_then(|d| self.guide.domains.get(d).map(|dom| (d, dom)))
         {
             let (x, y) = (self.view.0 + 18.0, self.view.1 + 14.0);
-            let room = (self.view.2 - 56.0).min(460.0);
+            let room = free.min(460.0);
             let name = self.pen.fit(&domain.name, Face::Strong, 13.0, room - 18.0, window);
             let parts = if domain.parts.len() == 1 { "1 part".to_string() } else { format!("{} parts", domain.parts.len()) };
             let sub: SharedString = format!("Domain  \u{b7}  {parts}  \u{b7}  inferred by the model").into();
@@ -4657,7 +4670,7 @@ impl MapView {
         self.guide.light_changed(false);
         self.changes_mix.retarget(0.0, Duration::from_millis(200), self.now);
         self.guesses = vec![false; hops.len()];
-        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), name_matched: 0 });
+        self.pointed = Some(query::Flow { hops, boundaries: Vec::new(), tables: Vec::new(), name_matched: 0 });
         self.play = Some(Play::new(self.now));
         self.flow_title = "Pointed out in the answer".into();
         self.flow_touch = "".into();

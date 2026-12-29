@@ -321,6 +321,10 @@ pub fn mentions(ex: &FileExtract) -> Vec<u8> {
     for s in &ex.syms {
         add(&s.extra);
     }
+    for a in &ex.asks {
+        add(&a.name);
+        add(&a.verb);
+    }
     hashes.sort_unstable();
     hashes.dedup();
     let mut bloom = vec![0u8; (hashes.len() * BLOOM_BITS_PER_NAME).div_ceil(8).clamp(4, 1 << 15)];

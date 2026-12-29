@@ -15,7 +15,7 @@
 //! import (`door`), and the lists here then decide as before.
 
 use super::{ImportRow, RefRow};
-use crate::model::Family;
+use crate::model::{Family, READS, WRITES};
 use crate::pack::tokens;
 
 #[repr(u8)]
@@ -46,6 +46,17 @@ pub struct Door {
     /// The call is the library's own code, so a method of the repository that
     /// happens to share its name is not what is being called.
     pub outside: bool,
+    /// The database table asked for, and what is asked of it, when the call says.
+    pub table: Option<(String, u8)>,
+}
+
+/// What an ORM's own method does to the rows of a table, in JavaScript.
+pub fn js_access(method: &str) -> u8 {
+    const CHANGING: &[&str] = &["create", "update", "delete", "upsert", "insert", "remove", "save", "destroy", "bulkCreate"];
+    if method.starts_with("findOneAnd") || method.starts_with("findByIdAnd") {
+        return READS | WRITES;
+    }
+    if CHANGING.iter().any(|c| method.starts_with(c)) { WRITES } else { READS }
 }
 
 /// What an ORM's model class or one of its instances is asked to do. A model

@@ -3,7 +3,7 @@
 
 use tree_sitter::Node;
 
-use super::{Ctx, Visitor, clean_doc, collapse, simple_qual};
+use super::{Ctx, Visitor, clean_doc, collapse, simple_qual, sql};
 use crate::model::*;
 
 #[derive(Default)]
@@ -243,6 +243,7 @@ impl Visitor for JsV {
             "export_statement" => return export_statement(cx, n),
             "call_expression" => {
                 let Some(f) = n.child_by_field_name("function") else { return true };
+                ask(cx, n, f);
                 match f.kind() {
                     "identifier" => {
                         let name = cx.text(f);
@@ -336,6 +337,38 @@ impl Visitor for JsV {
             _ => {}
         }
         true
+    }
+}
+
+/// Notes the tables a call names in its text: SQL, or a query builder's
+/// `selectFrom("Booking")`. Prisma and model classes are known from the call
+/// itself, once it is resolved.
+fn ask(cx: &mut Ctx, call: Node, f: Node) {
+    let callee = match f.kind() {
+        "identifier" => cx.text(f),
+        "member_expression" => cx.field_text(f, "property"),
+        _ => return,
+    };
+    let access = match callee {
+        "selectFrom" => READS,
+        "insertInto" | "updateTable" | "deleteFrom" => WRITES,
+        _ if sql::takes_sql(callee) => 0,
+        _ => return,
+    };
+    let Some(args) = call.child_by_field_name("arguments") else { return };
+    // `` sql`SELECT ...` `` is given its text without brackets.
+    let first = if args.kind() == "template_string" { args } else { args.named_child(0).unwrap_or(args) };
+    if !matches!(first.kind(), "string" | "template_string") {
+        return;
+    }
+    let text = unquote(cx.text(first));
+    if access == 0 {
+        return cx.add_sql(text, call);
+    }
+    // `selectFrom("public.Booking as b")`.
+    let table = text.split_whitespace().next().unwrap_or("").rsplit('.').next().unwrap_or("");
+    if !table.is_empty() && table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        cx.add_ask(AskHow::Table, table, "kysely", access, call);
     }
 }
 

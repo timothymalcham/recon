@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui::{App, Bounds, ContentMask, SharedString, Window, point, px, size};
 use recon_ai::cards::{Domain, Suggested};
 use recon_core::project::EntryKind;
-use recon_core::query::{EntryPoint, Flow, Hit};
+use recon_core::query::{EntryPoint, Flow, Hit, tables_said};
 use recon_core::resolve::boundary::Boundary;
 
 use crate::changed::{Loaded, Since, tint};
@@ -176,7 +176,8 @@ pub struct Guide {
 const KINDS: [(EntryKind, &str); 4] =
     [(EntryKind::Binary, "Programs"), (EntryKind::Route, "Routes"), (EntryKind::Script, "Commands"), (EntryKind::Library, "Libraries")];
 
-/// What a flow reaches, in a few words: "Files · std::fs".
+/// What a flow reaches, in a few words: "Files · std::fs", or where the code
+/// names its tables, "Database · reads User; writes Item".
 pub fn touches(flow: &Flow) -> String {
     let parts: Vec<String> = flow
         .boundaries
@@ -190,6 +191,9 @@ pub fn touches(flow: &Flow) -> String {
                 Boundary::Process => "Another program",
                 Boundary::Response => "Reply",
             };
+            if *kind == Boundary::Database && !flow.tables.is_empty() {
+                return format!("{what} \u{b7} {}", tables_said(&flow.tables, 3));
+            }
             format!("{what} \u{b7} {lib}")
         })
         .collect();
@@ -199,9 +203,12 @@ pub fn touches(flow: &Flow) -> String {
 /// Picks `keep` flows from those found, in the order found, but taking one
 /// for each kind of thing reached before a second for any: a program that
 /// reads files in forty places and opens one socket should show the socket.
+/// After that, a path to tables not yet shown comes before one to the same.
 pub fn varied(found: Vec<Flow>, keep: usize) -> Vec<Flow> {
     let key = |f: &Flow| -> Vec<(u8, String)> { f.boundaries.iter().map(|(kind, lib, _)| (*kind as u8, lib.clone())).collect() };
+    let tables = |f: &Flow| -> Vec<(String, u8)> { f.tables.iter().map(|t| (t.name.clone(), t.access)).collect() };
     let mut taken: Vec<(Vec<(u8, String)>, usize)> = Vec::new();
+    let mut shown: Vec<Vec<(String, u8)>> = Vec::new();
     let mut ranked: Vec<(usize, usize, Flow)> = Vec::new();
     for (n, flow) in found.into_iter().enumerate() {
         let k = key(&flow);
@@ -215,7 +222,12 @@ pub fn varied(found: Vec<Flow>, keep: usize) -> Vec<Flow> {
                 0
             }
         };
-        ranked.push((round, n, flow));
+        let these = tables(&flow);
+        let fresh = !these.is_empty() && !shown.contains(&these);
+        if fresh {
+            shown.push(these);
+        }
+        ranked.push((if fresh { round.min(1) } else { round }, n, flow));
     }
     ranked.sort_by_key(|r| (r.0, r.1));
     ranked.truncate(keep);
@@ -1110,7 +1122,7 @@ mod tests {
     use super::*;
 
     fn flow(kind: Boundary, lib: &str) -> Flow {
-        Flow { hops: Vec::new(), boundaries: vec![(kind, lib.to_string(), 1)], name_matched: 0 }
+        Flow { hops: Vec::new(), boundaries: vec![(kind, lib.to_string(), 1)], tables: Vec::new(), name_matched: 0 }
     }
 
     #[test]

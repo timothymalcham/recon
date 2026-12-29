@@ -11,6 +11,7 @@ use anyhow::Result;
 use recon_core::atlas::{Atlas, NodeKind};
 use recon_core::project::EntryKind;
 use recon_core::query::{self, Flow, Place};
+use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 use serde_json::{Value, json};
 
@@ -103,7 +104,8 @@ fn around(store: &Store, path: &str, dir: bool) -> Result<String> {
 pub fn reaches(flow: &Flow) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (kind, lib, _) in &flow.boundaries {
-        let part = format!("{} ({lib})", kind.label());
+        let tables = if *kind == Boundary::Database { query::tables_said(&flow.tables, 6) } else { String::new() };
+        let part = format!("{} ({lib}{}{tables})", kind.label(), if tables.is_empty() { "" } else { ": " });
         if !parts.contains(&part) {
             parts.push(part);
         }
@@ -415,7 +417,14 @@ pub fn start_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Spot>)> {
                 None => query::Start::File(e.file),
             };
             let flows = query::flows(store, start, 24).unwrap_or_default();
-            // What it reaches, by kind, with the first two libraries of each.
+            // What it reaches, by kind, with the first two libraries of each,
+            // or for a database the tables, which say more.
+            let mut tables: Vec<&str> = Vec::new();
+            for t in flows.iter().flat_map(|f| &f.tables) {
+                if !tables.contains(&t.name.as_str()) {
+                    tables.push(&t.name);
+                }
+            }
             let mut reached: Vec<(&str, Vec<&str>)> = Vec::new();
             for (kind, lib, _) in flows.iter().flat_map(|f| &f.boundaries) {
                 let at = match reached.iter().position(|r| r.0 == kind.label()) {
@@ -430,7 +439,16 @@ pub fn start_prompt(store: &Store, repo: &str) -> Result<(String, Vec<Spot>)> {
                 }
             }
             if !reached.is_empty() {
-                let said: Vec<String> = reached.iter().map(|(kind, libs)| format!("{kind} ({})", libs.join(", "))).collect();
+                let said: Vec<String> = reached
+                    .iter()
+                    .map(|(kind, libs)| match tables.len() {
+                        n if *kind == Boundary::Database.label() && n > 0 => {
+                            let more = if n > 3 { format!(" +{}", n - 3) } else { String::new() };
+                            format!("{kind} ({}{more})", tables[..n.min(3)].join(", "))
+                        }
+                        _ => format!("{kind} ({})", libs.join(", ")),
+                    })
+                    .collect();
                 out.push_str(&format!("  paths from it reach the {}", said.join(", ")));
             }
         }

@@ -78,7 +78,7 @@ References the engine cannot place are counted, not drawn: several candidates (a
 
 ### Schema
 
-As built (schema version 9; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8). Version 8 changed no table: more files count as test code (Phase 11). Version 9 changed no table: a lazy import and a component wrapper record what they lead to (Phase 12):
+As built (schema version 10; an index with another version is rebuilt on open). Versions 4 and 5 changed no table: the Python and TypeScript extractors record more (see "Guide", and calls through `bind`, `call` and `apply`), so an index made by an older build has to be made again. Version 6 added `routes`. Version 7 changed no table: variables and classes record what they hold (Phase 8). Version 8 changed no table: more files count as test code (Phase 11). Version 9 changed no table: a lazy import and a component wrapper record what they lead to (Phase 12). Version 10 added `asks`, the places in a file that seem to name a database table, and `tables`, what the resolver makes of them (Phase 13):
 
 - `files`: path, language, size, modified time, hash, the two fingerprints, per-file resolve counts, and the contiguous range of symbol ids the file owns.
 - `symbols`: one row each, because they are looked up by id and name. Signatures and doc comments are not columns: they sit in one compressed blob per file (`file_text`).
@@ -767,11 +767,30 @@ Not done:
 - A higher-order component with a name of its own (`connect(...)(Form)`, `styled(Button)`) is not recognised, and neither is a loader that awaits the import inside a block.
 - The calls made where a name is set up run when the file loads, not when the name is rendered. For a wrapper that is the same code; for something like `const Icon = createIcon(...)` the path says rendering `Icon` runs `createIcon`, which is true of what `createIcon` returns and loose about when.
 
+**Phase 13. Which tables a path reads and writes.** **Built, and checked by tests, against cal.com's own schema, by verifying seven indexes, and by script in the app on two routes. No model was called.** A path used to end at "database (prisma)". It now ends at "reads VerificationToken, User".
+
+- **Where a table's name comes from.** A model that calls are made on (`Entry.objects.filter()`), a model or a row that a function is given (`session.add(item)`, `get_object_or_404(Feed)`), a Prisma call (`prisma.booking.findMany()`, `tx.booking.update()`), Kysely's `selectFrom("Booking")`, and SQL written in the code, in any of the three languages. A name that leads to no model class is dropped and not guessed at.
+- **Read or write is judged by the whole chain.** `Entry.objects.filter(...).delete()` is a write. A method of the project's own manager, `Release.objects.current()`, is said to "use" the table, since what it does is not known.
+- **Where it shows.** The rail, the note on the map, the drawer (which marks the first line for each table), the list of what changed, `recon flows`, and what the chat gets from `trace` and `search`. After one path of each kind, the rail prefers a path to tables not yet shown.
+- **The other way round.** `recon tables <repo>` lists the tables, and with a name says what writes and reads that one and which entry points come to it. Entry points that rest on a name match are counted and not listed: the first ones listed for cal.com's `Webhook` were nonsense, led there by a method called `disconnect`.
+- Two older faults were fixed on the way. A call on the project's own repository class (`this.deps.bookingRepository.deleteMany()`) was taken for the query itself, which ended the path a step early. A path's title ran underneath the Timeline and Ask buttons.
+
+Checked: of cal.com's 1,871 marks, all but 6 name a table in its `schema.prisma`; 4 of the 1,828 that could be compared with the text differ on read or write; and of 2,008 calls on a model in the text, 3 are in a file with no mark for that table. The check looks for calls of the same shape as the extractor does, so it cannot show a way of asking that neither knows. A sample of 40 marks in the Django site and the FastAPI template was read by eye. It showed one fault, a constant kept on a model class, which was fixed. cal.com's routes that reach something went from 245 to 247 of 342 and the Django site's from 52 to 54 of 107. "Start here" for cal.com is still about 1,420 tokens.
+
+Not done:
+
+- What Prisma brings along with `include`, or writes inside another write, is not named. Only the model asked is.
+- cal.com's six marks for Salesforce objects (`Lead`, `Contact`, `Event`) are queries in Salesforce's own SQL, sent over the network, and are wrongly called database tables.
+- A Django relation followed backwards (`user.entry_set.all()`), and a manager's own `self.filter()`, name no table.
+- Drizzle, tables made with SQLAlchemy's `Table(...)`, and SQL kept in a constant or built up in pieces.
+- The same table named by its model in one place and in SQL in another is two entries when the names differ by more than case. cal.com's `User` is the table `users`, and three functions that name it so are listed apart.
+- The rail has no list of tables to click. It is on the command line only.
+
 ## Left out on purpose
 
 In rough order of when to revisit:
 
-1. **The frameworks not yet read, and which table a path ends in.** axum and actix, tRPC, Django REST framework routers.
+1. **The frameworks not yet read.** axum and actix, tRPC, Django REST framework routers.
 2. **More of what changed.** Phase 9 compares the files as they are with an earlier point. Phase 10 says which entry points run the change. Still to do: two commits compared with each other, a renamed function followed as one function, what the removed code used to reach, and every changed function an entry point runs, not only the nearest.
 3. More receiver typing: closures, generics with trait bounds, interfaces and locals in TypeScript, attributes set in `__init__` in Python. (Typed parameters, and what a class's constructor was given, were done in Phase 8.)
 4. Compiler-grade precision (rust-analyzer or SCIP) for call edges.

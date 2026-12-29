@@ -78,6 +78,14 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         limit: usize,
     },
+    /// List the database tables the code touches, or with a name, what reads
+    /// and writes that one and which entry points come to it.
+    Tables {
+        path: PathBuf,
+        table: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Show one level of the map: packages, directories or files, and the
     /// dependencies between them.
     Map {
@@ -396,6 +404,13 @@ fn main() -> Result<()> {
             let store = Store::open(&db_for(&cli.db, &path))?;
             let t = Instant::now();
             let out = query::flows_text(&store, &start, limit)?;
+            print!("{out}");
+            println!("-- {:.1} ms, ≈{} tokens", t.elapsed().as_secs_f64() * 1000.0, query::approx_tokens(&out));
+        }
+        Cmd::Tables { path, table, limit } => {
+            let store = Store::open(&db_for(&cli.db, &path))?;
+            let t = Instant::now();
+            let out = query::tables_text(&store, table.as_deref(), limit)?;
             print!("{out}");
             println!("-- {:.1} ms, ≈{} tokens", t.elapsed().as_secs_f64() * 1000.0, query::approx_tokens(&out));
         }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use super::{Ctx, Visitor, clean_doc, simple_qual};
+use super::{Ctx, Visitor, clean_doc, simple_qual, sql};
 use crate::model::*;
 
 /// Longest receiver chain kept as a type hint (`self.a.b.c`).
@@ -90,6 +90,11 @@ impl Visitor for RustV {
                 if let Some(f) = n.child_by_field_name("function") {
                     if let Some((kind, name, qual)) = self.callee(cx, f) {
                         cx.add_ref(kind, &name, &qual, n);
+                        if sql::takes_sql(&name)
+                            && let Some(text) = n.child_by_field_name("arguments").and_then(|a| str_in(cx, a))
+                        {
+                            cx.add_sql(text, n);
+                        }
                     }
                 }
             }
@@ -102,8 +107,14 @@ impl Visitor for RustV {
             }
             "macro_invocation" => {
                 let mut c = n.walk();
+                let name = cx.field_text(n, "macro").rsplit("::").next().unwrap_or("");
                 for child in n.children(&mut c) {
                     if child.kind() == "token_tree" {
+                        // `query!("SELECT ...")`, or the SQL itself: `sql!(SELECT ...)`.
+                        if sql::takes_sql(name) {
+                            let bare = cx.text(child).trim_matches(['(', ')', '{', '}', '[', ']']).trim();
+                            cx.add_sql(str_in(cx, child).unwrap_or(bare), n);
+                        }
                         scan_tokens(cx, child);
                     }
                 }
@@ -444,6 +455,13 @@ fn parse_use(cx: &mut Ctx, n: Node, prefix: &str, flags: u8) {
 
 /// Macro bodies are unparsed token trees. Recover the calls that are plainly
 /// visible in them: `name(`, `a::b::name(` and `.name(`.
+/// The first string among a call's or a macro's arguments, without its quotes.
+fn str_in<'a>(cx: &Ctx<'a>, args: Node) -> Option<&'a str> {
+    let mut c = args.walk();
+    let s = args.named_children(&mut c).find(|k| matches!(k.kind(), "string_literal" | "raw_string_literal"))?;
+    Some(cx.text(s).trim_start_matches(['b', 'r', '#']).trim_end_matches('#').trim_matches('"'))
+}
+
 fn scan_tokens(cx: &mut Ctx, tt: Node) {
     let mut c = tt.walk();
     let kids: Vec<Node> = tt.children(&mut c).collect();

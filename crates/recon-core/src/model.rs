@@ -222,6 +222,53 @@ pub struct Ref {
     pub count: u32,
 }
 
+/// What code does to a table, as bits. Neither means that it asks something
+/// of the table and what it asks is not known.
+pub const READS: u8 = 1;
+pub const WRITES: u8 = 2;
+
+/// How a place in the code names a database table.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AskHow {
+    /// The table itself, written out: SQL, or `selectFrom("Booking")`.
+    Table = 1,
+    /// Calls on a model, or on something of its own: `Entry.objects.filter()`.
+    Chain = 2,
+    /// Calls on a local that holds a row or a query: `entry.save()`.
+    Held = 3,
+    /// A model or a row given to a function: `session.get(Item, id)`.
+    Passed = 4,
+}
+
+impl AskHow {
+    pub fn from_u8(v: u8) -> AskHow {
+        match v {
+            1 => AskHow::Table,
+            2 => AskHow::Chain,
+            3 => AskHow::Held,
+            _ => AskHow::Passed,
+        }
+    }
+}
+
+/// A place that seems to ask something of a database table. Each file is read
+/// on its own, so the name is only what is written; the resolver follows it
+/// to a model, and drops it when it leads to none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    /// Index of the enclosing symbol within the same file, if any.
+    pub from: Option<u32>,
+    pub how: AskHow,
+    /// `Entry.objects`, `self`, `Item`; for a table written out, its name.
+    pub name: String,
+    /// The first thing asked of it; for a table written out, what it was
+    /// written in (`sql`, `kysely`).
+    pub verb: String,
+    pub access: u8,
+    pub line: u32,
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RouteKind {
@@ -271,6 +318,7 @@ pub struct FileExtract {
     pub imports: Vec<Import>,
     pub refs: Vec<Ref>,
     pub routes: Vec<RouteFact>,
+    pub asks: Vec<Ask>,
     pub loc: u32,
     /// File-level flags found while parsing (`F_ENTRY`).
     pub flags: u8,

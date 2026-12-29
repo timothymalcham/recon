@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use recon_core::model::{READS, WRITES};
 use recon_core::query::{self, Place};
 use recon_core::store::Store;
 use serde_json::{Value, json};
@@ -13,6 +14,8 @@ use serde_json::{Value, json};
 pub const MAX_CALLS: usize = 6;
 pub const MAX_RESULT_TOKENS: usize = 8_000;
 const SEARCH_HITS: usize = 8;
+/// How many of the functions that read, or write, a table are named.
+const TABLE_USERS: usize = 8;
 const OUTLINE_TOKENS: usize = 500;
 const NEIGHBORS_PER_SIDE: usize = 10;
 const READ_LINES: usize = 60;
@@ -213,10 +216,21 @@ impl Tools {
         Ok(match name {
             "search" => {
                 let hits = query::search(store, key, SEARCH_HITS)?;
-                if hits.is_empty() {
+                // A database table is seldom a symbol, so what touches one of
+                // that name is said here.
+                let touching = if key.contains(char::is_whitespace) { Vec::new() } else { query::touchers(store, key)? };
+                if hits.is_empty() && touching.is_empty() {
                     return Ok("No symbols match.".to_string());
                 }
-                hits.iter().map(|h| format!("{}  {}:{}\n", h.sig, h.path, h.line)).collect()
+                let mut out: String = hits.iter().map(|h| format!("{}  {}:{}\n", h.sig, h.path, h.line)).collect();
+                for (what, bit) in [("written", WRITES), ("read", READS)] {
+                    let by: Vec<&str> = touching.iter().filter(|t| t.access & bit != 0).map(|t| t.name.as_str()).collect();
+                    if !by.is_empty() {
+                        let more = if by.len() > TABLE_USERS { format!(" (+{} more)", by.len() - TABLE_USERS) } else { String::new() };
+                        out.push_str(&format!("table {key} is {what} by {}{more}\n", by[..by.len().min(TABLE_USERS)].join(", ")));
+                    }
+                }
+                out
             }
             "outline" => query::outline(store, key, OUTLINE_TOKENS)?,
             "neighbors" => query::neighbors(store, key, NEIGHBORS_PER_SIDE)?,

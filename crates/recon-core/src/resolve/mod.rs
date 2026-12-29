@@ -305,7 +305,7 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
     let c = &store.conn;
     let tx = c.unchecked_transaction()?;
     if only.is_none() && w.loaded.len() == Family::ALL.len() {
-        c.execute_batch("DELETE FROM edges; DELETE FROM file_deps; DELETE FROM boundaries;")?;
+        c.execute_batch("DELETE FROM edges; DELETE FROM file_deps; DELETE FROM boundaries; DELETE FROM tables;")?;
     } else {
         let mut del_deps = c.prepare_cached("DELETE FROM file_deps WHERE src_file = ?1")?;
         for f in &targets {
@@ -319,6 +319,7 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
     )?;
     let mut ins_dep = c.prepare_cached("INSERT INTO file_deps(src_file, dst_file, weight, guess) VALUES(?1,?2,?3,?4)")?;
     let mut ins_bound = c.prepare_cached("INSERT INTO boundaries(src_sym, kind, lib, line) VALUES(?1,?2,?3,?4)")?;
+    let mut ins_table = c.prepare_cached("INSERT INTO tables(src_sym, name, access, line) VALUES(?1,?2,?3,?4)")?;
     let mut set_stats = c.prepare_cached("UPDATE files SET stats = ?2 WHERE id = ?1")?;
 
     for &file in &targets {
@@ -367,6 +368,13 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
         // → (provenance, first line, count)
         let mut edges: HashMap<(i64, i64, u8), (Prov, u32, u32)> = HashMap::new();
         let mut bounds: HashMap<(i64, u8), (&'static str, u32)> = HashMap::new();
+        // (source symbol, table) → (what is done to it, first line)
+        let mut tables: BTreeMap<(i64, String), (u8, u32)> = BTreeMap::new();
+        let mut touch = |src: i64, name: String, access: u8, line: u32| {
+            let t = tables.entry((src, name)).or_insert((0, line));
+            t.0 |= access;
+            t.1 = t.1.min(line);
+        };
         for r in store.refs(file)? {
             let rf = RefRow {
                 file,
@@ -422,6 +430,9 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
                 };
                 if let Some(d) = door {
                     bounds.entry((rf.from.unwrap_or(-file), d.kind as u8)).or_insert((d.lib, rf.line));
+                    if let Some((name, access)) = d.table {
+                        touch(rf.from.unwrap_or(-file), name, access, rf.line);
+                    }
                     if d.outside && !matches!(outcome, Outcome::Edge(_, Prov::TypeLevel)) {
                         outcome = Outcome::External;
                     }
@@ -449,6 +460,22 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
             }
         }
 
+        for ask in store.asks(file)? {
+            let from = ask.from.map(|i| base + i as i64);
+            let found = match ask.how {
+                AskHow::Table => Some((ask.name.clone(), if ask.verb == "kysely" { "kysely" } else { "sql" })),
+                _ if fam == Family::Python => py.table(file, from, &ask),
+                _ => None,
+            };
+            if let Some((name, lib)) = found {
+                let src = from.unwrap_or(-file);
+                touch(src, name, ask.access, ask.line);
+                // Naming a table is reaching the database, also where the
+                // connection could not be followed to a library.
+                bounds.entry((src, Boundary::Database as u8)).or_insert((lib, ask.line));
+            }
+        }
+
         let mut rows: Vec<_> = edges.into_iter().collect();
         rows.sort_unstable_by_key(|(k, _)| *k);
         for ((src, dst, kind), (prov, line, count)) in rows {
@@ -468,9 +495,12 @@ pub fn resolve_files(store: &Store, root: &Path, w: &World, only: Option<&[i64]>
         for ((src, kind), (lib, line)) in bounds {
             ins_bound.execute(params![src, kind, lib, line])?;
         }
+        for ((src, name), (access, line)) in tables {
+            ins_table.execute(params![src, name, access, line])?;
+        }
         set_stats.execute(params![file, b.to_blob()])?;
     }
-    drop((ins_edge, ins_dep, ins_bound, set_stats));
+    drop((ins_edge, ins_dep, ins_bound, ins_table, set_stats));
     tx.commit()?;
     Ok(targets.len())
 }

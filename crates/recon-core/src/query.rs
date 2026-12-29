@@ -287,6 +287,11 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
     };
     let member = name.rsplit_once("::").or_else(|| name.rsplit_once('.')).map(|x| x.1).unwrap_or(name);
 
+    // What a function does to the database, after its name: `[reads User]`.
+    let asks = |id: i64| -> Result<String> {
+        let said = tables_said(&touched_by(store, id)?, 3);
+        Ok(if said.is_empty() { said } else { format!("  [{said}]") })
+    };
     // Callees of one function, in call order, each once.
     let callees = |id: i64| -> Result<Vec<(i64, String, u8)>> {
         let mut stmt = c.prepare_cached(
@@ -301,7 +306,11 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
             let full = if owner.is_empty() { name } else { format!("{owner}::{name}") };
             Ok((r.get(0)?, format!("{full}  {path}:{line}"), r.get(5)?))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut found: Vec<(i64, String, u8)> = rows.collect::<rusqlite::Result<_>>()?;
+        for (id, label, _) in found.iter_mut().take(PER_NODE) {
+            label.push_str(&asks(*id)?);
+        }
+        Ok(found)
     };
 
     /// How many characters of names may still be spent on callees past the
@@ -379,7 +388,7 @@ pub fn trace(store: &Store, name: &str, max_depth: usize, budget: usize) -> Resu
 
     let head = {
         let full = if root.owner.is_empty() { member.to_string() } else { format!("{}::{member}", root.owner) };
-        format!("{full}  {}:{}\n", root.path, root.start)
+        format!("{full}  {}:{}{}\n", root.path, root.start, asks(root.id)?)
     };
     // How deep to go is settled with the remainders as bare counts, so that
     // naming them never costs a level of the tree.
@@ -468,6 +477,138 @@ pub struct Hop {
     pub rendered: bool,
 }
 
+/// A database table and what one function does to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Touch {
+    /// The model's name, or the table's where only SQL names it.
+    pub name: String,
+    /// [`READS`], [`WRITES`], both, or neither when what is asked is not known.
+    pub access: u8,
+    pub line: u32,
+}
+
+/// Tables in words: "reads User, Team; writes Item". At most `each` names of
+/// a kind, then how many more.
+pub fn tables_said(tables: &[Touch], each: usize) -> String {
+    let kinds = [(READS, "reads"), (WRITES, "writes"), (READS | WRITES, "reads and writes"), (0, "uses")];
+    let mut parts = Vec::new();
+    for (access, verb) in kinds {
+        let names: Vec<&str> = tables.iter().filter(|t| t.access == access).map(|t| t.name.as_str()).collect();
+        if !names.is_empty() {
+            let more = if names.len() > each { format!(" and {} more", names.len() - each) } else { String::new() };
+            parts.push(format!("{verb} {}{more}", names[..names.len().min(each)].join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+/// The tables one function, or a file's own code (a negated file id), touches.
+pub fn touched_by(store: &Store, node: i64) -> Result<Vec<Touch>> {
+    let mut stmt = store.conn.prepare_cached("SELECT name, access, line FROM tables WHERE src_sym = ?1 ORDER BY line, name")?;
+    let rows = stmt.query_map([node], |r| Ok(Touch { name: r.get(0)?, access: r.get(1)?, line: r.get(2)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A function that touches a table.
+pub struct Toucher {
+    pub sym: Option<i64>,
+    pub name: String,
+    pub path: String,
+    pub line: u32,
+    pub access: u8,
+}
+
+/// Every table that code outside the tests touches, most used first, each
+/// with how many functions read it, change it, and touch it at all.
+pub fn tables(store: &Store) -> Result<Vec<(String, usize, usize, usize)>> {
+    let mut stmt = store.conn.prepare(
+        "SELECT t.name, SUM(t.access & 1 != 0), SUM(t.access & 2 != 0), COUNT(*)
+         FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym JOIN files f ON f.id = COALESCE(s.file_id, -t.src_sym)
+         WHERE f.flags & 2 = 0 GROUP BY t.name ORDER BY COUNT(*) DESC, t.name",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The functions outside the tests that touch a table, those that change it
+/// first. A name that differs only in case is taken for the same table.
+pub fn touchers(store: &Store, table: &str) -> Result<Vec<Toucher>> {
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT s.id, COALESCE(p.name, ''), COALESCE(s.name, '(file scope)'), f.path, t.line, t.access
+         FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym LEFT JOIN symbols p ON p.id = s.parent_id
+         JOIN files f ON f.id = COALESCE(s.file_id, -t.src_sym)
+         WHERE t.name = ?1 COLLATE NOCASE AND f.flags & 2 = 0
+         ORDER BY t.access & 2 = 0, f.path, t.line",
+    )?;
+    let rows = stmt.query_map([table], |r| {
+        let (owner, name): (String, String) = (r.get(1)?, r.get(2)?);
+        let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
+        Ok(Toucher { sym: r.get(0)?, name, path: r.get(3)?, line: r.get(4)?, access: r.get(5)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every table as text, or with a name, what touches that one and which
+/// entry points come to it.
+pub fn tables_text(store: &Store, table: Option<&str>, limit: usize) -> Result<String> {
+    let mut out = String::new();
+    let Some(table) = table else {
+        let found = tables(store)?;
+        for (name, readers, writers, all) in found.iter().take(limit) {
+            out.push_str(&format!("{name}  touched by {all} functions: {readers} read, {writers} write\n"));
+        }
+        if found.len() > limit {
+            out.push_str(&format!("(+{} more)\n", found.len() - limit));
+        }
+        return Ok(if out.is_empty() { "no tables were found\n".to_string() } else { out });
+    };
+    let found = touchers(store, table)?;
+    if found.is_empty() {
+        return Ok(format!("nothing was found that touches a table called {table}\n"));
+    }
+    for (what, access) in [("written by", WRITES), ("read by", READS), ("used by", 0)] {
+        let of: Vec<&Toucher> = found.iter().filter(|t| if access == 0 { t.access == 0 } else { t.access & access != 0 }).collect();
+        if of.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{what}:\n"));
+        for t in of.iter().take(limit) {
+            out.push_str(&format!("  {}  {}:{}\n", t.name, t.path, t.line));
+        }
+        if of.len() > limit {
+            out.push_str(&format!("  (+{} more)\n", of.len() - limit));
+        }
+    }
+    let starts: Vec<i64> = found.iter().filter_map(|t| t.sym).collect();
+    let writers: std::collections::HashSet<i64> = found.iter().filter(|t| t.access & WRITES != 0).filter_map(|t| t.sym).collect();
+    // Writers are asked about on their own: the nearest function an entry
+    // point reaches may only read, with one that writes a step further.
+    let writing: Vec<i64> = writers.iter().copied().collect();
+    for (what, ways) in [("entry points that come to a write", ways_to(store, &writing)?), ("entry points that come to it at all", ways_to(store, &starts)?)] {
+        if ways.is_empty() {
+            continue;
+        }
+        // A way that rests on a name match is counted and not shown: over
+        // many calls, one coincidence is enough to lead anywhere.
+        let mut sure: Vec<&Way> = ways.iter().filter(|w| w.name_matched == 0).collect();
+        sure.sort_by_key(|w| w.hops.len());
+        out.push_str(&format!("{what}: {}\n", sure.len()));
+        for w in sure.iter().take(limit) {
+            let hops: Vec<&str> = w.hops.iter().map(|h| h.name.as_str()).collect();
+            out.push_str(&format!("  {}  {}\n", w.entry.name, hops.join(" > ")));
+        }
+        if sure.len() > limit {
+            out.push_str(&format!("  (+{} more)\n", sure.len() - limit));
+        }
+        if ways.len() > sure.len() {
+            out.push_str(&format!("  (and {} that may, by a name match only)\n", ways.len() - sure.len()));
+        }
+    }
+    Ok(out)
+}
+
 /// A path through the call graph from a starting point to code that leaves
 /// the process.
 #[derive(Clone)]
@@ -475,6 +616,8 @@ pub struct Flow {
     pub hops: Vec<Hop>,
     /// What the last hop touches: (kind, library, line).
     pub boundaries: Vec<(Boundary, String, u32)>,
+    /// The database tables the last hop touches, where the code names them.
+    pub tables: Vec<Touch>,
     /// Hops that rest on a name match rather than a resolved call.
     pub name_matched: usize,
 }
@@ -609,7 +752,8 @@ pub fn flows(store: &Store, start: Start, limit: usize) -> Result<Vec<Flow>> {
         }
         hops.reverse();
         let name_matched = hops.iter().filter(|h| h.prov >= Prov::Heuristic as u8).count();
-        out.push(Flow { hops, boundaries, name_matched });
+        let tables = if boundaries.iter().any(|b| b.0 == Boundary::Database) { touched_by(store, end)? } else { Vec::new() };
+        out.push(Flow { hops, boundaries, tables, name_matched });
     }
     Ok(out)
 }
@@ -795,7 +939,8 @@ pub fn flows_text(store: &Store, what: &str, limit: usize) -> Result<String> {
     let mut out = String::new();
     for f in &found {
         let touches: Vec<String> = f.boundaries.iter().map(|(k, lib, _)| format!("{} ({lib})", k.label())).collect();
-        out.push_str(&format!("→ {}\n", touches.join(", ")));
+        let tables = tables_said(&f.tables, 6);
+        out.push_str(&format!("→ {}{}{tables}\n", touches.join(", "), if tables.is_empty() { "" } else { ": " }));
         for (i, h) in f.hops.iter().enumerate() {
             let how = if h.rendered { "  (rendered)" } else { "" };
             out.push_str(&format!("{}{}  {}:{}{}{how}\n", "  ".repeat(i + 1), h.name, h.path, h.line, prov_mark(h.prov.max(1))));
@@ -1027,6 +1172,23 @@ pub fn snapshot(store: &Store) -> Result<Vec<String>> {
             r.get::<_, String>(1)?,
             r.get::<_, i64>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?
+        ));
+    }
+    let mut stmt = c.prepare(
+        "SELECT COALESCE(sf.path, ff.path, '<gone>'), COALESCE(s.name, '(file)'), COALESCE(s.start_line, 0), t.name, t.access, t.line
+         FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym LEFT JOIN files sf ON sf.id = s.file_id
+         LEFT JOIN files ff ON ff.id = -t.src_sym",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        out.push(format!(
+            "table {}:{} {} {} access={} line={}",
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
             r.get::<_, i64>(5)?
         ));
     }

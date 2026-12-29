@@ -461,11 +461,34 @@ impl<'a> JsWorld<'a> {
         }
         let name = r.name.as_str();
         if r.qual == "$reply()" {
-            return boundary::REPLIES.contains(&name).then_some(Door { kind: Boundary::Response, lib: "http", outside: true });
+            return boundary::REPLIES.contains(&name).then_some(Door { kind: Boundary::Response, lib: "http", outside: true, table: None });
         }
         let toks: Vec<&str> = r.qual.split('.').map(|t| t.trim_end_matches('?').trim_end_matches("()")).collect();
+        let deep = toks.len() >= if toks[0] == "this" { 3 } else { 2 };
+        // `prisma.booking.findMany()` asks for `Booking`: the client names
+        // each model as the schema does, with a small first letter.
+        let model = toks.last().filter(|m| deep && !m.starts_with('$') && !m.to_ascii_lowercase().contains("prisma"));
+        let asks = boundary::PRISMA_ONLY.contains(&name) || (boundary::PRISMA_SHARED.contains(&name) && !name.starts_with('$'));
+        let of_prisma = || {
+            let mut letters = model.filter(|_| asks)?.chars();
+            let first = letters.next()?.to_ascii_uppercase();
+            Some((format!("{first}{}", letters.as_str()), boundary::js_access(name)))
+        };
+        // `User.findAll()`, on a class that is a model or a name that holds one.
+        let of_class = || {
+            let named = toks.len() == 1 && toks[0].starts_with(|c: char| c.is_ascii_uppercase()) && boundary::JS_MODEL_VERBS.contains(&name);
+            let ours = named && !self.w.imports_of(r.file).any(|i| i.alias == toks[0] && self.resolve_spec(r.file, i.module).is_none());
+            ours.then(|| (toks[0].to_string(), boundary::js_access(name)))
+        };
         let found = |module: &str, outside: bool| {
-            boundary::classify(Family::Js, module).map(|(kind, lib)| Door { kind, lib, outside })
+            boundary::classify(Family::Js, module).map(|(kind, lib)| {
+                let table = match kind {
+                    Boundary::Database if lib == "@prisma/client" || lib == "prisma" => of_prisma(),
+                    Boundary::Database => of_class(),
+                    _ => None,
+                };
+                Door { kind, lib, outside, table }
+            })
         };
         if !matches!(toks[0], "this" | "super") {
             match self.origin(r.file, r.from, toks[0]) {
@@ -480,19 +503,23 @@ impl<'a> JsWorld<'a> {
         // Prisma is reached through whatever the client was stored in, so
         // its queries are known by their shape, `<client>.<model>.<query>()`,
         // in a repository that depends on Prisma.
-        let deep = toks.len() >= if toks[0] == "this" { 3 } else { 2 };
         if !self.prisma || r.kind != RefKind::Method || !deep {
             return None;
         }
-        let named = toks.iter().any(|t| t.to_ascii_lowercase().contains("prisma"));
+        // A transaction hands its work a client of its own, always called `tx`.
+        let named = toks.iter().any(|t| t.to_ascii_lowercase().contains("prisma")) || toks[toks.len() - 2] == "tx";
         let query = boundary::PRISMA_ONLY.contains(&name) || name.starts_with("$queryRaw") || name.starts_with("$executeRaw");
-        let door = Door { kind: Boundary::Database, lib: "prisma", outside: named };
+        let door = Door { kind: Boundary::Database, lib: "prisma", outside: named, table: of_prisma() };
         if named && (query || boundary::PRISMA_SHARED.contains(&name)) {
             return Some(door);
         }
+        // `this.deps.bookingRepository.findMany()` has the shape of a query and
+        // is the repository's own code, one step before the query.
+        let last = toks[toks.len() - 1].to_ascii_lowercase();
+        let wrapper = ["repository", "repo", "service", "store", "dao"].iter().any(|w| last.ends_with(w));
         // Without the client's name in sight, a method of the repository
         // that matched is taken at its word.
-        (query && !matched).then_some(door)
+        (query && !matched && !wrapper).then_some(door)
     }
 
     fn bases(&self, class: i64) -> Vec<i64> {

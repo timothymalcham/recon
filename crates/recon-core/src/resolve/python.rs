@@ -308,7 +308,7 @@ impl<'a> PyWorld<'a> {
         }
         let verb = boundary::PY_MODEL_VERBS.contains(&r.name.as_str());
         let found = |path: &str, outside: bool| {
-            boundary::classify(Family::Python, path).map(|(kind, lib)| Door { kind, lib, outside })
+            boundary::classify(Family::Python, path).map(|(kind, lib)| Door { kind, lib, outside, table: None })
         };
         if matches!(r.qual.as_str(), "self" | "cls" | "super()") {
             // Inside a model or one of its managers: `self.filter(...)`.
@@ -340,6 +340,53 @@ impl<'a> PyWorld<'a> {
             };
         }
         None
+    }
+
+    /// The table a place in the code asks something of, with the library that
+    /// makes it one. None when the name does not lead to a model class.
+    pub fn table(&self, file: i64, from: Option<i64>, ask: &Ask) -> Option<(String, &'static str)> {
+        let database = |path: &str| {
+            // A manager or a query set is a model's, and does not say whose.
+            let last = path.rsplit('.').next().unwrap_or("");
+            if ["Manager", "QuerySet", "Choices", "Field"].iter().any(|w| last.ends_with(w)) {
+                return None;
+            }
+            boundary::classify(Family::Python, path).filter(|(kind, _)| *kind == boundary::Boundary::Database).map(|(_, lib)| lib)
+        };
+        let of_class = |id: i64| Some((self.w.sym(id).name.to_string(), database(&self.class_origin(id)?)?));
+        // The model's own method: what it does is recorded where it does it.
+        let own = |id: i64| self.find_member(id, &ask.verb, 0).is_some();
+        let toks: Vec<&str> = ask.name.split('.').collect();
+        if matches!(toks[0], "self" | "cls" | "super()") {
+            let id = self.w.enclosing(from, |k| k == SymKind::Class)?;
+            let own = match toks[0] {
+                "super()" => self.bases(id).into_iter().any(own),
+                _ => toks.len() == 1 && own(id),
+            };
+            return if own { None } else { of_class(id) };
+        }
+        for i in (1..=toks.len()).rev() {
+            let name = toks[..i].join(".");
+            if let Some(id) = self.class_of(file, &name, 0) {
+                let direct = i == toks.len();
+                let skip = match ask.how {
+                    // `Release.STATUSES.items()` is a constant kept on the class.
+                    AskHow::Chain if ask.access == 0 => direct || !toks[i].starts_with(|c: char| c.is_ascii_lowercase()),
+                    AskHow::Chain => direct && own(id),
+                    AskHow::Held => own(id),
+                    _ => false,
+                };
+                return if skip { None } else { of_class(id) };
+            }
+        }
+        // A model of the framework's own: `User.objects`, where `User` is
+        // imported from Django or got from `get_user_model()`.
+        let given = ask.how == AskHow::Passed;
+        let at = toks.iter().position(|t| *t == "objects").or(given.then_some(toks.len())).filter(|&i| i > 0)?;
+        match self.origin(file, &toks[..at].join("."))? {
+            Origin::Lib(path) if path.starts_with("django.") && (!given || path.contains(".models.") || path.ends_with("get_user_model")) => Some((toks[at - 1].to_string(), "django.db")),
+            _ => None,
+        }
     }
 
     fn visible(&self, file: i64) -> Rc<HashSet<i64>> {

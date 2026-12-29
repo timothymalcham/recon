@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::{Ctx, DOC_CAP, Visitor, collapse, simple_qual};
+use super::{Ctx, DOC_CAP, Visitor, collapse, simple_qual, sql};
 use crate::model::*;
 
 #[derive(Default)]
@@ -9,12 +9,247 @@ pub struct PyV {
     /// are in, their name and what was called. A method called on one is
     /// recorded against what was called, so the resolver can try it as a class.
     made: Vec<(Option<u32>, String, String)>,
+    /// Locals that hold a row, or a query for rows: the function they are in,
+    /// their name and the model they came from, `user = session.get(User, id)`.
+    rows: Vec<(Option<u32>, String, String)>,
     /// The file imports from `django.urls`, so `path(...)` is a URL pattern.
     django: bool,
 }
 
 /// Decorators that register the function under them at a path.
 const VERBS: &[&str] = &["get", "post", "put", "delete", "patch", "head", "options", "websocket", "route", "api_route"];
+
+/// What asks a model for rows, in Django, SQLAlchemy, SQLModel and Peewee.
+const READING: &[&str] = &[
+    "get", "aget", "filter", "filter_by", "exclude", "all", "first", "afirst", "last", "alast", "one", "one_or_none", "scalar", "scalars", "values",
+    "values_list", "order_by", "count", "acount", "exists", "aexists", "select", "select_related", "prefetch_related", "annotate", "aggregate",
+    "latest", "earliest", "in_bulk", "iterator", "only", "defer", "distinct", "dates", "datetimes", "get_or_none", "get_by_id", "get_or_404",
+    "first_or_404", "refresh_from_db", "query", "where", "join", "limit", "find", "find_one", "fetch", "paginate",
+];
+/// What changes a model's rows.
+const CHANGING: &[&str] = &[
+    "save", "asave", "delete", "adelete", "create", "acreate", "bulk_create", "abulk_create", "bulk_update", "abulk_update", "update", "aupdate",
+    "update_or_create", "aupdate_or_create", "get_or_create", "aget_or_create", "insert", "insert_many", "replace",
+];
+
+/// What a chain of calls does, taken together: `filter(...).delete()` changes.
+fn access_of(verbs: &[&str]) -> u8 {
+    if verbs.iter().any(|v| CHANGING.contains(v)) {
+        let both = verbs.iter().any(|v| v.contains("get_or_create"));
+        WRITES | if both { READS } else { 0 }
+    } else if verbs.iter().any(|v| READING.contains(v)) {
+        READS
+    } else {
+        0
+    }
+}
+
+/// Whether what was called gives back the model it was called on, or rows of
+/// it: `Entry(...)`, `Entry.objects.current()`, `Item.model_validate(...)`.
+/// Not `Entry.next_feed()`, which could give back anything.
+fn gives_rows(called: &str) -> bool {
+    const COPIES: &[&str] = &["model_validate", "model_construct", "model_copy", "validate", "parse_obj", "from_orm", "construct", "copy"];
+    let last = called.rsplit('.').next().unwrap_or("");
+    names_class(last) || called.contains(".objects.") || READING.contains(&last) || CHANGING.contains(&last) || COPIES.contains(&last)
+}
+
+/// Whether part of a dotted name is written the way classes are.
+fn names_class(name: &str) -> bool {
+    name.split('.').any(|s| s.starts_with(|c: char| c.is_ascii_uppercase()) && s.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+/// The calls made on what `call` gives back: `where`, `limit` for the inner
+/// call of `query(User).where(x).limit(1)`.
+fn called_on<'a>(cx: &Ctx<'a>, call: Node) -> Vec<&'a str> {
+    let (mut out, mut cur) = (Vec::new(), call);
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "attribute" if p.child_by_field_name("object") == Some(cur) => {
+                if p.parent().is_some_and(|c| c.kind() == "call" && c.child_by_field_name("function") == Some(p)) {
+                    out.push(cx.field_text(p, "attribute"));
+                }
+            }
+            "call" if p.child_by_field_name("function") == Some(cur) => {}
+            "subscript" if p.child_by_field_name("value") == Some(cur) => {}
+            "await" | "parenthesized_expression" => {}
+            _ => break,
+        }
+        cur = p;
+    }
+    out
+}
+
+impl PyV {
+    /// What a local holds, when that is known: a model, or the call that
+    /// made it (`Entry.objects.get`).
+    fn held(&self, cx: &Ctx, name: &str) -> Option<&str> {
+        let scope = cx.enclosing_fn();
+        let of = |list: &'_ [(Option<u32>, String, String)]| list.iter().rposition(|m| m.0 == scope && m.1 == name);
+        match of(&self.rows) {
+            Some(i) => Some(self.rows[i].2.as_str()),
+            None => of(&self.made).map(|i| self.made[i].2.trim_end_matches("()")).filter(|m| gives_rows(m)),
+        }
+    }
+
+    /// The model whose rows an expression gives: `session.get(User, id)`,
+    /// `session.exec(select(User)).first()`, or a local that holds the same.
+    fn rows_of(&self, cx: &Ctx, mut n: Node) -> Option<String> {
+        for _ in 0..12 {
+            n = match n.kind() {
+                "await" | "parenthesized_expression" => n.named_child(0)?,
+                "subscript" => n.child_by_field_name("value")?,
+                "identifier" => return self.held(cx, cx.text(n)).filter(|h| names_class(h)).map(str::to_string),
+                "call" => {
+                    let f = n.child_by_field_name("function")?;
+                    let name = if f.kind() == "attribute" { cx.field_text(f, "attribute") } else { cx.text(f) };
+                    let first = arguments(cx, n).0.first().copied();
+                    let direct = matches!(name, "select" | "query" | "get" | "get_object_or_404" | "get_list_or_404" | "aget_object_or_404");
+                    match first {
+                        Some(a) if direct && matches!(a.kind(), "identifier" | "attribute") && names_class(cx.text(a)) => {
+                            return Some(simple_qual(cx.text(a)).to_string()).filter(|m| !m.is_empty());
+                        }
+                        Some(a) if matches!(name, "exec" | "execute" | "scalar" | "scalars" | "scalar_one" | "list" | "get_object_or_404") => a,
+                        _ if f.kind() == "attribute" => {
+                            let whole = simple_qual(cx.text(f));
+                            if names_class(whole) {
+                                return gives_rows(whole).then(|| whole.to_string());
+                            }
+                            // `rows.order_by("x")` gives rows of the same model.
+                            f.child_by_field_name("object").filter(|_| READING.contains(&name))?
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    fn hold_rows(&mut self, cx: &Ctx, left: Node, right: Option<Node>) {
+        if left.kind() != "identifier" {
+            return;
+        }
+        let (scope, name) = (cx.enclosing_fn(), cx.text(left).to_string());
+        let model = right.and_then(|r| self.rows_of(cx, r)).filter(|m| m.len() <= 60);
+        self.rows.retain(|m| !(m.0 == scope && m.1 == name));
+        if let Some(model) = model {
+            self.rows.push((scope, name, model));
+        }
+    }
+
+    /// Notes what a call asks of a table, in any of the ways it can say so.
+    fn ask(&self, cx: &mut Ctx, call: Node, f: Node) {
+        let after = called_on(cx, call);
+        let (callee, owner) = match f.kind() {
+            "identifier" => (cx.text(f), None),
+            "attribute" => (cx.field_text(f, "attribute"), f.child_by_field_name("object")),
+            _ => return,
+        };
+        let args = arguments(cx, call).0;
+        if sql::takes_sql(callee)
+            && let Some(text) = args.first().filter(|a| matches!(a.kind(), "string" | "concatenated_string"))
+        {
+            let raw = cx.text(*text).trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '(' || c.is_whitespace());
+            cx.add_sql(raw.trim_matches(['"', '\'']), call);
+        }
+        self.ask_passed(cx, call, callee, owner, &args, &after);
+        // The rest is about a whole chain, judged once, at its last call.
+        if !after.is_empty() {
+            return;
+        }
+        let mut verbs = Vec::new();
+        let mut cur = call;
+        let root = loop {
+            match cur.kind() {
+                "call" => {
+                    let Some(f) = cur.child_by_field_name("function") else { return };
+                    match f.kind() {
+                        "attribute" => {
+                            verbs.push(cx.field_text(f, "attribute"));
+                            let Some(o) = f.child_by_field_name("object") else { return };
+                            cur = o;
+                        }
+                        "identifier" if cx.text(f) == "super" => break "super()",
+                        _ => return,
+                    }
+                }
+                "subscript" | "await" | "parenthesized_expression" => {
+                    let Some(inner) = cur.named_child(0) else { return };
+                    cur = inner;
+                }
+                "attribute" if cx.text(cur).contains('(') => {
+                    let Some(o) = cur.child_by_field_name("object") else { return };
+                    cur = o;
+                }
+                "identifier" | "attribute" => break simple_qual(cx.text(cur)),
+                _ => return,
+            }
+        };
+        let Some(&verb) = verbs.last() else { return };
+        let access = access_of(&verbs);
+        let (head, rest) = root.split_once('.').unwrap_or((root, ""));
+        if matches!(head, "self" | "cls" | "super()") {
+            if access != 0 && (rest.is_empty() || rest.starts_with("__class__")) {
+                cx.add_ask(AskHow::Chain, root, verb, access, call);
+            }
+            return;
+        }
+        match self.held(cx, head).map(str::to_string) {
+            Some(held) => {
+                if access != 0 && rest.is_empty() && names_class(&held) {
+                    cx.add_ask(AskHow::Held, &held, verb, access, call);
+                }
+            }
+            None if names_class(root) => cx.add_ask(AskHow::Chain, root, verb, access, call),
+            None => {}
+        }
+    }
+
+    /// `select(Item)`, `session.add(item)`, `get_object_or_404(Entry, pk=1)`.
+    fn ask_passed(&self, cx: &mut Ctx, call: Node, callee: &str, owner: Option<Node>, args: &[Node], after: &[&str]) {
+        let session = owner.is_some_and(|o| {
+            let text = simple_qual(cx.text(o));
+            let last = text.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            last.contains("session") || last == "db" || self.held(cx, text).is_some_and(|h| h.to_ascii_lowercase().contains("session"))
+        });
+        // (what it does, whether a row will do or only the model itself)
+        let (mut access, rows) = match callee {
+            "select" | "select_from" | "outerjoin" | "join" => (READS, false),
+            "query" | "get" if session => (READS, false),
+            "get_object_or_404" | "get_list_or_404" | "aget_object_or_404" | "aget_list_or_404" => (READS, true),
+            "add" | "add_all" | "merge" if session => (WRITES, true),
+            "delete" if session => (WRITES, true),
+            "insert" | "update" | "delete" => (WRITES, false),
+            _ => return,
+        };
+        // `db.query(User).filter(...).delete()`.
+        if callee == "query" && access_of(after) & WRITES != 0 {
+            access = WRITES;
+        }
+        for arg in args.iter().take(8) {
+            let mut c = arg.walk();
+            let each: Vec<Node> = if matches!(arg.kind(), "list" | "tuple") { arg.named_children(&mut c).take(8).collect() } else { vec![*arg] };
+            for a in each {
+                let text = match a.kind() {
+                    "identifier" | "attribute" => simple_qual(cx.text(a)),
+                    // `session.add(Item(title="x"))`.
+                    "call" if rows => simple_qual(cx.field_text(a, "function")),
+                    _ => "",
+                };
+                let head = text.split('.').next().unwrap_or("");
+                let name = match self.held(cx, head) {
+                    Some(held) if rows && head == text => held.to_string(),
+                    Some(_) => continue,
+                    None => text.to_string(),
+                };
+                if names_class(&name) {
+                    cx.add_ask(AskHow::Passed, &name, callee, access, call);
+                }
+            }
+        }
+    }
+}
 
 impl Visitor for PyV {
     fn visit(&mut self, n: Node, cx: &mut Ctx) -> bool {
@@ -115,6 +350,7 @@ impl Visitor for PyV {
             "call" => {
                 if let Some(f) = n.child_by_field_name("function") {
                     route_call(cx, n, f, self.django);
+                    self.ask(cx, n, f);
                     match f.kind() {
                         "identifier" => cx.add_ref(RefKind::Call, cx.text(f), "", n),
                         "attribute" => {
@@ -141,6 +377,7 @@ impl Visitor for PyV {
                     let (scope, name) = (cx.enclosing_fn(), cx.text(left));
                     self.made.retain(|m| !(m.0 == scope && m.1 == name));
                     let called = holds(cx, n, right);
+                    self.hold_rows(cx, left, Some(right));
                     if !called.is_empty() && called.len() <= 60 {
                         self.made.push((scope, name.to_string(), format!("{called}()")));
                     }
@@ -156,6 +393,21 @@ impl Visitor for PyV {
                     let class = simple_qual(cx.text(right));
                     if !class.is_empty() && class.len() <= 50 {
                         cx.add_ref(RefKind::Method, "all", &format!("{class}.objects"), n);
+                        // The kind of view says what it does with the rows. A
+                        // form's `Meta` names the table and does neither.
+                        let mut up = n.parent();
+                        while up.is_some_and(|p| p.kind() != "class_definition") {
+                            up = up.and_then(|p| p.parent());
+                        }
+                        let bases = up.map(|k| cx.field_text(k, "superclasses")).unwrap_or("");
+                        let access = if ["CreateView", "UpdateView", "DeleteView", "ViewSet"].iter().any(|v| bases.contains(v)) {
+                            READS | WRITES
+                        } else if bases.contains("View") {
+                            READS
+                        } else {
+                            0
+                        };
+                        cx.add_ask(AskHow::Passed, class, "model", access, n);
                     }
                 }
                 // Module-level names: `app = FastAPI()`, `DEFAULTS = {...}`.
@@ -183,6 +435,12 @@ impl Visitor for PyV {
                             }
                         }
                     }
+                }
+            }
+            // `for user in session.exec(select(User)): session.delete(user)`.
+            "for_statement" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    self.hold_rows(cx, left, n.child_by_field_name("right"));
                 }
             }
             "if_statement" => {

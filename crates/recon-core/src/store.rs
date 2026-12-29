@@ -20,7 +20,7 @@ use crate::pack;
 /// SQLite's page cache, as it takes it: negative means kilobytes.
 const CACHE_KB: i64 = -32_000;
 
-pub const SCHEMA_VERSION: &str = "9";
+pub const SCHEMA_VERSION: &str = "10";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
@@ -49,6 +49,13 @@ CREATE TABLE IF NOT EXISTS file_deps(
 CREATE TABLE IF NOT EXISTS boundaries(
   src_sym INTEGER NOT NULL, kind INTEGER NOT NULL, lib TEXT NOT NULL, line INTEGER NOT NULL,
   PRIMARY KEY(src_sym, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tables(
+  src_sym INTEGER NOT NULL, name TEXT NOT NULL, access INTEGER NOT NULL, line INTEGER NOT NULL,
+  PRIMARY KEY(src_sym, name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS asks(
+  file_id INTEGER NOT NULL, seq INTEGER NOT NULL, sym INTEGER, how INTEGER NOT NULL,
+  name TEXT NOT NULL, verb TEXT NOT NULL, access INTEGER NOT NULL, line INTEGER NOT NULL,
+  PRIMARY KEY(file_id, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS routes(
   file_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind INTEGER NOT NULL,
   method TEXT NOT NULL, path TEXT NOT NULL, target TEXT NOT NULL, owner TEXT NOT NULL,
@@ -234,7 +241,7 @@ impl Store {
     pub fn clear_edges(&self, file_id: i64, sym_base: i64, sym_count: i64) -> Result<()> {
         let c = &self.conn;
         // Two statements per table: joined with OR, SQLite scans the whole table.
-        for table in ["edges", "boundaries"] {
+        for table in ["edges", "boundaries", "tables"] {
             c.prepare_cached(&format!("DELETE FROM {table} WHERE src_sym >= ?1 AND src_sym < ?2"))?
                 .execute([sym_base, sym_base + sym_count])?;
             c.prepare_cached(&format!("DELETE FROM {table} WHERE src_sym = ?1"))?.execute([-file_id])?;
@@ -252,6 +259,7 @@ impl Store {
             "DELETE FROM file_text WHERE file_id = ?1",
             "DELETE FROM file_deps WHERE src_file = ?1",
             "DELETE FROM routes WHERE file_id = ?1",
+            "DELETE FROM asks WHERE file_id = ?1",
             "DELETE FROM files WHERE id = ?1",
         ] {
             c.prepare_cached(sql)?.execute([row.id])?;
@@ -355,6 +363,7 @@ impl Store {
             .execute(params![file_id, packed.text])?;
         if existing.is_some() {
             c.prepare_cached("DELETE FROM routes WHERE file_id = ?1")?.execute([file_id])?;
+            c.prepare_cached("DELETE FROM asks WHERE file_id = ?1")?.execute([file_id])?;
         }
         if !ex.routes.is_empty() {
             let mut ins = c.prepare_cached(
@@ -362,6 +371,13 @@ impl Store {
             )?;
             for (seq, r) in ex.routes.iter().enumerate() {
                 ins.execute(params![file_id, seq as i64, r.kind as u8, r.method, r.path, r.target, r.owner, r.sym, r.line])?;
+            }
+        }
+        if !ex.asks.is_empty() {
+            let mut ins =
+                c.prepare_cached("INSERT INTO asks(file_id, seq, sym, how, name, verb, access, line) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+            for (seq, a) in ex.asks.iter().enumerate() {
+                ins.execute(params![file_id, seq as i64, a.from, a.how as u8, a.name, a.verb, a.access, a.line])?;
             }
         }
         Ok(Written { file_id, sym_base: base })
@@ -375,6 +391,15 @@ impl Store {
     /// Whether a file says anything about the URLs the program answers.
     pub fn has_routes(&self, file_id: i64) -> Result<bool> {
         Ok(self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM routes WHERE file_id = ?1)")?.query_row([file_id], |r| r.get(0))?)
+    }
+
+    /// The places in a file that seem to ask something of a database table.
+    pub fn asks(&self, file_id: i64) -> Result<Vec<Ask>> {
+        let mut stmt = self.conn.prepare_cached("SELECT sym, how, name, verb, access, line FROM asks WHERE file_id = ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([file_id], |r| {
+            Ok(Ask { from: r.get(0)?, how: AskHow::from_u8(r.get(1)?), name: r.get(2)?, verb: r.get(3)?, access: r.get(4)?, line: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn head(&self, file_id: i64) -> Result<pack::Head> {

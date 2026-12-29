@@ -598,6 +598,12 @@ fn annotate(store: &Store, changes: &mut Changes) -> Result<()> {
             let on_changed = |line: u32| whole || touched(&file.hunks, line, line);
             let found: Vec<(u8, String, u32)> = marks.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             s.reaches = found.into_iter().filter(|m| on_changed(m.2)).map(|m| (Boundary::from_u8(m.0), m.1, m.2)).collect();
+            // Naming the tables says more than naming the library.
+            let tables: Vec<_> = crate::query::touched_by(store, id)?.into_iter().filter(|t| on_changed(t.line)).collect();
+            if !tables.is_empty() {
+                s.reaches.retain(|r| r.0 != Boundary::Database);
+                s.reaches.insert(0, (Boundary::Database, crate::query::tables_said(&tables, 3), tables[0].line));
+            }
             let called: Vec<(String, String, u32)> = callees.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             for (name, owner, line) in called {
                 let name = if owner.is_empty() { name } else { format!("{owner}::{name}") };
