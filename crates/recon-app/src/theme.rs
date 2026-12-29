@@ -1,13 +1,14 @@
-//! The colours. A dark, quiet palette and a light one made to match it:
-//! boxes a shade apart the deeper they nest, one accent, and a muted colour
-//! per language. Everything is named by its dark value; [`col`] turns that
-//! into the colour of the palette in use, so nothing that draws needs to
-//! know which that is.
+//! The colours. Surfaces are greys that get lighter the higher they sit,
+//! each with a light top edge and a dark bottom one, as if lit from above.
+//! There are two greys for text, one accent for where the reader is, and one
+//! orange for code that writes to a database. Nothing else has a colour.
+//!
+//! A colour is named here and looked up by [`col`] in the palette in use, so
+//! nothing that draws needs to know whether that is the light one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{Hsla, rgb};
-use recon_core::model::Family;
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -20,126 +21,121 @@ pub fn is_light() -> bool {
     LIGHT.load(Ordering::Relaxed)
 }
 
-/// Marks a colour that is already of the palette in use: the result of a blend.
-const DONE: u32 = 0x0100_0000;
+/// A colour by its place in the palettes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tint(usize);
 
-/// The colour of the palette in use that stands where this dark one does.
-fn resolve(hex: u32) -> u32 {
-    if hex & DONE != 0 {
-        return hex & 0x00ff_ffff;
-    }
-    if !is_light() {
-        return hex;
-    }
-    match hex {
-        BG => 0xf4f3ef,
-        CARD => 0xffffff,
-        CARD_BORDER => 0xc3c7cf,
-        BOX_BORDER => 0xd9d9d6,
-        TEXT => 0x1e222a,
-        TEXT_DIM => 0x5a6371,
-        TEXT_FAINT => 0x868d99,
-        ACCENT => 0x2c6bd1,
-        INCOMING => 0xa9691a,
-        EDGE => 0x7a8392,
-        PANEL => 0xfbfaf7,
-        RAIL => 0xebe9e3,
-        // Open boxes, outermost first.
-        0x181b20 => 0xeeece7,
-        0x1c1f25 => 0xe8e6e0,
-        0x20242b => 0xe2e0d9,
-        0x242830 => 0xdcdad2,
-        // Languages.
-        0xd39a6a => 0xb5703a,
-        0x6fa8c7 => 0x3b7da1,
-        0xd4c26a => 0x9a8a1f,
-        // Domains.
-        0x7fb3d5 => 0x3c82b4,
-        0xc59bd8 => 0x965cb4,
-        0x8fc98f => 0x4a954a,
-        0xe0a56b => 0xbb772b,
-        0xd98a94 => 0xbb5468,
-        0x6fc7c0 => 0x2c958d,
-        0xc9c46a => 0x958f28,
-        0x9aa3e8 => 0x5966c8,
-        // Code.
-        0x6d7688 => 0x8b919c,
-        0xa3c497 => 0x4a7a38,
-        0xd3a57c => 0xa3622a,
-        0xb39ddb => 0x774db0,
-        0x7cc0c4 => 0x277b82,
-        0x8bb4f5 => 0x2d5fc0,
-        other => other,
-    }
+/// The dark value and the light one.
+const PALETTE: [(u32, u32); 18] = [
+    (0x0a0b0c, 0xdfe1e5),
+    (0x141518, 0xe9ebee),
+    (0x1f2125, 0xf2f3f5),
+    (0x2b2d32, 0xfafbfb),
+    (0x393c42, 0xffffff),
+    (0x26282d, 0xf6f7f8),
+    (0x363940, 0xfcfcfd),
+    (0x494d55, 0xffffff),
+    (0x5e636d, 0xffffff),
+    (0x050607, 0xc0c4ca),
+    (0xeceef1, 0x15171b),
+    (0xabb0b9, 0x4b515b),
+    (0x7bf1a8, 0x00c950),
+    (0x7bf1a8, 0x15171b),
+    (0xf0a24e, 0x8f4a00),
+    (0x33271a, 0xf3e3cf),
+    (0x5c616b, 0x8b919b),
+    (0x000000, 0x141923),
+];
+
+/// The surfaces, lowest first: the well the map lies in, the panels, what
+/// stands on a panel, what is picked or can be pressed, what is on top.
+pub const L0: Tint = Tint(0);
+pub const L1: Tint = Tint(1);
+pub const L2: Tint = Tint(2);
+pub const L3: Tint = Tint(3);
+pub const L4: Tint = Tint(4);
+/// The top edge of each surface from [`L1`] up, and the bottom edge of all.
+const TOPS: [Tint; 4] = [Tint(5), Tint(6), Tint(7), Tint(8)];
+pub const LOW: Tint = Tint(9);
+/// What is read, and what is only glanced at.
+pub const TEXT: Tint = Tint(10);
+pub const SOFT: Tint = Tint(11);
+/// Where the reader is: rings, wires already travelled, the caret.
+pub const ACCENT: Tint = Tint(12);
+/// The accent as the colour of small text, which the light one is too light for.
+pub const ACCENT_TEXT: Tint = Tint(13);
+/// Code that writes to a database, and the line of it that does.
+pub const WRITES: Tint = Tint(14);
+pub const WRITES_LINE: Tint = Tint(15);
+/// Wires not travelled yet, and the bar of a scroll.
+pub const WIRE: Tint = Tint(16);
+pub const SHADOW: Tint = Tint(17);
+
+/// The top edge of a surface.
+pub fn top_of(level: Tint) -> Tint {
+    TOPS[level.0.clamp(1, 4) - 1]
 }
 
-/// Mixes two colours. The result is of the palette in use, and stays so
-/// when it is mixed again or drawn.
-pub fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let (a, b) = (resolve(a), resolve(b));
-    let ch = |shift: u32| -> u32 {
-        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
-        ((x + (y - x) * t.clamp(0.0, 1.0)).round() as u32) << shift
-    };
-    ch(16) | ch(8) | ch(0) | DONE
-}
-
-pub const BG: u32 = 0x131519;
-pub const CARD: u32 = 0x242932;
-pub const CARD_BORDER: u32 = 0x363d4a;
-pub const BOX_BORDER: u32 = 0x2a2f39;
-pub const TEXT: u32 = 0xe6e9ef;
-pub const TEXT_DIM: u32 = 0x8f98a8;
-pub const TEXT_FAINT: u32 = 0x5f6878;
-pub const ACCENT: u32 = 0x6ea8fe;
-/// What points at the lit item, as against what it points at.
-pub const INCOMING: u32 = 0xd9a86c;
-pub const EDGE: u32 = 0x9aa4b5;
-pub const PANEL: u32 = 0x0d0f12;
-/// The guide rail and the code drawer.
-pub const RAIL: u32 = 0x0f1115;
-
-/// What is new since the point compared with, what is different, and what
-/// is gone. Three of the domain hues, so both palettes already have them.
-pub const NEW: u32 = 0x8fc98f;
-pub const CHANGED: u32 = 0xe0a56b;
-pub const GONE: u32 = 0xd98a94;
-
-pub fn col(hex: u32, alpha: f32) -> Hsla {
-    let mut color: Hsla = rgb(resolve(hex)).into();
+pub fn col(tint: Tint, alpha: f32) -> Hsla {
+    let (dark, light) = PALETTE[tint.0];
+    let mut color: Hsla = rgb(if is_light() { light } else { dark }).into();
     color.a = alpha;
     color
 }
 
-/// The fill of an open box `depth` levels down.
-pub fn box_fill(depth: u8) -> u32 {
-    [0x181b20, 0x1c1f25, 0x20242b, 0x242830][(depth.max(1) as usize - 1).min(3)]
-}
-
-pub fn lang(family: Family) -> u32 {
-    match family {
-        Family::Rust => 0xd39a6a,
-        Family::Python => 0x6fa8c7,
-        Family::Js => 0xd4c26a,
-    }
-}
-
-/// The colours of code. Quiet ones: the code is read, not looked at.
-pub fn syntax(tone: crate::syntax::Tone) -> u32 {
+/// The colour of a run of code. The words that are the same in every program
+/// step back, so that what this one says stands out.
+pub fn syntax(tone: crate::syntax::Tone) -> Tint {
     use crate::syntax::Tone;
     match tone {
-        Tone::Plain => TEXT,
-        Tone::Comment => 0x6d7688,
-        Tone::Text => 0xa3c497,
-        Tone::Number => 0xd3a57c,
-        Tone::Keyword => 0xb39ddb,
-        Tone::Type => 0x7cc0c4,
-        Tone::Func => 0x8bb4f5,
-        Tone::Meta => TEXT_DIM,
+        Tone::Comment | Tone::Text | Tone::Keyword | Tone::Meta => SOFT,
+        Tone::Plain | Tone::Number | Tone::Type | Tone::Func => TEXT,
     }
 }
 
-/// The colour of the nth domain. Eight quiet hues, used again past the eighth.
-pub fn domain(n: usize) -> u32 {
-    [0x7fb3d5, 0xc59bd8, 0x8fc98f, 0xe0a56b, 0xd98a94, 0x6fc7c0, 0xc9c46a, 0x9aa3e8][n % 8]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn light(hex: u32) -> f32 {
+        let part = |shift: u32| {
+            let c = ((hex >> shift) & 0xff) as f32 / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f32 {
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn both(tint: Tint) -> [u32; 2] {
+        [PALETTE[tint.0].0, PALETTE[tint.0].1]
+    }
+
+    #[test]
+    fn a_higher_surface_is_a_lighter_one_and_is_lit_from_above() {
+        for look in 0..2 {
+            for (low, high) in [(L0, L1), (L1, L2), (L2, L3), (L3, L4)] {
+                assert!(light(both(high)[look]) > light(both(low)[look]), "{low:?} {high:?}");
+            }
+            for level in [L1, L2, L3, L4] {
+                assert!(light(both(top_of(level))[look]) >= light(both(level)[look]));
+                assert!(light(both(LOW)[look]) < light(both(level)[look]));
+            }
+        }
+    }
+
+    #[test]
+    fn text_can_be_read_on_every_surface_it_is_written_on() {
+        for look in 0..2 {
+            for text in [TEXT, SOFT, ACCENT_TEXT, WRITES] {
+                for level in [L0, L1, L2, L3, WRITES_LINE] {
+                    let ratio = contrast(both(text)[look], both(level)[look]);
+                    assert!(ratio >= 4.5, "{text:?} on {level:?}: {ratio:.2}");
+                }
+            }
+        }
+    }
 }

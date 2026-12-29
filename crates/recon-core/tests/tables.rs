@@ -437,6 +437,10 @@ fn a_table_says_which_entry_points_come_to_it() {
     assert_eq!(named, vec!["Item", "User"]);
     assert_eq!((tables[0].readers, tables[0].writers, tables[0].users), (3, 1, 4));
 
+    // Of all the entry points, the one from which something is changed.
+    let writers: Vec<String> = query::writers(&repo.store).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(writers, vec!["POST /items"]);
+
     // As a flow, a way ends with everything its last function does there.
     let flow = query::flow_of_way(&repo.store, &users.ways[0].way).unwrap();
     assert_eq!(query::tables_said(&flow.tables, 3), "reads User");

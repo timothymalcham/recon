@@ -11,16 +11,21 @@ mod engine;
 mod flow;
 mod geom;
 mod guide;
-mod layout;
+mod lanes;
 mod pen;
 mod saved;
 mod scene;
 mod script;
 mod notes;
+mod session;
 mod settings;
+mod surface;
 mod syntax;
 mod theme;
 mod timeline;
+mod treemap;
+mod view;
+mod way;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -72,6 +77,9 @@ fn main() {
         }
     });
     app.run(move |cx: &mut App| {
+        if let Err(e) = pen::load_fonts(cx) {
+            eprintln!("the app's own fonts could not be loaded: {e:#}");
+        }
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
@@ -103,14 +111,21 @@ fn main() {
             Menu::new("Window").items([MenuItem::action("Minimize", Minimize)]),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let scripted = script.is_some();
+        // A script can ask for a window of its own size: RECON_WINDOW=960x640.
+        let own_size = std::env::var("RECON_WINDOW").ok().filter(|_| scripted).and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        });
+        let (w, h) = own_size.unwrap_or((1440.0, 900.0));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         // With nothing named, the folder that was open last comes back. A
         // script starts from what it was given and nothing else.
         let folder = folder.or_else(|| if scripted { None } else { settings::last_folder() });
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(880.0), px(560.0))),
                 // GPUI draws an inactive window at 30 fps by default. Measurements
                 // must not depend on which app has focus, so a script turns that off.
                 inactive_frame_interval: if scripted { None } else { WindowOptions::default().inactive_frame_interval },

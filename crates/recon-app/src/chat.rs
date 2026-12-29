@@ -1,28 +1,29 @@
-//! The chat column: questions, the model's answers as they are written,
-//! what each one cost, and the box to type in. Drawn by hand like the rest.
-//! An answer's citations are links to the map, and nothing here talks to
-//! the model itself: the window passes events in and takes requests out.
+//! The chat in the panel on the right: where to start, the domains, then
+//! questions, the model's answers as they are written, what each one cost,
+//! and the box to type in. An answer's citations are links to the map, and
+//! nothing here talks to the model itself: the window passes events in and
+//! takes requests out.
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui::{App, Bounds, ContentMask, Hsla, SharedString, Window, point, px, size};
+use gpui::{App, Hsla, SharedString, Window};
 use recon_ai::broker::{self, Cite};
 use recon_ai::{Event, Sent, Usage};
 use recon_core::query::Place;
 
-use crate::geom::{Rect, Tween, ease};
-use crate::guide::{fill, round};
-use crate::pen::{Face, Pen};
+use crate::geom::Rect;
+use crate::guide::{Act, Guide};
+use crate::pen::{BODY, Face, Pen, SMALL};
+use crate::surface::{clipped, fill, raise, round, scrollbar, strokes, well};
 use crate::theme::*;
 
-pub const CHAT_W: f32 = 380.0;
-const SLIDE: Duration = Duration::from_millis(320);
-const HEADER_H: f32 = 66.0;
-const PAD: f32 = 18.0;
-const SIZE: f32 = 13.0;
-const LINE: f32 = 20.0;
-const SMALL: f32 = 11.0;
+const PAD: f32 = 16.0;
+/// The height of a line of an answer.
+const LINE: f32 = 19.0;
+/// The box to type in, with nothing or one line in it, and what is under it.
+const BOX_H: f32 = 34.0;
+const FOOT_H: f32 = 30.0;
 /// Characters a second at which an answer is written out, at the least.
 const PACE: f32 = 90.0;
 
@@ -36,8 +37,10 @@ pub enum Hit {
     /// Play the places a message points at, or cites, on the map.
     Map(usize),
     Suggest(usize),
+    /// Something that is also done from the sidebar: go to a place to start at, or a domain.
+    Act(Act),
     Input,
-    Close,
+    Send,
     Stop,
     /// Start the conversation over.
     Fresh,
@@ -70,6 +73,8 @@ pub struct Msg {
     pub steps: Vec<SharedString>,
     pub usage: Usage,
     pub from_cache: bool,
+    /// A list for the app, which could be read and is drawn where it belongs.
+    pub placed: bool,
     pub sent: Option<Sent>,
     /// Places the model pointed at.
     pub places: Vec<Place>,
@@ -173,11 +178,12 @@ impl Input {
 }
 
 pub struct Chat {
-    open: Tween,
     pub msgs: Vec<Msg>,
     pub input: Input,
     /// The box to type in has the keyboard.
     pub typing: bool,
+    /// What that box says while it is empty.
+    pub hint: String,
     scroll: f32,
     /// Keep the newest line in view as it is written.
     follow: bool,
@@ -203,16 +209,16 @@ const KEPT: usize = 60;
 impl Default for Chat {
     fn default() -> Self {
         Chat {
-            open: Tween::fixed(0.0),
             msgs: Vec::new(),
             input: Input::default(),
             typing: false,
+            hint: String::new(),
             scroll: 0.0,
             follow: true,
             height: 0.0,
             hits: Vec::new(),
             hover: None,
-            input_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            input_rect: Rect::default(),
             total: Usage::default(),
             cap: None,
             model: "".into(),
@@ -236,25 +242,6 @@ fn count(n: i64) -> String {
 }
 
 impl Chat {
-    pub fn is_open(&self) -> bool {
-        self.open.target() > 0.5
-    }
-
-    pub fn set_open(&mut self, open: bool, now: Instant) {
-        if self.is_open() != open {
-            self.open.retarget(if open { 1.0 } else { 0.0 }, crate::geom::moving(SLIDE), now);
-        }
-        if !open {
-            self.typing = false;
-        }
-    }
-
-    /// How wide the column is now, and when it has finished moving.
-    pub fn width(&self, total: f32, now: Instant) -> (f32, f32) {
-        let full = CHAT_W.min(total * 0.34);
-        (full * ease(self.open.value(now)), full * self.open.target())
-    }
-
     pub fn busy(&self) -> bool {
         self.msgs.iter().any(|m| matches!(m.state, State::Waiting | State::Writing))
     }
@@ -264,19 +251,19 @@ impl Chat {
         !self.busy() && self.msgs.iter().all(|m| m.who == Who::You || (m.reveal as usize) >= m.text.chars().count())
     }
 
-    /// The session has used up the limit the user set.
     /// What the session may still spend, if it has a limit.
     pub fn left(&self) -> Option<i64> {
         self.cap.map(|cap| (cap - self.total.total()).max(0))
     }
 
+    /// The session has used up the limit the user set.
     pub fn over_cap(&self) -> bool {
         self.cap.is_some_and(|cap| self.total.total() >= cap)
     }
 
-    pub fn animating(&self, now: Instant) -> bool {
+    pub fn animating(&self) -> bool {
         // Waiting for the model moves nothing: frames are asked for only while there is text to write out.
-        self.open.active(now) || self.msgs.iter().any(|m| m.who == Who::Recon && (m.reveal as usize) < m.text.chars().count())
+        self.msgs.iter().any(|m| m.who == Who::Recon && (m.reveal as usize) < m.text.chars().count())
     }
 
     fn push(&mut self, who: Who, title: &str, text: String, state: State) -> u64 {
@@ -287,6 +274,7 @@ impl Chat {
         self.msgs.push(Msg {
             ask,
             who,
+            placed: false,
             title: title.to_string().into(),
             text,
             state,
@@ -325,6 +313,7 @@ impl Chat {
                 serde_json::json!({
                     "you": m.who == Who::You,
                     "title": m.title.to_string(),
+                    "placed": m.placed,
                     "text": m.text,
                     "stopped": m.state == State::Stopped,
                     "steps": m.steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -358,6 +347,7 @@ impl Chat {
             msg.from_cache = m["from_cache"].as_bool().unwrap_or(false);
             // Written out already, the last time.
             msg.reveal = msg.text.chars().count() as f32;
+            msg.placed = m["placed"].as_bool().unwrap_or(false);
         }
         self.restored = self.msgs.len();
         self.restored
@@ -400,6 +390,13 @@ impl Chat {
     }
 
     /// Takes one event from the session. Returns the message it finished, if any.
+    /// Says that a reply was read as the list it was to be.
+    pub fn placed(&mut self, ask: u64) {
+        if let Some(m) = self.msg(ask) {
+            (m.placed, m.laid) = (true, None);
+        }
+    }
+
     pub fn on_event(&mut self, event: Event) -> Option<usize> {
         match event {
             Event::Ready { model, .. } => self.model = model.into(),
@@ -490,9 +487,9 @@ impl Chat {
         self.follow = self.scroll >= most - 2.0;
     }
 
+    /// The part of the panel over the box to type in.
     fn body(&self, rect: &Rect) -> Rect {
-        let input_h = self.input_rect.h.max(44.0) + 30.0;
-        Rect { x: rect.x, y: rect.y + HEADER_H, w: rect.w, h: (rect.h - HEADER_H - input_h).max(0.0) }
+        Rect { h: (rect.h - self.input_rect.h.max(BOX_H) - FOOT_H - 6.0).max(0.0), ..*rect }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
@@ -519,108 +516,70 @@ impl Chat {
         }
     }
 
-    /// Draws the column in `rect`, which is as wide as it has slid so far;
-    /// `full` is its width once open.
-    pub fn paint(&mut self, pen: &Pen, rect: &Rect, full: f32, window: &mut Window, cx: &mut App) {
+    /// Draws the chat in `rect`.
+    pub fn paint(&mut self, pen: &Pen, guide: &Guide, rect: &Rect, window: &mut Window, cx: &mut App) {
         self.hits.clear();
-        if rect.w < 1.0 {
-            return;
-        }
-        let whole = Rect { w: full, ..*rect };
-        let mask = |r: &Rect| ContentMask { bounds: Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) } };
         let (busy, over_cap) = (self.busy(), self.over_cap());
-        let room = full - PAD * 2.0;
+        let room = rect.w - PAD * 2.0;
         let x = rect.x + PAD;
 
         // The typing box is measured first: the messages get what is left.
-        let typed = input_lines(&self.input.text, pen, room - 24.0, window);
-        let box_h = (typed.len().clamp(1, 6) as f32) * LINE + 22.0;
-        let box_rect = Rect { x, y: rect.y + rect.h - box_h - 34.0, w: room, h: box_h };
+        let send_w = pen.width(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, BODY, window) + 18.0;
+        let typed = input_lines(&self.input.text, pen, rect.w - 24.0 - 10.0 - send_w - 14.0, window);
+        let box_h = (typed.len().clamp(1, 6) as f32) * LINE + BOX_H - LINE;
+        let box_rect = Rect { x: rect.x + 12.0, y: rect.y + rect.h - box_h - FOOT_H, w: rect.w - 24.0, h: box_h };
         self.input_rect = box_rect;
-        let body = self.body(&whole);
-
-        window.with_content_mask(Some(mask(rect)), |window| {
-            fill(window, &whole, col(RAIL, 1.0));
-            fill(window, &Rect { x: rect.x, y: rect.y, w: 1.0, h: rect.h }, col(BOX_BORDER, 1.0));
-            pen.text(&"Ask".into(), Face::Strong, x, rect.y + 16.0, 15.0, col(TEXT, 0.96), window, cx);
-            let spent = if self.total.requests == 0 {
-                "Nothing sent yet".to_string()
-            } else {
-                let cap = self.cap.map(|c| format!(" of {}", count(c))).unwrap_or_default();
-                format!("{}{cap} tokens this session", count(self.total.total()))
-            };
-            let spent_color = if over_cap { col(INCOMING, 1.0) } else { col(TEXT_DIM, 1.0) };
-            pen.text(&spent.into(), Face::Plain, x, rect.y + 41.0, SMALL + 0.5, spent_color, window, cx);
-            pen.text(&"\u{d7}".into(), Face::Plain, rect.x + full - 30.0, rect.y + 12.0, 17.0, col(TEXT_DIM, 1.0), window, cx);
-            if !self.msgs.is_empty() && !busy {
-                let label: SharedString = "New conversation".into();
-                let w = pen.width(&label, Face::Plain, SMALL, window);
-                let lx = rect.x + full - PAD - w;
-                let over = self.hover == Some(Hit::Fresh);
-                pen.text(&label, Face::Plain, lx, rect.y + 42.0, SMALL, col(if over { ACCENT } else { TEXT_FAINT }, 1.0), window, cx);
-                self.hits.push((Rect { x: lx - 4.0, y: rect.y + 36.0, w: w + 8.0, h: 24.0 }, Hit::Fresh));
-            }
-            fill(window, &Rect { x: rect.x + 1.0, y: rect.y + HEADER_H - 1.0, w: full, h: 1.0 }, col(BOX_BORDER, 0.8));
-        });
-        self.hits.push((Rect { x: rect.x + full - 44.0, y: rect.y, w: 44.0, h: 44.0 }, Hit::Close));
+        let body = self.body(rect);
 
         // Lay out what is not laid out, and find the height of it all.
-        let mut tops: Vec<f32> = Vec::with_capacity(self.msgs.len());
-        let mut y = 14.0;
         for m in &mut self.msgs {
-            let stale = m.laid.as_ref().is_none_or(|l| l.width != room || l.len != m.text.len());
-            if stale {
-                m.laid = Some(lay(m, pen, room, window));
+            let width = if m.who == Who::You { room * 0.85 - 20.0 } else { room };
+            if m.laid.as_ref().is_none_or(|l| l.width != width || l.len != m.text.len()) {
+                m.laid = Some(lay(m, pen, width, window));
             }
+        }
+        let hover = self.hover.clone();
+        let mut hits: Vec<(Rect, Hit)> = Vec::new();
+        // The height is only known once it is drawn, so a change in it shows
+        // in the next frame, except that following keeps to the end at once.
+        let intro = self.intro_height(pen, guide, room, window);
+        let mut tops: Vec<f32> = Vec::with_capacity(self.msgs.len());
+        let mut y = intro;
+        for m in &self.msgs {
             tops.push(y);
             let under = match (m.who, m.state) {
-                (Who::You, _) => 10.0,
-                (_, State::Done | State::Stopped) => 58.0,
+                (Who::You, _) => 14.0 + 12.0,
+                (_, State::Done | State::Stopped) => 40.0 + 16.0,
                 (_, State::Failed) => 16.0,
                 _ => 34.0,
             };
             y += m.laid.as_ref().map(|l| l.height).unwrap_or(0.0) + under;
         }
-        self.height = y;
+        self.height = y + 6.0;
         let most = (self.height - body.h).max(0.0);
-        if self.follow {
+        // A conversation is read from its end, and what is over it from the top.
+        if self.follow && !self.msgs.is_empty() {
             self.scroll = most;
         }
         self.scroll = self.scroll.clamp(0.0, most);
         let scroll = self.scroll;
 
-        let seen = Rect { w: rect.w.min(full), ..body };
-        let hover = self.hover.clone();
-        let mut hits: Vec<(Rect, Hit)> = Vec::new();
-        window.with_content_mask(Some(mask(&seen)), |window| {
-            if self.msgs.is_empty() {
-                let mut y = body.y + 22.0;
-                for line in pen.wrap("Ask how something works. Answers come from the index, name the code they rest on, and can be followed on the map.", Face::Plain, SIZE, room, window) {
-                    pen.text(&line, Face::Plain, x, y, SIZE, col(TEXT_DIM, 1.0), window, cx);
-                    y += LINE;
-                }
-                y += 16.0;
-                for (n, s) in self.suggestions.iter().enumerate() {
-                    let lines = pen.wrap(s, Face::Plain, SIZE, room - 28.0, window);
-                    let h = lines.len() as f32 * LINE + 16.0;
-                    let r = Rect { x, y, w: room, h };
-                    let over = hover == Some(Hit::Suggest(n));
-                    round(window, &r, 7.0, col(CARD, if over { 0.95 } else { 0.55 }));
-                    for (i, line) in lines.iter().enumerate() {
-                        pen.text(line, Face::Plain, x + 14.0, y + 8.0 + i as f32 * LINE, SIZE, col(TEXT, if over { 1.0 } else { 0.85 }), window, cx);
-                    }
-                    hits.push((r, Hit::Suggest(n)));
-                    y += h + 8.0;
-                }
+        clipped(window, &body, |window| {
+            if intro > scroll {
+                self.intro(pen, guide, x, body.y - scroll, room, Some((&hover, &mut hits)), window, cx);
             }
             for (n, m) in self.msgs.iter().enumerate() {
                 let Some(laid) = &m.laid else { continue };
                 let top = body.y + tops[n] - scroll;
-                if top > body.y + body.h || top + laid.height < body.y {
+                if top > body.y + body.h || top + laid.height + 60.0 < body.y {
                     continue;
                 }
+                let (mut x, mut top) = (x, top);
                 if m.who == Who::You {
-                    round(window, &Rect { x: x - 8.0, y: top + 2.0, w: 2.0, h: laid.height - 4.0 }, 1.0, col(ACCENT, 0.8));
+                    let wide = laid.frags.iter().map(|f| f.x + f.w).fold(0.0, f32::max) + 20.0;
+                    let r = Rect { x: x + room - wide, y: top, w: wide, h: laid.height + 14.0 };
+                    raise(window, &r, L3, 8.0, 1.0);
+                    (x, top) = (r.x + 10.0, top + 7.0);
                 }
                 let reveal = if m.who == Who::You { usize::MAX } else { m.reveal as usize };
                 for f in &laid.frags {
@@ -630,28 +589,20 @@ impl Chat {
                     let partial = f.tone != Tone::Faint && f.at + f.chars > reveal;
                     let text: SharedString = if partial { f.text.chars().take(reveal - f.at).collect::<String>().into() } else { f.text.clone() };
                     let (fx, fy) = (x + f.x, top + f.y);
+                    if fy > body.y + body.h || fy + LINE < body.y {
+                        continue;
+                    }
                     let over = f.cite.as_ref().is_some_and(|c| matches!(&hover, Some(Hit::Cite { path, line }) if *path == c.0 && *line == c.1));
-                    let (face, color): (Face, Hsla) = match f.tone {
-                        Tone::Text if m.state == State::Failed => (Face::Plain, col(INCOMING, 0.95)),
-                        Tone::Text if m.who == Who::You => (Face::Strong, col(TEXT, 0.96)),
-                        Tone::Text => (Face::Plain, col(TEXT, 0.88)),
-                        Tone::Strong => (Face::Strong, col(TEXT, 0.96)),
-                        Tone::Code => (Face::Code, col(TEXT, 0.92)),
-                        Tone::Cite => (Face::Plain, col(ACCENT, if over { 1.0 } else { 0.85 })),
-                        Tone::Faint => (Face::Plain, col(TEXT_FAINT, 1.0)),
+                    let (face, tint) = match f.tone {
+                        Tone::Text => (Face::Plain, TEXT),
+                        Tone::Strong => (Face::Strong, TEXT),
+                        Tone::Code => (Face::Code, TEXT),
+                        Tone::Cite => (Face::Plain, if over { TEXT } else { SOFT }),
+                        Tone::Faint => (Face::Plain, SOFT),
                     };
-                    // What was said before this launch is a step back from what is said now.
-                    let color = if n < self.restored { Hsla { a: color.a * 0.74, ..color } } else { color };
-                    let size = match f.tone {
-                        Tone::Code => SIZE - 1.0,
-                        Tone::Faint => SMALL,
-                        _ => SIZE,
-                    };
-                    pen.text(&text, face, fx, fy + if f.tone == Tone::Code { 1.0 } else { 0.0 }, size, color, window, cx);
+                    pen.text(&text, face, fx, fy, if f.tone == Tone::Faint { SMALL } else { BODY }, col(tint, 1.0), window, cx);
                     if let Some((path, line)) = &f.cite {
-                        if over {
-                            fill(window, &Rect { x: fx, y: fy + LINE - 3.0, w: f.w, h: 1.0 }, col(ACCENT, 0.8));
-                        }
+                        fill(window, &Rect { x: fx, y: fy + LINE - 2.0, w: f.w, h: 1.0 }, col(if over { ACCENT } else { WIRE }, 1.0));
                         hits.push((Rect { x: fx, y: fy, w: f.w, h: LINE }, Hit::Cite { path: path.clone(), line: *line }));
                     }
                 }
@@ -661,47 +612,34 @@ impl Chat {
                 // Under the text: what is happening, or what it cost and, on the next line, what can be done with it.
                 let mut at = (x, top + laid.height + 4.0);
                 let mut word = |text: String, hit: Option<Hit>, at: &mut (f32, f32), window: &mut Window, cx: &mut App| {
-                    let (fx, fy) = *at;
-                    let label: SharedString = text.into();
-                    let w = pen.width(&label, Face::Plain, SMALL, window);
-                    let over = hit.is_some() && hover == hit;
-                    let color = match (&hit, over) {
-                        (Some(_), true) => col(ACCENT, 1.0),
-                        (Some(_), false) => col(TEXT_DIM, 1.0),
-                        (None, _) => col(TEXT_FAINT, 1.0),
-                    };
-                    pen.text(&label, Face::Plain, fx, fy, SMALL, color, window, cx);
-                    if let Some(hit) = hit {
-                        hits.push((Rect { x: fx - 3.0, y: fy - 3.0, w: w + 6.0, h: 20.0 }, hit));
-                    }
+                    let w = link(pen, &text, hit, *at, &hover, &mut hits, window, cx);
                     at.0 += w + 14.0;
                 };
                 match m.state {
                     State::Waiting | State::Writing => {
                         let doing = match (m.state, m.steps.last()) {
-                            (State::Writing, _) => "Writing".to_string(),
+                            (State::Writing, _) => "Writing\u{2026}".to_string(),
                             (_, Some(step)) => format!("Looked up {step}"),
-                            (_, None) => "Thinking".to_string(),
+                            (_, None) => "Thinking\u{2026}".to_string(),
                         };
-                        word(pen.fit(&doing, Face::Plain, SMALL, room - 60.0, window).to_string(), None, &mut at, window, cx);
-                        word("Stop".into(), Some(Hit::Stop), &mut at, window, cx);
+                        word(pen.fit(&doing, Face::Plain, SMALL, room, window).to_string(), None, &mut at, window, cx);
                     }
                     State::Failed => {}
                     State::Done | State::Stopped => {
                         let cost = if m.from_cache {
-                            "Kept from before \u{b7} nothing sent".to_string()
+                            "Kept from before, nothing sent".to_string()
                         } else {
                             let looked = match m.steps.len() {
                                 0 => String::new(),
-                                1 => " \u{b7} 1 lookup".to_string(),
-                                n => format!(" \u{b7} {n} lookups"),
+                                1 => ", 1 lookup".to_string(),
+                                n => format!(", {n} lookups"),
                             };
-                            format!("{} new \u{b7} {} cached \u{b7} {} out{looked}", count(m.usage.fresh()), count(m.usage.cached), count(m.usage.output))
+                            format!("{} tokens new, {} cached, {} written{looked}", count(m.usage.fresh()), count(m.usage.cached), count(m.usage.output))
                         };
-                        word(if m.state == State::Stopped { format!("Stopped \u{b7} {cost}") } else { cost }, None, &mut at, window, cx);
-                        at = (x, at.1 + 20.0);
+                        word(if m.state == State::Stopped { format!("Stopped. {cost}") } else { cost }, None, &mut at, window, cx);
+                        at = (x, at.1 + 18.0);
                         if !m.places.is_empty() || !broker::cites(&m.text).is_empty() {
-                            word("On the map".into(), Some(Hit::Map(n)), &mut at, window, cx);
+                            word("Show on the map".into(), Some(Hit::Map(n)), &mut at, window, cx);
                         }
                         if m.sent.is_some() {
                             word("What was sent".into(), Some(Hit::Sent(n)), &mut at, window, cx);
@@ -709,57 +647,173 @@ impl Chat {
                     }
                 }
             }
-            if most > 0.0 {
-                let h = (body.h * body.h / (most + body.h)).max(28.0);
-                let y = body.y + (body.h - h) * scroll / most;
-                round(window, &Rect { x: body.x + full - 6.0, y, w: 2.5, h }, 1.25, col(TEXT_FAINT, 0.5));
-            }
+            scrollbar(window, &body, self.height, scroll);
         });
         // Only what is inside the part that shows can be clicked.
         hits.retain(|(r, _)| r.y + r.h > body.y && r.y < body.y + body.h);
-        self.hits.extend(hits);
 
         // The box to type in.
-        window.with_content_mask(Some(mask(rect)), |window| {
-            let edge = if self.typing { col(ACCENT, 0.75) } else { col(CARD_BORDER, 1.0) };
-            round(window, &Rect { x: box_rect.x - 1.0, y: box_rect.y - 1.0, w: box_rect.w + 2.0, h: box_rect.h + 2.0 }, 9.0, edge);
-            round(window, &box_rect, 8.0, col(BG, 1.0));
-            let (tx, ty) = (box_rect.x + 12.0, box_rect.y + 11.0);
-            if self.input.text.is_empty() {
-                let hint = if over_cap { "The session's token limit is used up" } else { "Ask about this code" };
-                pen.text(&hint.into(), Face::Plain, tx, ty, SIZE, col(TEXT_FAINT, 1.0), window, cx);
+        well(window, &box_rect, 8.0);
+        let (tx, ty) = (box_rect.x + 10.0, box_rect.y + (BOX_H - LINE) / 2.0);
+        if self.input.text.is_empty() {
+            let hint = pen.fit(&self.hint, Face::Plain, BODY, box_rect.w - send_w - 24.0, window);
+            pen.text(&hint, Face::Plain, tx, ty, BODY, col(SOFT, 1.0), window, cx);
+        }
+        let first = typed.len().saturating_sub(6);
+        let mut caret = (tx, ty);
+        for (i, range) in typed.iter().enumerate().skip(first) {
+            let ly = ty + (i - first) as f32 * LINE;
+            let line: SharedString = self.input.text[range.clone()].trim_end_matches('\n').to_string().into();
+            pen.text(&line, Face::Plain, tx, ly, BODY, col(TEXT, 1.0), window, cx);
+            if self.input.cursor >= range.start && (self.input.cursor < range.end || i + 1 == typed.len()) {
+                let before: SharedString = self.input.text[range.start..self.input.cursor.min(range.end)].to_string().into();
+                caret = (tx + pen.width(&before, Face::Plain, BODY, window), ly);
             }
-            let first = typed.len().saturating_sub(6);
-            let mut caret = (tx, ty);
-            for (i, range) in typed.iter().enumerate().skip(first) {
-                let ly = ty + (i - first) as f32 * LINE;
-                let line: SharedString = self.input.text[range.clone()].trim_end_matches('\n').to_string().into();
-                pen.text(&line, Face::Plain, tx, ly, SIZE, col(TEXT, 0.95), window, cx);
-                if self.input.cursor >= range.start && (self.input.cursor < range.end || i + 1 == typed.len()) {
-                    let before: SharedString = self.input.text[range.start..self.input.cursor.min(range.end)].to_string().into();
-                    caret = (tx + pen.width(&before, Face::Plain, SIZE, window), ly);
+        }
+        if self.typing {
+            fill(window, &Rect { x: caret.0, y: caret.1 + 1.0, w: 1.5, h: LINE - 3.0 }, col(ACCENT, 1.0));
+        }
+        hits.push((box_rect, Hit::Input));
+        let send = Rect { x: box_rect.x + box_rect.w - 5.0 - send_w, y: box_rect.y + box_rect.h - 29.0, w: send_w, h: 24.0 };
+        let act = if busy { Hit::Stop } else { Hit::Send };
+        raise(window, &send, if hover.as_ref() == Some(&act) { L4 } else { L3 }, 5.0, 1.0);
+        pen.text(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, send.x + 9.0, send.y + 3.0, BODY, col(TEXT, 1.0), window, cx);
+        hits.push((send, act));
+
+        let y = box_rect.y + box_h + 6.0;
+        let spent = if self.total.requests == 0 {
+            "Nothing sent yet".to_string()
+        } else {
+            let cap = self.cap.map(|c| format!(" of {}", count(c))).unwrap_or_default();
+            format!("{}{cap} tokens this session", count(self.total.total()))
+        };
+        pen.text_to(&spent.into(), Face::Plain, box_rect.x + box_rect.w, y, SMALL, col(if over_cap { TEXT } else { SOFT }, 1.0), window, cx);
+        if self.msgs.is_empty() || busy {
+            pen.text(&"Codex".into(), Face::Plain, box_rect.x, y, SMALL, col(SOFT, 1.0), window, cx);
+        } else {
+            link(pen, "New conversation", Some(Hit::Fresh), (box_rect.x, y), &hover, &mut hits, window, cx);
+        }
+        self.hits = hits;
+    }
+
+    fn intro_height(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> f32 {
+        self.intro_rows(pen, guide, room, window).iter().map(|r| r.h).sum::<f32>() + 14.0
+    }
+
+    /// What there is over the conversation: where to start, the domains and,
+    /// before anything has been asked, questions to ask.
+    fn intro_rows(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let head = |label: &str, again: Option<Act>| Row { h: 22.0, look: Kind::Head(again), lines: vec![label.to_string().into()], hit: None };
+        let gap = || Row { h: 16.0, look: Kind::Gap, lines: Vec::new(), hit: None };
+        let mut words = |text: &str, room: f32, most: usize| -> Vec<SharedString> { pen.wrap(&text.replace('`', ""), Face::Plain, BODY, room, window).into_iter().take(most).collect() };
+
+        rows.push(head("Start here", guide.start.is_some().then_some(Act::SuggestStart).filter(|_| !guide.asking_start)));
+        match &guide.start {
+            _ if guide.asking_start => rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Reading the map\u{2026}".into()], hit: None }),
+            None => rows.push(Row { h: 34.0, look: Kind::Button, lines: vec!["Suggest where to start".into()], hit: Some(Hit::Act(Act::SuggestStart)) }),
+            Some(start) => {
+                let lines = words(&start.about, room, 6);
+                rows.push(Row { h: lines.len() as f32 * LINE + 8.0, look: Kind::Text, lines, hit: None });
+                for (i, lead) in start.leads.iter().enumerate() {
+                    let mut lines: Vec<SharedString> = vec![lead.spot.name.clone().into()];
+                    lines.extend(words(&lead.why, room - 20.0, 3));
+                    rows.push(Row { h: lines.len() as f32 * LINE + 12.0, look: Kind::Lead(guide.lead == Some(i)), lines, hit: Some(Hit::Act(Act::Lead(i))) });
                 }
             }
-            if self.typing {
-                fill(window, &Rect { x: caret.0, y: caret.1 + 1.0, w: 1.5, h: LINE - 4.0 }, col(ACCENT, 0.95));
+        }
+        rows.push(gap());
+        rows.push(head("Domains", (!guide.domains.is_empty()).then_some(Act::SuggestDomains).filter(|_| !guide.asking_domains)));
+        if guide.asking_domains {
+            rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Sorting the map\u{2026}".into()], hit: None });
+        } else if guide.domains.is_empty() {
+            rows.push(Row { h: 34.0, look: Kind::Button, lines: vec!["Group the map into domains".into()], hit: Some(Hit::Act(Act::SuggestDomains)) });
+        }
+        for (d, domain) in guide.domains.iter().enumerate().filter(|_| !guide.asking_domains) {
+            let on = guide.domain == Some(d);
+            let mut lines: Vec<SharedString> = vec![domain.name.clone().into()];
+            if on {
+                lines.extend(words(&domain.about, room - 20.0, 4));
             }
-            let hint = if busy {
-                "esc stops the answer"
-            } else if self.typing {
-                "return sends  \u{b7}  shift-return for a new line"
-            } else {
-                "/ to type a question"
-            };
-            pen.text(&hint.into(), Face::Plain, x, box_rect.y + box_rect.h + 9.0, SMALL - 0.5, col(TEXT_FAINT, 1.0), window, cx);
-        });
-        self.hits.push((box_rect, Hit::Input));
+            rows.push(Row { h: lines.len() as f32 * LINE + if on { 12.0 } else { 7.0 }, look: Kind::Lead(on), lines, hit: Some(Hit::Act(Act::Domain(d))) });
+            if on {
+                for (p, part) in domain.parts.iter().enumerate() {
+                    rows.push(Row { h: 24.0, look: Kind::Part, lines: vec![part.clone().into()], hit: Some(Hit::Act(Act::Part(d, p))) });
+                }
+            }
+        }
+        rows.push(gap());
+        if self.msgs.is_empty() && !self.suggestions.is_empty() {
+            rows.push(head("Ask", None));
+            for (n, s) in self.suggestions.iter().enumerate() {
+                let lines = words(s, room - 20.0, 3);
+                rows.push(Row { h: lines.len() as f32 * LINE + 13.0, look: Kind::Button, lines, hit: Some(Hit::Suggest(n)) });
+            }
+        }
+        rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn intro(&self, pen: &Pen, guide: &Guide, x: f32, top: f32, room: f32, over: Option<(&Option<Hit>, &mut Vec<(Rect, Hit)>)>, window: &mut Window, cx: &mut App) {
+        let Some((hover, hits)) = over else { return };
+        let mut y = top + 14.0;
+        for row in self.intro_rows(pen, guide, room, window) {
+            let r = Rect { x, y, w: room, h: row.h };
+            let over = row.hit.is_some() && *hover == row.hit;
+            y += row.h;
+            match &row.look {
+                Kind::Gap => {}
+                Kind::Head(again) => {
+                    pen.text(&row.lines[0], Face::Plain, x, r.y, SMALL, col(SOFT, 1.0), window, cx);
+                    if let Some(act) = again {
+                        let w = pen.width(&"Suggest again".into(), Face::Plain, SMALL, window);
+                        link(pen, "Suggest again", Some(Hit::Act(*act)), (x + room - w, r.y), hover, hits, window, cx);
+                    }
+                }
+                Kind::Text => {
+                    for (i, line) in row.lines.iter().enumerate() {
+                        pen.text(line, Face::Plain, x, r.y + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
+                    }
+                }
+                Kind::Button => {
+                    raise(window, &Rect { h: r.h - 6.0, ..r }, if over { L3 } else { L2 }, 5.0, 1.0);
+                    for (i, line) in row.lines.iter().enumerate() {
+                        pen.text(line, Face::Plain, x + 10.0, r.y + 4.0 + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
+                    }
+                }
+                Kind::Lead(on) => {
+                    let at = Rect { x: x - 10.0, w: room + 20.0, ..r };
+                    if *on {
+                        raise(window, &at, L3, 4.0, 1.0);
+                    } else if over {
+                        round(window, &at, 4.0, col(L2, 1.0));
+                    }
+                    for (i, line) in row.lines.iter().enumerate() {
+                        let (face, tint) = if i == 0 { (Face::Strong, TEXT) } else { (Face::Plain, SOFT) };
+                        let line = if i == 0 { pen.fit(line, face, BODY, room - 16.0, window) } else { line.clone() };
+                        pen.text(&line, face, x, r.y + 4.0 + i as f32 * LINE, BODY, col(tint, 1.0), window, cx);
+                    }
+                    let (mx, my) = (r.x + room - 4.0, r.y + 13.0);
+                    strokes(window, 1.3, &[&[(mx - 2.0, my - 3.5), (mx + 1.5, my), (mx - 2.0, my + 3.5)]], col(SOFT, 1.0));
+                }
+                Kind::Part => {
+                    if over {
+                        round(window, &Rect { x: x - 10.0, w: room + 20.0, ..r }, 4.0, col(L2, 1.0));
+                    }
+                    let line = pen.fit_end(&row.lines[0], Face::Plain, BODY, room - 12.0, window);
+                    pen.text(&line, Face::Plain, x + 12.0, r.y + 3.0, BODY, col(TEXT, 1.0), window, cx);
+                }
+            }
+            if let Some(hit) = row.hit {
+                hits.push((r, hit));
+            }
+        }
     }
 
     /// The column as text, for a script.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![format!(
-            "chat: open={} typing={} busy={} | {} messages, {} from before | session {} in ({} cached) {} out over {} requests | model {}",
-            self.is_open(),
+            "chat: typing={} busy={} | {} messages, {} from before | session {} in ({} cached) {} out over {} requests | model {}",
             self.typing,
             self.busy(),
             self.msgs.len(),
@@ -793,6 +847,38 @@ impl Chat {
     }
 }
 
+/// One thing over the conversation.
+struct Row {
+    h: f32,
+    look: Kind,
+    lines: Vec<SharedString>,
+    hit: Option<Hit>,
+}
+
+enum Kind {
+    Gap,
+    /// A heading, with what asks for its list again.
+    Head(Option<Act>),
+    Text,
+    Button,
+    /// A name and what is said of it, and whether it is the one chosen.
+    Lead(bool),
+    Part,
+}
+
+/// Small words, which can be clicked if there is something for them to do.
+#[allow(clippy::too_many_arguments)]
+fn link(pen: &Pen, text: &str, hit: Option<Hit>, at: (f32, f32), hover: &Option<Hit>, hits: &mut Vec<(Rect, Hit)>, window: &mut Window, cx: &mut App) -> f32 {
+    let label: SharedString = text.to_string().into();
+    let color: Hsla = col(if hit.is_some() { TEXT } else { SOFT }, 1.0);
+    let w = pen.text(&label, Face::Plain, at.0, at.1, SMALL, color, window, cx);
+    if let Some(hit) = hit {
+        fill(window, &Rect { x: at.0, y: at.1 + 15.0, w, h: 1.0 }, col(if hover.as_ref() == Some(&hit) { ACCENT } else { WIRE }, 1.0));
+        hits.push((Rect { x: at.0 - 3.0, y: at.1 - 3.0, w: w + 6.0, h: 22.0 }, hit));
+    }
+    w
+}
+
 /// Where the typed text breaks into lines: at each line break, and at
 /// spaces when a line would be wider than `room`.
 fn input_lines(text: &str, pen: &Pen, room: f32, window: &mut Window) -> Vec<Range<usize>> {
@@ -808,7 +894,7 @@ fn input_lines(text: &str, pen: &Pen, room: f32, window: &mut Window) -> Vec<Ran
             if c == ' ' {
                 last_space = Some(i);
             }
-            if c != '\n' && pen.width(&text[line_start..i].to_string().into(), Face::Plain, SIZE, window) > room {
+            if c != '\n' && pen.width(&text[line_start..i].to_string().into(), Face::Plain, BODY, window) > room {
                 let cut = last_space.filter(|&s| s > line_start).unwrap_or(i - c.len_utf8()).max(line_start + 1);
                 out.push(line_start..cut);
                 line_start = cut;
@@ -878,6 +964,21 @@ fn spans(line: &str) -> Vec<Span> {
     out
 }
 
+/// What is shown of a message. A reply that is a list for the app to read is
+/// drawn where it belongs, so here it only says that it came: unless it could
+/// not be read, when what it says is all there is.
+fn listed(m: &Msg) -> &str {
+    if !m.placed {
+        return &m.text;
+    }
+    match m.title.as_ref() {
+        "Start here" => "Suggested where to start. The list is at the top of this panel.",
+        "Domains" => "Grouped the map into domains. They are at the top of this panel.",
+        "Timeline" => "Read the history. It is in the timeline.",
+        _ => &m.text,
+    }
+}
+
 /// Lays a message out in a column `width` wide.
 fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
     let mut frags: Vec<Frag> = Vec::new();
@@ -901,10 +1002,9 @@ fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
     }
     let width_of = |text: &str, tone: Tone, window: &mut Window| -> f32 {
         let (face, size) = match tone {
-            Tone::Code => (Face::Code, SIZE - 1.0),
-            Tone::Strong => (Face::Strong, SIZE),
-            _ if m.who == Who::You => (Face::Strong, SIZE),
-            _ => (Face::Plain, SIZE),
+            Tone::Code => (Face::Code, BODY),
+            Tone::Strong => (Face::Strong, BODY),
+            _ => (Face::Plain, BODY),
         };
         pen.width(&text.to_string().into(), face, size, window)
     };
@@ -912,7 +1012,8 @@ fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
     let mut any = false;
     let mut fenced = false;
     let step = width_of("m", Tone::Code, window);
-    for raw in m.text.lines() {
+    let shown = listed(m);
+    for raw in shown.lines() {
         let line = raw.trim_end();
         // A fence is not drawn. What it holds keeps its own line breaks and
         // indentation, and a line too long for the column is cut short.
@@ -937,9 +1038,9 @@ fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
         if fenced {
             let lead = line.chars().count() - trimmed.chars().count();
             let x = (lead as f32 * step).min(width * 0.5);
-            let text = pen.fit(trimmed, Face::Code, SIZE - 1.0, width - x, window);
+            let text = pen.fit(trimmed, Face::Code, BODY, width - x, window);
             frags.push(Frag { x, y, w: 0.0, text, tone: Tone::Code, cite: None, at: at + lead, chars: trimmed.chars().count() });
-            y += LINE - 3.0;
+            y += LINE;
             at += raw.chars().count() + 1;
             continue;
         }

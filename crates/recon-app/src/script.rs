@@ -1,38 +1,39 @@
 //! A scripted session, for checking the map without a person at the window:
 //! `RECON_SCRIPT="ready;shot:root;open:crates;wait:600;shot:crates;quit"`.
 //!
-//! Steps: `ready` (wait for the first index), `wait:<ms>`, `fit`,
-//! `open:<path>`, `close:<path>`, `focus:<path>`, `hover:<path>`,
-//! `select:<path>`, `zoom:<factor>`, `sweep:<ms>` (zoom out and back),
-//! `pan:<ms>`, `mark` and `stats:<name>` (frame times since the mark),
-//! `dump` (what is on the map, as text), `shot:<name>` (a PNG in
-//! `RECON_SHOTS`, in builds with the `shots` feature) and `quit`.
+//! Steps: `ready` (wait for the first index), `wait:<ms>`, `fit` (the whole
+//! map), `open:<path>` (look into a part, or `open:*` into the small ones),
+//! `close` (go back out), `hover:<path>`, `select:<path>`, `mark` and
+//! `stats:<name>` (frame times since the mark), `dump` (what is on the map,
+//! as text), `shot:<name>` (a PNG in `RECON_SHOTS`, in builds with the
+//! `shots` feature) and `quit`.
 //!
-//! For the guide: `entry:<name>` (click an entry point), `flow:<n>` (choose
-//! its nth flow), `step:<n>`, `play` (play or pause), `deepen`, `code` (open
-//! or close the drawer) and `closeflow`. `click:<x>,<y>`, `wheel:<x>,<y>,<dy>`
-//! and `key:<name>` go through the same handlers as the mouse and keyboard.
+//! For the sidebar: `tab:<entries|tables|changes>`, `entry:<name>` (click an
+//! entry point), `flow:<n>` (choose its nth path), `step:<n>`, `play` (play
+//! or pause), `code` (open or close the code panel) and `closeflow`.
+//! `click:<x>,<y>`, `point:<x>,<y>`, `wheel:<x>,<y>,<dy>` and `key:<name>` go
+//! through the same handlers as the mouse and keyboard.
 //!
 //! For the chat: `chat` (open or close it), `type:<text>` (into the question
 //! box; `key:enter` sends it), `ask:<text>`, `waitanswer` (until nothing is
 //! being waited for or written out), `stopanswer`, `fresh` (the "New
 //! conversation" link), `explain` (the selected
 //! item), `narrate` (the path on the map), `walk` (start or end a
-//! walkthrough of the code in the drawer; `key:right` steps it), `inspect` (what was sent for the
+//! walkthrough of the code in the panel; `key:right` steps it), `inspect` (what was sent for the
 //! last message), `onmap` (play the last answer's places) and `cite:<n>`
 //! (follow the last answer's nth citation). `goto:<path>:<line>` opens code
-//! in the drawer as a citation would. Set `RECON_FAKE_AI` to answer
+//! in the panel as a citation would. Set `RECON_FAKE_AI` to answer
 //! from a fixed text instead of starting Codex.
 //!
 //! `theme:<light|dark|system>` and `motion:<reduced|full|system>` set what
 //! the Settings panel sets, without writing the settings file, and
 //! `settings` puts the panel up or takes it down.
 //!
-//! `find:<text>` types into the rail's box (`key:enter` takes the first
+//! `find:<text>` types into the sidebar's box (`key:enter` takes the first
 //! thing found, `key:escape` clears it) and `paths` lists the paths from the
 //! function selected on the map.
 //!
-//! For the model's part of the rail: `suggest:start` and `suggest:domains`
+//! For the model's part of the panel: `suggest:start` and `suggest:domains`
 //! ask for them, `lead:<n>` follows the nth place "Start here" suggests and
 //! `domain:<n>` lights the nth domain on the map (`domain:0` puts it away).
 //!
@@ -43,18 +44,16 @@
 //! `milestone:<n>` picks the nth milestone and `timepart:<m>,<p>` goes to
 //! the pth part of the mth.
 //!
-//! For what changed: `changes` waits for the comparison, `changes:light`
-//! lights it on the map or puts the light away, `changes:since` compares
-//! with the next thing, `changes:seen` marks all of it as seen and
+//! For what changed: `changes` waits for the comparison, `changes:since`
+//! compares with the next thing, `changes:seen` marks all of it as seen and
 //! `changes:tell` asks the model what it comes to. `changed:<n>` opens the
 //! nth listed file and `changed:<n>.<m>` reads its mth function.
 //! `affected:<n>` plays the way from the nth listed entry point that runs
 //! the change to the code that changed.
 //!
-//! For the tables: `table:<name>` lists in the rail what comes to one, or
+//! For the tables: `table:<name>` lists in the sidebar what comes to one, or
 //! puts the list away, and `table:<n>` plays the way from the nth of them, or
 //! where nothing is known to reach it reads the nth function that touches it.
-//! `table:light` lights its files again.
 //!
 //! `press:<key>` and `typed:<text>` press keys as the keyboard does: through
 //! the window's key handlers and, for text, its input handler. `key` and
@@ -67,16 +66,9 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 use recon_core::index::Stage;
 
-use crate::canvas::{MOTION, MapView, ZOOM_RANGE};
-use crate::geom::{Camera, Flight};
-
-/// A steady zoom out and back in, standing in for a long pinch.
-struct Sweep {
-    start: Instant,
-    dur: Duration,
-    base: Camera,
-    ratio: f32,
-}
+use crate::canvas::{Hot, MOTION, MapView, Side};
+use crate::guide::{Act, Tab};
+use crate::scene::Part;
 
 /// Something a step needs done once a fresh frame has been drawn.
 pub enum After {
@@ -91,7 +83,6 @@ pub struct Script {
     wait_until: Instant,
     shots: Option<PathBuf>,
     pending: Option<After>,
-    sweep: Option<Sweep>,
     done: bool,
 }
 
@@ -103,26 +94,12 @@ impl Script {
             wait_until: Instant::now(),
             shots: std::env::var_os("RECON_SHOTS").map(PathBuf::from),
             pending: None,
-            sweep: None,
             done: false,
         })
     }
 
     pub fn finished(&self) -> bool {
         self.done
-    }
-
-    /// Called every frame. Moves the camera for a sweep; true while one runs.
-    pub fn drive(&mut self, view: &mut MapView, now: Instant) -> bool {
-        let Some(sweep) = &self.sweep else { return false };
-        let t = now.saturating_duration_since(sweep.start).as_secs_f32() / sweep.dur.as_secs_f32();
-        let tri = 1.0 - (2.0 * t.min(1.0) - 1.0).abs();
-        let zoom = (sweep.base.zoom * (sweep.ratio.ln() * tri).exp()).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-        view.camera = Camera { zoom, ..sweep.base };
-        if t >= 1.0 {
-            self.sweep = None;
-        }
-        true
     }
 
     /// Runs the steps that are due. Returns a picture to take now.
@@ -136,7 +113,8 @@ impl Script {
         }
         while let Some(step) = self.steps.front().cloned() {
             let (verb, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
-            let item = |view: &MapView| view.scene.as_ref().and_then(|s| s.find(arg));
+            let part = |view: &MapView| view.scene.as_ref().and_then(|s| s.find(arg)).map(Part::of);
+            let moved = now + MOTION + Duration::from_millis(300);
             let pause = |ms: u64| now + Duration::from_millis(ms);
             match verb {
                 "ready" => {
@@ -146,59 +124,58 @@ impl Script {
                 }
                 "wait" => self.wait_until = pause(arg.parse().unwrap_or(0)),
                 "fit" => {
-                    view.flight = None;
-                    view.camera = view.fit_camera();
-                    self.wait_until = pause(400);
+                    view.press_hot(Hot::Look(Part::default()));
+                    self.wait_until = moved;
                 }
-                "open" | "close" => match item(view) {
-                    Some(i) => {
-                        view.set_open(i, verb == "open");
-                        self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                "open" => match if arg == "*" { view.shown.blocks().map(|b| b.part).find(|p| p.rest) } else { part(view) } {
+                    Some(part) => {
+                        view.look_into(part);
+                        self.wait_until = moved;
                     }
                     None => eprintln!("script: nothing called {arg:?}"),
                 },
-                "focus" => match item(view) {
-                    Some(i) => {
-                        view.fly_to_item(i);
-                        self.wait_until = pause(MOTION.as_millis() as u64 + 400);
-                    }
-                    None => eprintln!("script: nothing called {arg:?}"),
-                },
+                "close" => {
+                    view.look_out();
+                    self.wait_until = moved;
+                }
                 "hover" => {
-                    view.set_hover(item(view));
+                    let area = view.area();
+                    match part(view).and_then(|p| view.plan.cell(p)).map(|c| c.rect) {
+                        Some(r) => view.point_to(area.x + r.x + 8.0, area.y + r.y + 8.0),
+                        None => eprintln!("script: {arg:?} is not on the map"),
+                    }
                     self.wait_until = pause(450);
+                }
+                "point" => {
+                    if let Some((x, y)) = arg.split_once(',') {
+                        view.point_to(x.trim().parse().unwrap_or(0.0), y.trim().parse().unwrap_or(0.0));
+                    }
+                    self.wait_until = pause(200);
                 }
                 "select" => {
-                    view.select(item(view));
+                    let part = part(view);
+                    view.select(part);
                     self.wait_until = pause(450);
                 }
-                "zoom" => {
-                    view.camera.zoom = (view.camera.zoom * arg.parse().unwrap_or(1.0)).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-                    self.wait_until = pause(400);
-                }
-                "sweep" => {
-                    let ms = arg.parse().unwrap_or(3000);
-                    self.sweep = Some(Sweep { start: now, dur: Duration::from_millis(ms), base: view.camera, ratio: 0.3 });
-                    self.wait_until = pause(ms + 50);
-                }
-                "pan" => {
-                    let ms: u64 = arg.parse().unwrap_or(2000);
-                    let (from, shift) = (view.camera, 900.0 / view.camera.zoom);
-                    let to = Camera { cx: from.cx + shift, cy: from.cy + shift * 0.3, ..from };
-                    view.flight = Some(Flight { from, to, start: now, dur: Duration::from_millis(ms), arc: 0.0 });
-                    self.wait_until = pause(ms + 50);
+                "tab" => {
+                    view.act(Act::Tab(match arg {
+                        "tables" => Tab::Tables,
+                        "changes" => Tab::Changes,
+                        _ => Tab::Entries,
+                    }));
+                    self.wait_until = moved;
                 }
                 "entry" => match view.guide.find_entry(arg) {
                     Some(i) => {
                         let started = Instant::now();
-                        view.act(crate::guide::Act::Entry(i));
+                        view.act(Act::Entry(i));
                         eprintln!("entry {arg}: {} flows in {:.1} ms", view.guide.flows.len(), started.elapsed().as_secs_f32() * 1000.0);
                         self.wait_until = pause(100);
                     }
                     None => eprintln!("script: no entry point called {arg:?}"),
                 },
                 "flow" => {
-                    view.act(crate::guide::Act::Flow(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)));
+                    view.act(Act::Flow(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)));
                     self.wait_until = pause(100);
                 }
                 "step" => {
@@ -209,13 +186,7 @@ impl Script {
                     self.wait_until = pause(700);
                 }
                 "play" => {
-                    if let Some(play) = &mut view.play {
-                        play.toggle(now);
-                    }
-                }
-                "deepen" => {
-                    view.deepen();
-                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                    view.toggle_play();
                 }
                 "code" => {
                     view.toggle_code();
@@ -226,12 +197,11 @@ impl Script {
                     self.wait_until = pause(400);
                 }
                 "chat" => {
-                    let open = !view.chat.is_open();
-                    view.chat.set_open(open, now);
+                    if view.ask_open() { view.close_side() } else { view.show_side(Side::Ask) }
                     self.wait_until = pause(500);
                 }
                 "type" => {
-                    view.chat.set_open(true, now);
+                    view.show_side(Side::Ask);
                     view.chat.typing = true;
                     view.chat.input.replace(None, arg);
                     self.wait_until = pause(200);
@@ -327,8 +297,7 @@ impl Script {
                     }
                     match arg {
                         "" => {}
-                        "light" => view.act(crate::guide::Act::LightChanges),
-                        "since" => view.act(crate::guide::Act::Since),
+                        "since" => view.act(Act::Since),
                         "seen" => view.mark_seen(),
                         "tell" => view.tell_changes(true),
                         other => eprintln!("script: changes:{other} is not a step"),
@@ -339,15 +308,15 @@ impl Script {
                     // `changed:<n>` opens the nth listed file; `changed:<n>.<m>` reads its mth function.
                     let (file, sym) = arg.split_once('.').map(|(f, s)| (f, s.parse::<usize>().ok())).unwrap_or((arg, None));
                     match (view.changed_file(file.parse::<usize>().unwrap_or(1).saturating_sub(1)), sym) {
-                        (Some(i), Some(m)) => view.act(crate::guide::Act::ChangedSym(i, m.saturating_sub(1))),
-                        (Some(i), None) => view.act(crate::guide::Act::Changed(i)),
+                        (Some(i), Some(m)) => view.act(Act::ChangedSym(i, m.saturating_sub(1))),
+                        (Some(i), None) => view.act(Act::Changed(i)),
                         _ => eprintln!("script: no changed file {arg:?}"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);
                 }
                 "affected" => {
                     match view.affected_at(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)) {
-                        Some(i) => view.act(crate::guide::Act::Affected(i)),
+                        Some(i) => view.act(Act::Affected(i)),
                         None => eprintln!("script: no entry point {arg:?} runs the change"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);
@@ -357,13 +326,11 @@ impl Script {
                     match (arg.parse::<usize>(), view.guide.tables.iter().position(|t| t.name.eq_ignore_ascii_case(arg))) {
                         (_, Some(t)) => {
                             let started = Instant::now();
-                            view.act(crate::guide::Act::Table(t));
+                            view.act(Act::Table(t));
                             eprintln!("table {arg}: {} ways in, in {:.1} ms", view.guide.reach.ways.len(), started.elapsed().as_secs_f32() * 1000.0);
-                            view.guide.seek_table();
                         }
-                        (Ok(n), None) if view.guide.reach.ways.is_empty() => view.act(crate::guide::Act::TableCode(n.saturating_sub(1))),
-                        (Ok(n), None) => view.act(crate::guide::Act::TableWay(n.saturating_sub(1))),
-                        (_, None) if arg == "light" => view.act(crate::guide::Act::LightTable),
+                        (Ok(n), None) if view.guide.reach.ways.is_empty() => view.act(Act::TableCode(n.saturating_sub(1))),
+                        (Ok(n), None) => view.act(Act::TableWay(n.saturating_sub(1))),
                         _ => eprintln!("script: no table called {arg:?}"),
                     }
                     self.wait_until = pause(MOTION.as_millis() as u64 + 500);
@@ -472,37 +439,38 @@ fn report(name: &str, view: &mut MapView) {
         n => format!(" | {n} frames drawn by the script: the display was not asking for them, so the intervals mean nothing"),
     };
     eprintln!(
-        "stats {name}: frames={n} interval_ms avg={ia:.2} p95={ip:.2} worst={iw:.2} over20={over} | paint_ms avg={pa:.2} p95={pp:.2} worst={pw:.2} | items={} edges={} labels={}{forced}",
-        view.stats.items_drawn, view.stats.edges_drawn, view.stats.labels_drawn
+        "stats {name}: frames={n} interval_ms avg={ia:.2} p95={ip:.2} worst={iw:.2} over20={over} | paint_ms avg={pa:.2} p95={pp:.2} worst={pw:.2}{forced}"
     );
 }
 
-/// The boxes on the map from the top down, a row per line.
+/// What is on the map: each heading, its blocks and the parts drawn in them,
+/// with what is lit or picked out.
 pub fn dump(view: &MapView) {
-    let Some(scene) = &view.scene else { return };
-    let mut rows: Vec<(u8, i64, Vec<(i64, String)>)> = Vec::new();
-    for p in view.placed.iter().skip(1) {
-        let it = &scene.items[p.item];
-        let name = if p.open > 0.0 { format!("[{}]", it.title) } else { it.title.clone() };
-        let y = p.rect.y.round() as i64;
-        match rows.iter_mut().find(|r| r.0 == p.depth && r.1 == y) {
-            Some(row) => row.2.push((p.rect.x.round() as i64, name)),
-            None => rows.push((p.depth, y, vec![(p.rect.x.round() as i64, name)])),
-        }
-    }
     for line in view.describe_guide() {
         eprintln!("{line}");
     }
-    eprintln!(
-        "map: {} items placed, {} links ({} at rest), installed {} times",
-        view.placed.len().saturating_sub(1),
-        scene.links.len(),
-        scene.links.iter().filter(|l| l.strong).count(),
-        view.stats.installs
-    );
-    for (depth, _, mut row) in rows {
-        row.sort();
-        let names: Vec<String> = row.into_iter().map(|r| r.1).collect();
-        eprintln!("{}{}", "    ".repeat(depth as usize - 1), names.join("  |  "));
+    let crumbs: Vec<String> = view.crumbs().into_iter().map(|c| c.0).collect();
+    let facts: Vec<String> = view.facts().into_iter().map(|f| f.0).collect();
+    eprintln!("bar: {} | {}", crumbs.join(" / "), facts.join(" | "));
+    eprintln!("map: {} cells, installed {} times", view.plan.cells.len(), view.stats.installs);
+    if let Some((lit, of)) = &view.lit {
+        eprintln!("lit: {lit:?} in {} cells", of.len());
+    }
+    for band in &view.shown.bands {
+        eprintln!("  {}", if band.name.is_empty() { "-" } else { band.name });
+        for b in &band.blocks {
+            let kids: Vec<String> = view
+                .plan
+                .cells
+                .iter()
+                .filter(|c| c.block == Some(b.part))
+                .map(|c| match b.kids.iter().find(|k| !c.part.rest && k.item == c.part.item) {
+                    Some(k) => format!("{} {}", k.name, crate::scene::compact(c.size)),
+                    None => format!("+{} {}", c.count, crate::scene::compact(c.size)),
+                })
+                .collect();
+            let on = if view.selected == Some(b.part) { "*" } else { "" };
+            eprintln!("    {on}{} {} [{}]", b.name, crate::scene::compact(b.size), kids.join(", "));
+        }
     }
 }

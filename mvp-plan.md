@@ -123,6 +123,8 @@ Each step of a flow also carries the line in the step before it where the call i
 
 Left: the **guide rail** (What changed, Start here, Entry points, Flows, Domains). Centre: the **canvas**. Right: **chat**. A **code drawer** slides in when you drill down.
 
+**The window was redesigned in Phase 15**, and that entry says what it looks like now. What follows up to "What GPUI gives us" is how each part was first built. What each part does still holds, except where it sits and how it is drawn.
+
 Principles for the calm feel:
 
 - **Quiet by default.** At rest the map shows nodes and only the strongest edges. Hovering or focusing a node reveals its connections. A flow draws itself as one animated path while everything else dims.
@@ -236,7 +238,7 @@ Things to know:
 - **Start-up.** An isolated thread answered a one-word question 3.7 s after the process started. A long-lived app server should be faster per question; not yet measured.
 - **Which Codex.** A machine can hold several installs. This one has three: an npm install at 0.125.0 that is first on `PATH`, the standalone 0.180.0 under `~/.codex`, and a bun install. Recon runs `--version` on each one it finds and uses the newest that works. When `RECON_CODEX` names one, that is the only one run. Since Phase 4 the server is started on the first question and kept for the session.
 - **Flagged by macOS.** On 2026-12-26, during Phase 4, macOS reported "the codex application" as malware and moved it to the Trash. Which file it was is not confirmed: the npm install's binary is missing and the standalone one was still in place when last looked at. Nothing was restored or overridden. The standalone 0.180.0 is signed by OpenAI's Developer ID (team 2DC432GLL2) with a valid signature, and the user approved running that one install the same day; everything in Phase 4 that names Codex ran on it alone, through `RECON_CODEX`. The other installs were not run and the cause of the warning is still not known.
-- **Policy.** OpenAI's app-server docs say: "App-server authentication has never been permitted for commercial or hosted services." By the research pass's reading of the same page, local and open-source apps are tolerated and OpenAI points product builders to a "Sign in with ChatGPT" partner programme with a waitlist. So this route fits a free local tool. **If Recon is ever sold, it needs that programme or an API-key-only mode.** Read the page yourself before any release.
+- **Policy.** OpenAI's app-server docs say: "App-server authentication has never been permitted for commercial or hosted services." By the research pass's reading of the same page, local and open-source apps are tolerated and OpenAI points product builders to a "Sign in with ChatGPT" partner programme with a waitlist. So this route fits Recon, which is open source, runs locally and will not be sold. Read the page yourself before any release.
 
 Out of the MVP by decision: Claude, direct API keys for other providers, and serving Recon's tools over MCP to an outside agent.
 
@@ -806,6 +808,21 @@ Checked: from each route of cal.com, the Django site and the FastAPI template wh
 
 Not done: a table that more than twelve routes write is not listed whole to the chat, only counted, with a word that the rail has the rest.
 
+**Phase 15. The window, redesigned.** **Built to a mockup that was agreed first, and checked by tests and by pictures from scripted runs on seven projects. No model was called: the replies in those pictures are a stand-in's.** The old window was noisy: boxes inside boxes with lines between them, many text sizes, and a list down the left that held everything.
+
+- **Five rules.** IBM Plex Sans for words and IBM Plex Mono for code, both carried in the app. Three text sizes and no more: 11, 13 and 17. Light comes from above: what lies higher is lighter, and a raised thing has a light top edge and a dark bottom one, a sunken thing the reverse. Condensed, with room inside each part. One accent, green, for the current step and the selection, and one orange, for what writes data.
+- **The map is filled edge to edge.** Each part takes room by its lines of code, with the parts in it drawn inside. Apps stand above what they use, and what everything uses is at the bottom. Test files are left out and counted in the bar. Parts too small to name are gathered into one that can be opened. No lines are drawn at rest: selecting a part lights what it uses and what uses it.
+- **Looking into a part** gives it the whole map, with the way back in the bar above. A file shows its functions.
+- **A path has its own view.** One column for each part it goes through and one card for each step, with the line that makes the call. A small map in the corner shows where that is. Before, the path was drawn over the map.
+- **The list on the left has three tabs**: Routes (or Programs), Tables, Changes. A box above them finds any of it. An orange dot marks a route known to write data. Two routes with one address are told apart by their version or directory.
+- **One panel on the right**, for Code or Ask. Before, both could be open and left the map a sliver. "Start here" and Domains are in Ask, since the model suggests them. The timeline opens from the bar.
+
+Not done, and not checked:
+
+- Nobody has used it by hand. The pictures are stills, and the moves between them were not watched.
+- Late frames were not measured: the test window was not on show, so the display was not asking for frames. Painting one took 0.6 ms on average and 6 ms at worst on zed.
+- A file with hundreds of small functions is mostly one part marked "310 more" (ripgrep's `defs.rs`).
+
 ## Left out on purpose
 
 In rough order of when to revisit:
@@ -830,7 +847,7 @@ In rough order of when to revisit:
 - **Codex flagged as malware.** macOS removed a Codex binary on this machine during Phase 4, and the cause is not known. The standalone install is properly signed and ran without complaint once the user approved it, so the likeliest reading is a false alarm on an old npm install, but that is a guess. Recon must never be the thing that talks a user past such a warning. Mitigation: run only the install the user names, in `RECON_CODEX` or, for the app started from the Finder, in `settings.json`; find out which file it was before trusting the others; keep the stand-in so the window can be worked on without a model.
 - **Cheap but incomplete on weakly resolved code.** On cal.com Recon's first answers cost a tenth to a seventh of plain Codex's and missed the part the question was about, because the call graph thinned out exactly where the work is done. Three patterns were behind it and are fixed, and both answers are now complete. But they were found only because two questions happened to cross them. Every codebase has its own habits (decorators, dependency injection, wrappers that are imported) and the next will have gaps nobody has looked for. Plain Codex reads files and does not have this limit. Mitigation: ask the test questions on each new kind of repository and read where the answers hedge, since the model says when a trace ran dry; raise the budget when a trace comes back nearly empty.
 - **Follow-ups on a fresh thread.** Nearly every question now starts a thread that knows the conversation only through a recap. That held for the two follow-ups tried. One that needs something from three answers back, of which only a first sentence is kept, may not. Mitigation: the model can look things up again, which costs a lookup and not a wrong answer; watch for it in use.
-- **Codex terms.** The app-server route is not permitted for commercial or hosted products. Mitigation: decide early whether Recon will be sold. If so, apply to the partner programme or plan an API-key mode.
+- **Codex terms.** The app-server route is not permitted for commercial or hosted products. Recon is open source and will not be sold, so this limit stands only in the way of a hosted version, which is not planned. Mitigation: read the page again before any release.
 - **Experimental Codex flag.** `isolatedDynamicTools` could change or be removed, and without it a thread costs about 30 times more before the question is even read. Mitigation: keep the Codex client behind one small interface, pin a tested version range, and refuse to start a chat on a server that does not confirm isolation.
 - **Thin evidence.** The cost figures are six flow questions, one run each, judged by the person who built the tool. Concept questions with no symbol to start from, zed's generic-heavy code, and the spread between runs are all unmeasured. Mitigation: a fixed set of test questions per language, run several times, before and after every change to the tools, with the answers read by someone else.
 - **GPUI churn.** Pre-1.0, breaking releases. Mitigation: pin GPUI and GPUI Kit together and upgrade on purpose.

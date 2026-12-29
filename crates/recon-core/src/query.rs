@@ -862,6 +862,17 @@ pub fn ways_to(store: &Store, targets: &[i64]) -> Result<Vec<Way>> {
     walk_back(store, targets, false)
 }
 
+/// The entry points from which code that changes a database table is reached
+/// by steps that are sure, each by its name and file.
+pub fn writers(store: &Store) -> Result<Vec<EntryPoint>> {
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT DISTINCT t.src_sym FROM tables t LEFT JOIN symbols s ON s.id = t.src_sym JOIN files f ON f.id = COALESCE(s.file_id, -t.src_sym)
+         WHERE t.access & 2 AND f.flags & 2 = 0",
+    )?;
+    let nodes = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(walk_back(store, &nodes, true)?.into_iter().map(|w| w.entry).collect())
+}
+
 /// The walk of [`ways_to`]. A target may also be a negated file id, for a
 /// file's own code. When `sure`, no step that rests on a name match is taken.
 fn walk_back(store: &Store, targets: &[i64], sure: bool) -> Result<Vec<Way>> {

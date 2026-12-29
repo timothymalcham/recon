@@ -1,5 +1,4 @@
-//! Rectangles, easing, tweens and the camera. Plain `f32` world units, no GPUI
-//! types: the canvas maps them to the screen by hand.
+//! Rectangles, easing and tweens. Plain `f32` pixels, no GPUI types.
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +21,15 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Partway from this one to another.
+    pub fn toward(&self, to: &Rect, t: f32) -> Rect {
+        Rect { x: lerp(self.x, to.x, t), y: lerp(self.y, to.y, t), w: lerp(self.w, to.w, t), h: lerp(self.h, to.h, t) }
+    }
+    /// Where this lands when `from` is stretched to cover `to`.
+    pub fn carried(&self, from: &Rect, to: &Rect) -> Rect {
+        let (kx, ky) = (to.w / from.w.max(1.0), to.h / from.h.max(1.0));
+        Rect { x: to.x + (self.x - from.x) * kx, y: to.y + (self.y - from.y) * ky, w: self.w * kx, h: self.h * ky }
+    }
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
@@ -81,56 +89,5 @@ impl Tween {
     }
     pub fn active(&self, now: Instant) -> bool {
         !self.dur.is_zero() && now.saturating_duration_since(self.start) < self.dur
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Camera {
-    /// World point at the centre of the viewport.
-    pub cx: f32,
-    pub cy: f32,
-    pub zoom: f32,
-}
-
-pub const MIN_ZOOM: f32 = 0.02;
-pub const MAX_ZOOM: f32 = 6.0;
-
-impl Camera {
-    pub fn to_screen(&self, wx: f32, wy: f32, view_cx: f32, view_cy: f32) -> (f32, f32) {
-        ((wx - self.cx) * self.zoom + view_cx, (wy - self.cy) * self.zoom + view_cy)
-    }
-    pub fn to_world(&self, sx: f32, sy: f32, view_cx: f32, view_cy: f32) -> (f32, f32) {
-        ((sx - view_cx) / self.zoom + self.cx, (sy - view_cy) / self.zoom + self.cy)
-    }
-    /// Zoom by `factor`, keeping the world point under the screen point fixed.
-    pub fn zoom_about(&mut self, factor: f32, sx: f32, sy: f32, view_cx: f32, view_cy: f32) {
-        let (wx, wy) = self.to_world(sx, sy, view_cx, view_cy);
-        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.cx = wx - (sx - view_cx) / self.zoom;
-        self.cy = wy - (sy - view_cy) / self.zoom;
-    }
-}
-
-/// A camera flight. Centre moves linearly, zoom moves in log space, both on [`ease`].
-/// `arc` dips the zoom mid-flight so long hops pull back before closing in.
-#[derive(Clone, Copy, Debug)]
-pub struct Flight {
-    pub from: Camera,
-    pub to: Camera,
-    pub start: Instant,
-    pub dur: Duration,
-    pub arc: f32,
-}
-
-impl Flight {
-    pub fn at(&self, now: Instant) -> (Camera, bool) {
-        let raw = now.saturating_duration_since(self.start).as_secs_f32() / self.dur.as_secs_f32();
-        if raw >= 1.0 {
-            return (self.to, true);
-        }
-        let t = ease(raw);
-        let dip = 1.0 - self.arc * (std::f32::consts::PI * t).sin();
-        let zoom = (lerp(self.from.zoom.ln(), self.to.zoom.ln(), t)).exp() * dip;
-        (Camera { cx: lerp(self.from.cx, self.to.cx, t), cy: lerp(self.from.cy, self.to.cy, t), zoom }, false)
     }
 }

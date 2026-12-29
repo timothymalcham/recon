@@ -1,21 +1,15 @@
-//! What the map remembers about a repository between runs: where the camera
-//! was, which boxes were open and how each box's children were arranged, so
-//! that everything is where it was left.
+//! What the map remembers about a repository between runs: the part of the
+//! code it was looking into, so that it opens where it was left.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::geom::Camera;
-
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Saved {
-    pub camera: Option<Camera>,
-    /// Keys of the open items.
-    pub open: Vec<String>,
-    /// Container key → rows of child keys.
-    pub rows: HashMap<String, Vec<Vec<String>>>,
+    /// The key of the item looked into, and whether it was at its small parts.
+    pub focus: String,
+    pub rest: bool,
 }
 
 /// Kept beside the index, never inside the repository.
@@ -27,34 +21,17 @@ impl Saved {
     pub fn load(path: &Path) -> Saved {
         let Ok(text) = std::fs::read_to_string(path) else { return Saved::default() };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { return Saved::default() };
-        if v["version"] != 1 {
+        // Version 1 kept where the camera was over a map that is no longer drawn.
+        if v["version"] != 2 {
             return Saved::default();
         }
-        let num = |v: &Value| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite());
-        let camera = match (num(&v["camera"][0]), num(&v["camera"][1]), num(&v["camera"][2])) {
-            (Some(cx), Some(cy), Some(zoom)) if zoom > 0.0 => Some(Camera { cx, cy, zoom }),
-            _ => None,
-        };
-        let strings = |v: &Value| -> Vec<String> {
-            v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
-        };
-        let rows = v["rows"]
-            .as_object()
-            .map(|o| o.iter().map(|(k, rows)| (k.clone(), rows.as_array().map(|r| r.iter().map(strings).collect()).unwrap_or_default())).collect())
-            .unwrap_or_default();
-        Saved { camera, open: strings(&v["open"]), rows }
+        Saved { focus: v["focus"].as_str().unwrap_or("").to_string(), rest: v["rest"] == true }
     }
 
     pub fn store(&self, path: &Path) -> std::io::Result<()> {
-        let v = json!({
-            "version": 1,
-            "camera": self.camera.map(|c| vec![c.cx, c.cy, c.zoom]),
-            "open": self.open,
-            "rows": self.rows,
-        });
         // Written whole under another name first, so a crash cannot leave half a file.
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
+        std::fs::write(&tmp, json!({ "version": 2, "focus": self.focus, "rest": self.rest }).to_string())?;
         std::fs::rename(&tmp, path)
     }
 }
@@ -68,14 +45,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("recon-saved-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.map.json");
-        let saved = Saved {
-            camera: Some(Camera { cx: 12.5, cy: -40.0, zoom: 0.75 }),
-            open: vec!["crates".into(), "crates/core/main.rs#run".into()],
-            rows: HashMap::from([(String::new(), vec![vec!["a".into(), "b".into()], vec!["c".into()]])]),
-        };
+        let saved = Saved { focus: "crates/core/main.rs".into(), rest: true };
         saved.store(&path).unwrap();
         assert_eq!(Saved::load(&path), saved);
         assert_eq!(Saved::load(&dir.join("missing.json")), Saved::default());
+        std::fs::write(&path, r#"{"version":1,"camera":[1,2,3],"open":["a"],"rows":{}}"#).unwrap();
+        assert_eq!(Saved::load(&path), Saved::default(), "one from an older map is passed over");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

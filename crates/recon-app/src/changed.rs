@@ -9,14 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use recon_core::changes::{self, Changes, Status, Visit};
+use recon_core::changes::{self, Changes, Visit};
 use recon_core::store::Store;
 use serde_json::{Value, json};
 
 /// How long away makes the next look a new visit.
 pub const AWAY: u64 = 30 * 60;
-/// How many changed files are opened out on the map at once.
-pub const MOST_SHOWN: usize = 24;
 
 /// What the code is compared with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,15 +223,6 @@ pub fn start(root: PathBuf, db: PathBuf, seen: Option<Visit>, want: Option<Since
         let _ = tx.send(Ready { loaded, now, turn });
     });
     rx
-}
-
-/// The colour a status is marked with.
-pub fn tint(status: Status) -> u32 {
-    match status {
-        Status::Added => crate::theme::NEW,
-        Status::Changed => crate::theme::CHANGED,
-        Status::Removed => crate::theme::GONE,
-    }
 }
 
 #[cfg(test)]

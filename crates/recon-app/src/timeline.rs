@@ -15,23 +15,26 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Bounds, ContentMask, SharedString, Window, point, px, size};
+use gpui::{App, SharedString, Window};
 use recon_core::history::{self, History, Probe, Progress};
 
 use crate::geom::{Rect, Tween};
-use crate::guide::{fill, round};
 use crate::notes::Kept;
-use crate::pen::{Face, Pen};
+use crate::pen::{BODY, Face, Pen, SMALL, Size, TITLE};
 use crate::scene::compact;
+use crate::surface::{clipped, dot, fill, raise, round, rule, scrollbar};
 use crate::theme::*;
 
 const FADE: Duration = Duration::from_millis(220);
-const SIDE: f32 = 44.0;
+const SIDE: f32 = 24.0;
 /// How wide the text runs at most, however wide the window is.
 const WIDE: f32 = 860.0;
 /// Where a milestone's text starts, right of its date and the line they hang on.
-const INSET: f32 = 132.0;
-const FOOT: f32 = 44.0;
+const INSET: f32 = 112.0;
+const FOOT: f32 = 40.0;
+/// The height of a line of text that runs on, and of a chip with the space under it.
+const LINE: f32 = 19.0;
+const CHIP: f32 = 26.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -85,7 +88,6 @@ fn in_lines(widths: &[f32], across: f32, gap: f32) -> Vec<(f32, usize)> {
 /// What a click in the view asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
-    Close,
     /// Go on: read a long history, write what has been read, or try again.
     Go,
     /// Write the timeline again.
@@ -183,6 +185,11 @@ fn plural(n: u64, what: &str) -> String {
 impl Timeline {
     pub fn is_open(&self) -> bool {
         self.open.target() > 0.5
+    }
+
+    /// Any of it is to be seen.
+    pub fn shown(&self) -> bool {
+        self.is_open() || self.open.value(Instant::now()) > 0.001
     }
 
     pub fn set_open(&mut self, open: bool, now: Instant) {
@@ -365,9 +372,9 @@ impl Timeline {
     }
 
     /// Draws the view over the map's part of the window. `on_map` says
-    /// whether a path is a part of the map, and the domain it is in if any.
+    /// whether a path is a part of the map.
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, pen: &Pen, r: &Rect, repo: &str, now: Instant, on_map: &dyn Fn(&str) -> Option<Option<usize>>, window: &mut Window, cx: &mut App) {
+    pub fn paint(&mut self, pen: &Pen, r: &Rect, repo: &str, now: Instant, on_map: &dyn Fn(&str) -> bool, window: &mut Window, cx: &mut App) {
         self.hits.clear();
         let a = self.open.value(now).clamp(0.0, 1.0);
         if a <= 0.001 {
@@ -375,60 +382,50 @@ impl Timeline {
         }
         let rows = self.rows();
         let hover = self.hover.filter(|_| self.is_open());
-        let mask = ContentMask { bounds: Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) } };
-        window.with_content_mask(Some(mask), |window| {
-            fill(window, r, col(BG, a));
+        clipped(window, r, |window| {
+            fill(window, r, col(L0, a));
             let x0 = r.x + SIDE;
             let cw = (r.w - SIDE * 2.0).clamp(220.0, WIDE);
-            let mut y = r.y + 26.0;
-            pen.text(&"Timeline".into(), Face::Strong, x0, y, 18.0, col(TEXT, 0.96 * a), window, cx);
-            let close = Rect { x: r.x + r.w - 50.0, y: r.y + 18.0, w: 32.0, h: 32.0 };
-            pen.text(&"\u{d7}".into(), Face::Plain, close.x + 10.0, close.y + 3.0, 18.0, col(TEXT_DIM, if hover == Some(Hit::Close) { a } else { 0.75 * a }), window, cx);
-            self.hits.push((close, Hit::Close));
-            y += 31.0;
+            let mut y = r.y + 18.0;
+            pen.text(&pen.fit(&format!("How {repo} was built"), Face::Strong, TITLE, cw, window), Face::Strong, x0, y, TITLE, col(TEXT, a), window, cx);
+            y += TITLE.line + 2.0;
 
             let facts = self.facts().map(|(commits, authors, first, last, bars)| (commits, authors, first, last, bars.to_vec()));
             let said: String = match &facts {
                 Some((commits, authors, first, last, _)) => format!(
-                    "How {repo} was built  \u{b7}  {}  \u{b7}  {}  \u{b7}  {}{}",
+                    "{} by {}, {}{}",
                     plural(*commits, "commit"),
                     plural(u64::from(*authors), "author"),
                     history::span(*first, *last),
-                    if last > first { format!("  ({})", history::length(last - first + 1)) } else { String::new() }
+                    if last > first { format!(" ({})", history::length(last - first + 1)) } else { String::new() }
                 ),
-                None => match &self.probe {
-                    Some(probe) => format!("How {repo} was built  \u{b7}  {}", plural(probe.commits, "commit")),
-                    None => format!("How {repo} was built"),
-                },
+                None => self.probe.as_ref().map(|probe| plural(probe.commits, "commit")).unwrap_or_default(),
             };
-            pen.text(&pen.fit(&said, Face::Plain, 12.0, cw, window), Face::Plain, x0, y, 12.0, col(TEXT_DIM, a), window, cx);
-            y += 34.0;
+            pen.text(&pen.fit(&said, Face::Plain, SMALL, cw, window), Face::Plain, x0, y, SMALL, col(SOFT, a), window, cx);
+            y += SMALL.line + 14.0;
 
             if let Some(story) = self.kept.as_ref().map(|k| k.story.replace('`', "")).filter(|s| !s.is_empty()) {
-                for line in pen.wrap(&story, Face::Plain, 13.5, cw.min(720.0), window).into_iter().take(5) {
-                    pen.text(&line, Face::Plain, x0, y, 13.5, col(TEXT, 0.92 * a), window, cx);
-                    y += 21.0;
+                for line in pen.wrap(&story, Face::Plain, BODY, cw.min(640.0), window).into_iter().take(5) {
+                    pen.text(&line, Face::Plain, x0, y, BODY, col(TEXT, a), window, cx);
+                    y += LINE;
                 }
-                y += 22.0;
+                y += 14.0;
             }
 
             if let Some((_, _, first, last, bars)) = &facts {
                 let marks: Vec<i64> = if self.written() { rows.iter().map(|row| row.day).collect() } else { Vec::new() };
-                y = self.strip(pen, x0, y + 8.0, cw, (*first, *last), bars, &marks, hover, a, window, cx) + 26.0;
+                y = self.strip(pen, x0, y + 8.0, cw, (*first, *last), bars, &marks, hover, a, window, cx) + 18.0;
             }
 
             // What the list is, and whose word it is.
-            let (label, whose): (&str, String) = match (&self.phase, self.written(), rows.is_empty()) {
-                (_, true, _) => ("MILESTONES", "the model's reading".into()),
-                (_, false, false) => ("FROM GIT ALONE", "the heaviest commit of each period".into()),
-                _ => ("", String::new()),
+            let label = match (self.written(), rows.is_empty()) {
+                (true, _) => "Milestones, as the model reads the history",
+                (false, false) => "The heaviest commit of each period, from git alone",
+                _ => "",
             };
             if !label.is_empty() {
-                pen.text(&label.into(), Face::Strong, x0, y, 10.5, col(TEXT_FAINT, a), window, cx);
-                let whose: SharedString = whose.into();
-                let w = pen.width(&whose, Face::Plain, 10.5, window);
-                pen.text(&whose, Face::Plain, x0 + cw - w, y, 10.5, col(TEXT_FAINT, 0.85 * a), window, cx);
-                y += 26.0;
+                pen.text(&label.into(), Face::Plain, x0, y, SMALL, col(SOFT, a), window, cx);
+                y += SMALL.line + 6.0;
             }
 
             let body = Rect { x: r.x, y, w: r.w, h: (r.y + r.h - FOOT - y).max(0.0) };
@@ -459,33 +456,33 @@ impl Timeline {
             }
             let tall = (count as f32 / most * (h - 4.0)).max(2.0);
             let bar = Rect { x: x0 + i as f32 * slot + (slot - wide) / 2.0, y: y + h - tall, w: wide, h: tall };
-            round(window, &bar, wide.min(3.0) / 2.0, col(TEXT_FAINT, 0.6 * a));
+            round(window, &bar, wide.min(3.0) / 2.0, col(L4, a));
         }
-        fill(window, &Rect { x: x0, y: y + h, w: cw, h: 1.0 }, col(BOX_BORDER, a));
+        rule(window, x0, y + h, cw, col(top_of(L1), a));
         for (n, &day) in marks.iter().enumerate() {
             let x = x0 + ((day - first) as f32 + 0.5).clamp(0.0, length) / length * cw;
             let lit = self.chosen == Some(n) || hover == Some(Hit::Milestone(n));
-            let color = if lit { ACCENT } else { TEXT_DIM };
-            fill(window, &Rect { x: x - 0.5, y: y - 5.0, w: 1.0, h: h + 5.0 }, col(color, if lit { 0.9 * a } else { 0.3 * a }));
-            round(window, &Rect { x: x - 3.5, y: y - 11.0, w: 7.0, h: 7.0 }, 3.5, col(color, if lit { a } else { 0.8 * a }));
+            let color = if lit { ACCENT } else { WIRE };
+            fill(window, &Rect { x: x - 0.5, y: y - 5.0, w: 1.0, h: h + 5.0 }, col(color, if lit { a } else { 0.5 * a }));
+            dot(window, x, y - 7.5, 7.0, col(color, a));
             self.hits.push((Rect { x: x - 6.0, y: y - 14.0, w: 12.0, h: h + 16.0 }, Hit::Milestone(n)));
         }
         // When: the two ends, and the years between where there is room for them.
         let (left, right): (SharedString, SharedString) = (history::date(first).into(), history::date(last).into());
         let label_y = y + h + 7.0;
-        let left_w = pen.text(&left, Face::Plain, x0, label_y, 10.5, col(TEXT_FAINT, a), window, cx);
-        let right_w = pen.width(&right, Face::Plain, 10.5, window);
+        let left_w = pen.text(&left, Face::Plain, x0, label_y, SMALL, col(SOFT, a), window, cx);
+        let right_w = pen.width(&right, Face::Plain, SMALL, window);
         if last > first {
-            pen.text(&right, Face::Plain, x0 + cw - right_w, label_y, 10.5, col(TEXT_FAINT, a), window, cx);
+            pen.text(&right, Face::Plain, x0 + cw - right_w, label_y, SMALL, col(SOFT, a), window, cx);
         }
         let (mut free_from, free_to) = (x0 + left_w + 18.0, x0 + cw - right_w - 18.0);
         for year in history::civil(first).0 + 1..=history::civil(last).0 {
             let x = x0 + (history::day_of(year, 1, 1) - first) as f32 / length * cw;
-            fill(window, &Rect { x, y: y + h, w: 1.0, h: 4.0 }, col(TEXT_FAINT, 0.7 * a));
+            fill(window, &Rect { x, y: y + h, w: 1.0, h: 4.0 }, col(WIRE, a));
             let text: SharedString = year.to_string().into();
-            let w = pen.width(&text, Face::Plain, 10.5, window);
+            let w = pen.width(&text, Face::Plain, SMALL, window);
             if x - w / 2.0 >= free_from && x + w / 2.0 <= free_to {
-                pen.text(&text, Face::Plain, x - w / 2.0, label_y, 10.5, col(TEXT_FAINT, a), window, cx);
+                pen.text(&text, Face::Plain, x - w / 2.0, label_y, SMALL, col(SOFT, a), window, cx);
                 free_from = x + w / 2.0 + 14.0;
             }
         }
@@ -494,7 +491,7 @@ impl Timeline {
 
     /// The milestones, down a line, each with its date to the left.
     #[allow(clippy::too_many_arguments)]
-    fn list(&mut self, pen: &Pen, rows: &[Row], x0: f32, cw: f32, by_month: bool, hover: Option<Hit>, a: f32, on_map: &dyn Fn(&str) -> Option<Option<usize>>, window: &mut Window, cx: &mut App) {
+    fn list(&mut self, pen: &Pen, rows: &[Row], x0: f32, cw: f32, by_month: bool, hover: Option<Hit>, a: f32, on_map: &dyn Fn(&str) -> bool, window: &mut Window, cx: &mut App) {
         let body = self.body;
         let (tx, tw) = (x0 + INSET, (cw - INSET).max(120.0));
         // Lay the rows out first: how tall each is decides where the next goes.
@@ -502,8 +499,8 @@ impl Timeline {
             /// Its place in the row's parts.
             part: usize,
             name: SharedString,
-            /// If it is on the map, the domain it is in there.
-            place: Option<Option<usize>>,
+            /// It is on the map.
+            there: bool,
             /// Where it sits among the row's chips: from the left, and on which line.
             x: f32,
             line: usize,
@@ -519,23 +516,21 @@ impl Timeline {
         let mut laid: Vec<Laid> = Vec::with_capacity(rows.len());
         let mut at = 6.0;
         for row in rows {
-            let about: Vec<SharedString> = pen.wrap(&row.about, Face::Plain, 12.5, tw.min(640.0), window).into_iter().take(4).collect();
+            let about: Vec<SharedString> = pen.wrap(&row.about, Face::Plain, BODY, tw.min(640.0), window).into_iter().take(4).collect();
             // Every part gets a chip: one that does not fit beside the last starts a new line.
             let mut chips: Vec<Chip> = Vec::with_capacity(row.parts.len());
             for (part, path) in row.parts.iter().enumerate() {
-                let place = on_map(path);
-                let dot = if place.flatten().is_some() { 13.0 } else { 0.0 };
-                let name = pen.fit_end(path, Face::Plain, 11.5, (tw - 18.0 - dot).clamp(40.0, 230.0), window);
-                let w = pen.width(&name, Face::Plain, 11.5, window) + 18.0 + dot;
-                chips.push(Chip { part, name, place, x: 0.0, line: 0, w });
+                let name = pen.fit_end(path, Face::Plain, SMALL, (tw - 16.0).clamp(40.0, 230.0), window);
+                let w = pen.width(&name, Face::Plain, SMALL, window) + 16.0;
+                chips.push(Chip { part, name, there: on_map(path), x: 0.0, line: 0, w });
             }
-            let placed = in_lines(&chips.iter().map(|c| c.w).collect::<Vec<_>>(), tw, 7.0);
+            let placed = in_lines(&chips.iter().map(|c| c.w).collect::<Vec<_>>(), tw, 6.0);
             for (chip, (x, line)) in chips.iter_mut().zip(&placed) {
                 (chip.x, chip.line) = (*x, *line);
             }
             let chip_lines = placed.last().map_or(0, |last| last.1 + 1);
-            let chips_h = if chips.is_empty() { 0.0 } else { 5.0 + chip_lines as f32 * 27.0 };
-            let h = 24.0 + about.len() as f32 * 18.0 + chips_h + if row.note.is_empty() { 0.0 } else { 19.0 } + 18.0;
+            let chips_h = if chips.is_empty() { 0.0 } else { 5.0 + chip_lines as f32 * CHIP };
+            let h = 20.0 + about.len() as f32 * LINE + chips_h + if row.note.is_empty() { 0.0 } else { 18.0 } + 14.0;
             laid.push(Laid { about, chips, chip_lines, top: at, h });
             at += h;
         }
@@ -553,12 +548,11 @@ impl Timeline {
         }
         self.scroll = self.scroll.clamp(0.0, most);
 
-        let mask = ContentMask { bounds: Bounds { origin: point(px(body.x), px(body.y)), size: size(px(body.w), px(body.h)) } };
-        window.with_content_mask(Some(mask), |window| {
+        clipped(window, &body, |window| {
             let line_x = x0 + INSET - 22.0;
             if let (Some(first), Some(last)) = (laid.first(), laid.last()) {
-                let (from, to) = (body.y + first.top - self.scroll + 12.0, body.y + last.top - self.scroll + 12.0);
-                fill(window, &Rect { x: line_x - 0.5, y: from, w: 1.0, h: to - from }, col(CARD_BORDER, a));
+                let (from, to) = (body.y + first.top - self.scroll + 9.0, body.y + last.top - self.scroll + 9.0);
+                fill(window, &Rect { x: line_x - 0.5, y: from, w: 1.0, h: to - from }, col(WIRE, 0.6 * a));
             }
             for (n, (row, l)) in rows.iter().zip(&laid).enumerate() {
                 let top = body.y + l.top - self.scroll;
@@ -567,9 +561,11 @@ impl Timeline {
                 }
                 let chosen = self.chosen == Some(n);
                 let lit = chosen || matches!(hover, Some(Hit::Milestone(m) | Hit::Part(m, _)) if m == n);
-                let band = Rect { x: tx - 12.0, y: top - 4.0, w: tw + 16.0, h: l.h - 8.0 };
-                if lit {
-                    round(window, &band, 8.0, col(CARD, if chosen { 0.75 * a } else { 0.4 * a }));
+                let band = Rect { x: tx - 10.0, y: top - 6.0, w: tw + 10.0, h: l.h - 4.0 };
+                if chosen {
+                    raise(window, &band, L2, 6.0, a);
+                } else if lit {
+                    round(window, &band, 6.0, col(L1, a));
                 }
                 // Only what is in view can be clicked.
                 let seen = Rect { x: x0, y: band.y.max(body.y), w: cw, h: (band.y + band.h).min(body.y + body.h) - band.y.max(body.y) };
@@ -577,50 +573,37 @@ impl Timeline {
                     self.hits.push((seen, Hit::Milestone(n)));
                 }
                 let when: SharedString = if by_month { history::month(row.day) } else { history::date(row.day) }.into();
-                let when_w = pen.width(&when, Face::Plain, 11.5, window);
-                pen.text(&when, Face::Plain, line_x - 16.0 - when_w, top + 3.0, 11.5, col(if lit { TEXT } else { TEXT_DIM }, a), window, cx);
-                // The mark on the line: ringed in the background's colour so the line stops at it.
-                round(window, &Rect { x: line_x - 7.0, y: top + 5.0, w: 14.0, h: 14.0 }, 7.0, col(BG, a));
-                round(window, &Rect { x: line_x - 4.5, y: top + 7.5, w: 9.0, h: 9.0 }, 4.5, col(if lit { ACCENT } else { TEXT_DIM }, a));
-                if !lit {
-                    round(window, &Rect { x: line_x - 2.5, y: top + 9.5, w: 5.0, h: 5.0 }, 2.5, col(BG, a));
-                }
-                pen.text(&pen.fit(&row.title, Face::Strong, 14.0, tw, window), Face::Strong, tx, top, 14.0, col(TEXT, 0.96 * a), window, cx);
-                let mut y = top + 24.0;
+                pen.text_to(&when, Face::Plain, line_x - 14.0, top + 1.0, SMALL, col(if lit { TEXT } else { SOFT }, a), window, cx);
+                // The mark on the line, which stops at it.
+                dot(window, line_x, top + 9.0, 13.0, col(L0, a));
+                dot(window, line_x, top + 9.0, 7.0, col(if chosen { ACCENT } else { WIRE }, a));
+                pen.text(&pen.fit(&row.title, Face::Strong, BODY, tw, window), Face::Strong, tx, top, BODY, col(TEXT, a), window, cx);
+                let mut y = top + 20.0;
                 for line in &l.about {
-                    pen.text(line, Face::Plain, tx, y, 12.5, col(TEXT, 0.82 * a), window, cx);
-                    y += 18.0;
+                    pen.text(line, Face::Plain, tx, y, BODY, col(TEXT, a), window, cx);
+                    y += LINE;
                 }
                 if !l.chips.is_empty() {
                     y += 5.0;
                     for c in &l.chips {
+                        let chip = Rect { x: tx + c.x, y: y + c.line as f32 * CHIP, w: c.w, h: 20.0 };
+                        let over = c.there && hover == Some(Hit::Part(n, c.part));
                         // A part the map does not have, or has no longer, is named and goes nowhere.
-                        let (there, tint) = (c.place.is_some(), c.place.flatten());
-                        let dot = if tint.is_some() { 13.0 } else { 0.0 };
-                        let (name, p) = (&c.name, &c.part);
-                        let chip = Rect { x: tx + c.x, y: y + c.line as f32 * 27.0, w: c.w, h: 22.0 };
-                        let over = there && hover == Some(Hit::Part(n, *p));
-                        round(window, &chip, 6.0, col(if over { ACCENT } else { CARD_BORDER }, if over { 0.85 * a } else if there { a } else { 0.6 * a }));
-                        round(window, &Rect { x: chip.x + 1.0, y: chip.y + 1.0, w: chip.w - 2.0, h: chip.h - 2.0 }, 5.0, col(if there { CARD } else { BG }, a));
-                        if let Some(d) = tint {
-                            round(window, &Rect { x: chip.x + 9.0, y: chip.y + 7.5, w: 7.0, h: 7.0 }, 3.5, col(domain(d), a));
+                        if c.there {
+                            raise(window, &chip, if over { L4 } else { L3 }, 4.0, a);
                         }
-                        pen.text(name, Face::Plain, chip.x + 9.0 + dot, chip.y + 3.5, 11.5, col(if there { TEXT } else { TEXT_DIM }, if over { a } else { 0.85 * a }), window, cx);
-                        if there && chip.y >= body.y && chip.y + chip.h <= body.y + body.h {
-                            self.hits.push((chip, Hit::Part(n, *p)));
+                        pen.text(&c.name, Face::Plain, chip.x + 8.0, chip.y + 2.0, SMALL, col(if c.there { TEXT } else { SOFT }, a), window, cx);
+                        if c.there && chip.y >= body.y && chip.y + chip.h <= body.y + body.h {
+                            self.hits.push((chip, Hit::Part(n, c.part)));
                         }
                     }
-                    y += l.chip_lines as f32 * 27.0;
+                    y += l.chip_lines as f32 * CHIP;
                 }
                 if !row.note.is_empty() {
-                    pen.text(&pen.fit(&row.note, Face::Plain, 10.5, tw, window), Face::Plain, tx, y + 1.0, 10.5, col(TEXT_FAINT, a), window, cx);
+                    pen.text(&pen.fit(&row.note, Face::Plain, SMALL, tw, window), Face::Plain, tx, y, SMALL, col(SOFT, a), window, cx);
                 }
             }
-            if most > 0.0 {
-                let h = (body.h * body.h / self.height).max(24.0);
-                let y = body.y + (body.h - h) * self.scroll / most;
-                round(window, &Rect { x: body.x + body.w - 6.0, y, w: 2.5, h }, 1.25, col(TEXT_FAINT, 0.5 * a));
-            }
+            scrollbar(window, &body, self.height, self.scroll);
         });
     }
 
@@ -629,24 +612,24 @@ impl Timeline {
     fn message(&mut self, pen: &Pen, x0: f32, y: f32, cw: f32, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
         let room = cw.min(640.0);
         let mut y = y;
-        let lines = |text: &str, face: Face, size: f32, color: gpui::Hsla, y: &mut f32, window: &mut Window, cx: &mut App| {
+        let lines = |text: &str, face: Face, size: Size, color: gpui::Hsla, y: &mut f32, window: &mut Window, cx: &mut App| {
             for line in pen.wrap(text, face, size, room, window) {
                 pen.text(&line, face, x0, *y, size, color, window, cx);
-                *y += size * 1.55;
+                *y += size.line + 1.0;
             }
         };
         match self.phase.clone() {
-            Phase::Looking | Phase::Rest => lines("Looking at the git history\u{2026}", Face::Plain, 13.0, col(TEXT_DIM, a), &mut y, window, cx),
+            Phase::Looking | Phase::Rest => lines("Looking at the git history\u{2026}", Face::Plain, BODY, col(SOFT, a), &mut y, window, cx),
             Phase::Absent => {
-                lines("No git history here", Face::Strong, 15.0, col(TEXT, 0.95 * a), &mut y, window, cx);
+                lines("No git history here", Face::Strong, TITLE, col(TEXT, a), &mut y, window, cx);
                 y += 4.0;
-                lines("This folder is not in a git repository, or nothing has been committed in it yet, so there is nothing to draw a timeline from.", Face::Plain, 13.0, col(TEXT_DIM, a), &mut y, window, cx);
+                lines("This folder is not in a git repository, or nothing has been committed in it yet, so there is nothing to draw a timeline from.", Face::Plain, BODY, col(SOFT, a), &mut y, window, cx);
             }
             Phase::Long => {
                 let commits = self.probe.as_ref().map(|p| p.commits).unwrap_or(0);
-                lines("This is a long history", Face::Strong, 15.0, col(INCOMING, a), &mut y, window, cx);
+                lines("This is a long history", Face::Strong, TITLE, col(TEXT, a), &mut y, window, cx);
                 y += 4.0;
-                lines(&format!("{} here. Recon reads their dates and titles on this machine, which can take a little while, and none of that goes anywhere.", plural(commits, "commit")), Face::Plain, 13.0, col(TEXT, 0.9 * a), &mut y, window, cx);
+                lines(&format!("{} here. Recon reads their dates and titles on this machine, which can take a little while, and none of that goes anywhere.", plural(commits, "commit")), Face::Plain, BODY, col(TEXT, a), &mut y, window, cx);
                 y += 6.0;
                 lines(
                     &format!(
@@ -654,8 +637,8 @@ impl Timeline {
                         history::TITLES
                     ),
                     Face::Plain,
-                    13.0,
-                    col(TEXT_DIM, a),
+                    BODY,
+                    col(SOFT, a),
                     &mut y,
                     window,
                     cx,
@@ -666,17 +649,17 @@ impl Timeline {
             Phase::Reading => {
                 let read = self.job.as_ref().map(|job| job.progress.read.load(Ordering::Relaxed)).unwrap_or(0);
                 let of = self.probe.as_ref().map(|p| p.commits).unwrap_or(0).max(1);
-                lines("Reading the git history\u{2026}", Face::Plain, 13.0, col(TEXT, 0.9 * a), &mut y, window, cx);
-                lines(&format!("{} of {} commits, on this machine", compact(read), compact(of)), Face::Plain, 12.0, col(TEXT_DIM, a), &mut y, window, cx);
+                lines("Reading the git history\u{2026}", Face::Plain, BODY, col(TEXT, a), &mut y, window, cx);
+                lines(&format!("{} of {} commits, on this machine", compact(read), compact(of)), Face::Plain, BODY, col(SOFT, a), &mut y, window, cx);
                 y += 8.0;
-                fill(window, &Rect { x: x0, y, w: 260.0, h: 3.0 }, col(CARD_BORDER, 0.8 * a));
-                fill(window, &Rect { x: x0, y, w: 260.0 * (read as f32 / of as f32).clamp(0.0, 1.0), h: 3.0 }, col(ACCENT, 0.9 * a));
+                round(window, &Rect { x: x0, y, w: 260.0, h: 4.0 }, 2.0, col(L2, a));
+                round(window, &Rect { x: x0, y, w: 260.0 * (read as f32 / of as f32).clamp(0.0, 1.0), h: 4.0 }, 2.0, col(ACCENT, a));
             }
-            Phase::Writing => lines("Writing the timeline\u{2026}", Face::Plain, 13.0, col(TEXT_DIM, a), &mut y, window, cx),
+            Phase::Writing => lines("Writing the timeline\u{2026}", Face::Plain, BODY, col(SOFT, a), &mut y, window, cx),
             Phase::Failed(why) => {
-                lines("The timeline could not be drawn", Face::Strong, 15.0, col(TEXT, 0.95 * a), &mut y, window, cx);
+                lines("The timeline could not be drawn", Face::Strong, TITLE, col(TEXT, a), &mut y, window, cx);
                 y += 4.0;
-                lines(&why, Face::Plain, 13.0, col(INCOMING, a), &mut y, window, cx);
+                lines(&why, Face::Plain, BODY, col(TEXT, a), &mut y, window, cx);
                 y += 12.0;
                 self.button(pen, "Try again", x0, y, hover, a, window, cx);
             }
@@ -687,19 +670,17 @@ impl Timeline {
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, pen: &Pen, label: &str, x: f32, y: f32, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
         let label: SharedString = label.to_string().into();
-        let r = Rect { x, y, w: pen.width(&label, Face::Plain, 12.5, window) + 28.0, h: 30.0 };
-        let over = hover == Some(Hit::Go);
-        round(window, &r, 7.0, col(ACCENT, if over { a } else { 0.8 * a }));
-        round(window, &Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, 6.0, col(if over { CARD } else { PANEL }, a));
-        pen.text(&label, Face::Plain, r.x + 14.0, r.y + 7.0, 12.5, col(TEXT, 0.96 * a), window, cx);
+        let r = Rect { x, y, w: pen.width(&label, Face::Plain, BODY, window) + 20.0, h: 26.0 };
+        raise(window, &r, if hover == Some(Hit::Go) { L4 } else { L3 }, 5.0, a);
+        pen.text(&label, Face::Plain, r.x + 10.0, r.y + 4.0, BODY, col(TEXT, a), window, cx);
         self.hits.push((r, Hit::Go));
     }
 
     /// Along the bottom: where the list came from, and how to have it written.
     #[allow(clippy::too_many_arguments)]
     fn foot(&mut self, pen: &Pen, r: &Rect, x0: f32, cw: f32, listed: bool, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
-        let y = r.y + r.h - FOOT + 14.0;
-        fill(window, &Rect { x: x0, y: y - 12.0, w: cw, h: 1.0 }, col(BOX_BORDER, 0.8 * a));
+        let y = r.y + r.h - FOOT + 11.0;
+        rule(window, x0, y - 11.0, cw, col(top_of(L1), a));
         // On the right, something to press or what is under way.
         let (link, hit): (&str, Option<Hit>) = match (&self.phase, self.written(), self.history.is_some()) {
             (Phase::Writing, _, _) => ("Writing the timeline\u{2026}", None),
@@ -715,20 +696,16 @@ impl Timeline {
         let mut right = x0 + cw;
         if !link.is_empty() {
             let text: SharedString = link.into();
-            let w = pen.width(&text, Face::Plain, 11.5, window);
-            right -= w;
+            let w = pen.width(&text, Face::Plain, BODY, window);
             match hit {
                 Some(hit) => {
-                    let over = hover == Some(hit);
-                    pen.text(&text, Face::Plain, right, y, 11.5, col(ACCENT, if over { a } else { 0.85 * a }), window, cx);
-                    if over {
-                        fill(window, &Rect { x: right, y: y + 16.0, w, h: 1.0 }, col(ACCENT, 0.8 * a));
-                    }
-                    self.hits.push((Rect { x: right - 6.0, y: y - 6.0, w: w + 12.0, h: 28.0 }, hit));
+                    let button = Rect { x: right - w - 20.0, y: y - 4.0, w: w + 20.0, h: 26.0 };
+                    raise(window, &button, if hover == Some(hit) { L4 } else { L3 }, 5.0, a);
+                    pen.text(&text, Face::Plain, button.x + 10.0, y, BODY, col(TEXT, a), window, cx);
+                    self.hits.push((button, hit));
+                    right = button.x;
                 }
-                None => {
-                    pen.text(&text, Face::Plain, right, y, 11.5, col(TEXT_FAINT, a), window, cx);
-                }
+                None => right -= pen.text_to(&text, Face::Plain, right, y, BODY, col(SOFT, a), window, cx),
             }
             right -= 18.0;
         }
@@ -740,14 +717,13 @@ impl Timeline {
                     Some(n) => format!("{} since this was written.  ", plural(n, "commit")),
                     None => String::new(),
                 };
-                let from = if u64::from(kept.titles) >= kept.commits { format!("the titles of all {}", plural(kept.commits, "commit")) } else { format!("{} commit titles of {}", kept.titles, compact(kept.commits)) };
+                let from = if u64::from(kept.titles) >= kept.commits { if kept.commits == 1 { "the title of its one commit".to_string() } else { format!("the titles of all {}", plural(kept.commits, "commit")) } } else { format!("{} commit titles of {}", kept.titles, compact(kept.commits)) };
                 format!("{behind}Read by the model from {from}{}. Dates and parts are git's.", if kept.shallow { ", in a shallow clone" } else { "" })
             }
             (_, None, Some(history)) => format!("Nothing here is the model's: {} read by git on this machine.", plural(history.commits, "commit")),
             _ => String::new(),
         };
-        let failed = matches!(self.phase, Phase::Failed(_));
-        pen.text(&pen.fit(&said, Face::Plain, 11.0, right - x0, window), Face::Plain, x0, y + 0.5, 11.0, col(if failed || self.newer.is_some() { INCOMING } else { TEXT_FAINT }, a), window, cx);
+        pen.text(&pen.fit(&said, Face::Plain, SMALL, right - x0, window), Face::Plain, x0, y + 1.0, SMALL, col(SOFT, a), window, cx);
     }
 
     /// The view as text, for a script.

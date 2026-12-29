@@ -1,27 +1,25 @@
-//! What is on the map: every package, directory, file and symbol as an item
-//! that is either a card or an open box showing its children, and where each
-//! one sits right now. No GPUI types: the canvas draws what `place` returns.
+//! What there is to put on the map: every package, directory, file and symbol
+//! as an item, and which of them are drawn for whatever the map is looking
+//! into. No GPUI types: `treemap` lays out what `view` returns.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use recon_core::atlas::{Atlas, FileView, NodeKind};
-use recon_core::model::{F_EXPORTED, Family, Prov, SymKind};
+use recon_core::model::{F_EXPORTED, Prov, SymKind};
 use recon_core::project::PackageKind;
 
-use crate::geom::{Rect, Tween, lerp};
-use crate::layout;
-use crate::saved::Saved;
-
-/// A box shows at most this many children; the rest wait behind one card.
-pub const LIMIT: usize = 60;
-
-pub const PAD: f32 = 12.0;
-/// Space between cards in a box, across and down. More down than across:
-/// the lines between rows need room to be read.
-const GAP: (f32, f32) = (12.0, 22.0);
-const ROOT_GAP: (f32, f32) = (26.0, 34.0);
+/// How many blocks a view has at most, and how many parts one block is given.
+/// The layout draws fewer of the parts where there is no room for them.
+const BLOCKS: usize = 26;
+const PARTS: usize = 30;
+/// How many of the smaller parts are drawn when they are looked into.
+const LISTED: usize = 72;
+/// A child with this share of its parent's code is stepped through: a map
+/// that is one box called `src` says nothing.
+const MOST: f64 = 0.7;
+/// A block with less than this share of the view goes in with the other smaller ones.
+const SMALL: f64 = 0.0045;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -30,30 +28,6 @@ pub enum Kind {
     Dir,
     File,
     Sym(SymKind),
-    /// Stands for the children a box is not showing.
-    More,
-}
-
-/// The size of an item as a closed card, and where its text goes.
-#[derive(Clone, Copy)]
-pub struct Card {
-    pub w: f32,
-    pub h: f32,
-    pub title_size: f32,
-    pub title_y: f32,
-    /// None for a one-line card.
-    pub sub_y: Option<f32>,
-}
-
-pub const SUB_SIZE: f32 = 10.5;
-
-pub fn card(kind: Kind) -> Card {
-    match kind {
-        Kind::Root => Card { w: 0.0, h: 0.0, title_size: 0.0, title_y: 0.0, sub_y: None },
-        Kind::Package(_) | Kind::Dir => Card { w: 232.0, h: 58.0, title_size: 13.5, title_y: 9.0, sub_y: Some(31.0) },
-        Kind::File => Card { w: 232.0, h: 50.0, title_size: 12.5, title_y: 7.0, sub_y: Some(27.0) },
-        Kind::Sym(_) | Kind::More => Card { w: 190.0, h: 32.0, title_size: 12.0, title_y: 7.5, sub_y: None },
-    }
 }
 
 pub struct Item {
@@ -62,19 +36,13 @@ pub struct Item {
     pub kind: Kind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
-    /// The children a box shows when open: all of them, or the first few and
-    /// a card for the rest.
-    pub shown: Vec<usize>,
-    more: Option<usize>,
-    /// Not among its parent's shown children.
-    hidden: bool,
     pub title: String,
-    pub subtitle: String,
-    /// A symbol's kind, drawn before its name.
-    pub tag: &'static str,
+    /// Every line in it, and the lines that are not test code.
     pub loc: u64,
-    pub lang: Family,
-    pub tests: bool,
+    pub code: u64,
+    /// The files in it, test files among them.
+    pub files: u32,
+    pub test_files: u32,
     pub file: Option<i64>,
     /// A symbol's first line.
     pub line: u32,
@@ -83,55 +51,83 @@ pub struct Item {
     /// A file whose symbols have been read.
     loaded: bool,
     has_symbols: bool,
-    /// 0 = card, 1 = open box.
-    expand: Tween,
-    /// Shown children by row, once the box has been opened.
-    rows: Vec<Vec<usize>>,
-    arranged: bool,
 }
 
-/// A dependency between two items on screen.
-#[derive(Clone, Copy, Debug)]
-pub struct Link {
-    pub from: usize,
-    pub to: usize,
-    /// Uses the index has established.
-    pub weight: u64,
-    /// Further uses matched by name alone. With no weight beside them the
-    /// link may be a coincidence, and is shown as such.
-    pub guess: u64,
-    /// Drawn when nothing is hovered. The rest appear for the item they touch.
-    pub strong: bool,
-}
-
-/// Where one item is at one moment.
-#[derive(Clone, Copy, Debug)]
-pub struct Placed {
+/// Something drawn on the map: an item, or what is left of an item once its
+/// larger parts have been drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Part {
     pub item: usize,
-    pub rect: Rect,
-    /// World units per unit of the item's own measurements. Under 1 while the
-    /// box it sits in is opening.
-    pub scale: f32,
-    pub alpha: f32,
-    /// 0 = card, 1 = fully open.
-    pub open: f32,
-    pub depth: u8,
+    pub rest: bool,
 }
 
-#[derive(Clone, Copy)]
-pub enum When {
-    At(Instant),
-    /// When every animation has finished.
-    Settled,
+impl Part {
+    pub fn of(item: usize) -> Part {
+        Part { item, rest: false }
+    }
+    pub fn rest(item: usize) -> Part {
+        Part { item, rest: true }
+    }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Geo {
-    size: (f32, f32),
-    open_size: (f32, f32),
-    /// Top-left inside the parent's fully open box.
-    offset: (f32, f32),
-    t: f32,
+/// A block inside a block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kid {
+    pub item: usize,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub part: Part,
+    pub name: String,
+    pub size: u64,
+    /// Its own parts, largest first.
+    pub kids: Vec<Kid>,
+    /// How many parts it has in all, of which only the largest are listed.
+    pub count: usize,
+    /// For a block of small things, what they are.
+    pub holds: Vec<usize>,
+}
+
+/// Blocks under one heading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Band {
+    pub name: &'static str,
+    pub blocks: Vec<Block>,
+}
+
+/// What the map shows of one part of the code.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct View {
+    pub bands: Vec<Band>,
+    /// Test files under it that are left out of the sizes.
+    pub tests: u32,
+}
+
+impl View {
+    pub fn blocks(&self) -> impl Iterator<Item = &Block> {
+        self.bands.iter().flat_map(|b| &b.blocks)
+    }
+    pub fn block(&self, part: Part) -> Option<&Block> {
+        self.blocks().find(|b| b.part == part)
+    }
+    /// The block a part of the map is in, itself if it is one.
+    pub fn block_of(&self, part: Part) -> Option<&Block> {
+        self.block(part).or_else(|| self.blocks().find(|b| (part.rest && b.part == Part::of(part.item)) || b.kids.iter().any(|k| !part.rest && k.item == part.item)))
+    }
+}
+
+/// What a picked part uses and is used by, among the other parts drawn, with
+/// how many times: established uses only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Near {
+    pub uses: HashMap<Part, u64>,
+    pub used_by: HashMap<Part, u64>,
+    /// The same by name, strongest first, whether or not each has room on the map.
+    pub uses_named: Vec<String>,
+    pub used_by_named: Vec<String>,
 }
 
 /// The symbols of a loaded file: which item stands for each, and the
@@ -140,214 +136,118 @@ struct FileSyms {
     /// The id of the file's first symbol; the rest follow in order.
     base: i64,
     item_of: Vec<Option<usize>>,
-    /// From, to, how many times, and whether matched by name alone.
-    links: Vec<(usize, usize, u32, bool)>,
+    /// From, to and how many times, without those matched by name alone.
+    links: Vec<(usize, usize, u32)>,
 }
 
 pub struct Scene {
     pub items: Vec<Item>,
-    pub links: Vec<Link>,
     atlas: Arc<Atlas>,
     file_syms: HashMap<usize, FileSyms>,
-    saved_rows: HashMap<String, Vec<Vec<String>>>,
-    /// Items the saved state had open that are not loaded yet.
-    want_open: HashSet<String>,
-    geo: Vec<Geo>,
-    /// Something worth saving changed.
-    pub dirty: bool,
+    /// Files something is entered in: a program or a route.
+    entered: HashSet<usize>,
 }
 
+/// Lines of code as they are written on the map.
 pub fn compact(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
-        1_000..=9_999 => format!("{:.1}k", n as f64 / 1000.0),
-        10_000..=999_999 => format!("{}k", n / 1000),
+        1_000..=9_949 => format!("{:.1}k", n as f64 / 1000.0),
+        9_950..=999_499 => format!("{}k", (n as f64 / 1000.0).round()),
         _ => format!("{:.1}M", n as f64 / 1_000_000.0),
     }
 }
 
-fn plural(n: u64, one: &str, many: &str) -> String {
-    format!("{} {}", compact(n), if n == 1 { one } else { many })
+/// A number in full, with commas.
+pub fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Takes the scope off the names of packages, as in `@acme/web`, where the
+/// rest of the name is no other package's.
+fn shorten(items: &mut [Item]) {
+    let bare = |title: &str| title.strip_prefix('@').and_then(|t| t.split_once('/')).map(|(_, name)| name.to_string());
+    let mut scopes: HashMap<String, usize> = HashMap::new();
+    for i in items.iter() {
+        if let Some((scope, _)) = i.title.split_once('/').filter(|t| t.0.starts_with('@')) {
+            *scopes.entry(scope.to_string()).or_default() += 1;
+        }
+    }
+    // Only the one most of them have: the others are told apart by theirs.
+    let Some(own) = scopes.into_iter().max_by(|a, b| (a.1, &b.0).cmp(&(b.1, &a.0))).map(|s| s.0) else { return };
+    let taken: HashSet<String> = items.iter().filter(|i| matches!(i.kind, Kind::Package(_)) && !i.title.starts_with('@')).map(|i| i.title.clone()).collect();
+    for i in items.iter_mut().filter(|i| i.title.starts_with(&format!("{own}/"))) {
+        if let Some(name) = bare(&i.title).filter(|n| !taken.contains(n)) {
+            i.title = name;
+        }
+    }
 }
 
 impl Scene {
-    pub fn new(atlas: Arc<Atlas>, saved: &Saved) -> Scene {
+    pub fn new(atlas: Arc<Atlas>) -> Scene {
         let mut items: Vec<Item> = atlas
             .nodes
             .iter()
             .map(|n| {
-                let kind = match n.kind {
-                    NodeKind::Root => Kind::Root,
-                    NodeKind::Package(k) => Kind::Package(k),
-                    NodeKind::Dir => Kind::Dir,
-                    NodeKind::File => Kind::File,
-                };
-                let subtitle = match n.kind {
-                    NodeKind::File => plural(n.loc, "line", "lines"),
-                    NodeKind::Package(k) => {
-                        format!("{} \u{b7} {} \u{b7} {}", k.label(), plural(n.files as u64, "file", "files"), plural(n.loc, "line", "lines"))
-                    }
-                    _ => format!("{} \u{b7} {}", plural(n.files as u64, "file", "files"), plural(n.loc, "line", "lines")),
-                };
+                let leaf = n.kind == NodeKind::File;
                 Item {
                     key: n.path.clone(),
-                    kind,
+                    kind: match n.kind {
+                        NodeKind::Root => Kind::Root,
+                        NodeKind::Package(k) => Kind::Package(k),
+                        NodeKind::Dir => Kind::Dir,
+                        NodeKind::File => Kind::File,
+                    },
                     parent: n.parent.map(|p| p as usize),
                     children: n.children.iter().map(|c| *c as usize).collect(),
-                    shown: Vec::new(),
-                    more: None,
-                    hidden: false,
                     title: n.name.clone(),
-                    subtitle,
-                    tag: "",
                     loc: n.loc,
-                    lang: n.lang,
-                    tests: n.tests,
+                    code: if leaf && !n.tests { n.loc } else { 0 },
+                    files: n.files,
+                    test_files: (leaf && n.tests) as u32,
                     file: n.file,
                     line: 0,
                     sym: None,
-                    loaded: n.kind != NodeKind::File,
+                    loaded: !leaf,
                     has_symbols: n.symbols > 0,
-                    expand: Tween::fixed(if n.kind == NodeKind::Root { 1.0 } else { 0.0 }),
-                    rows: Vec::new(),
-                    arranged: false,
                 }
             })
             .collect();
-        for i in 0..items.len() {
-            Self::limit_children(&mut items, i);
+        // Parents come before their children, so summed from the end each is
+        // complete by the time it is added to its own parent.
+        for i in (1..items.len()).rev() {
+            let Some(p) = items[i].parent else { continue };
+            let (code, tests) = (items[i].code, items[i].test_files);
+            items[p].code += code;
+            items[p].test_files += tests;
         }
-        let mut scene = Scene {
-            geo: Vec::new(),
-            items,
-            links: Vec::new(),
-            atlas,
-            file_syms: HashMap::new(),
-            saved_rows: saved.rows.clone(),
-            want_open: saved.open.iter().cloned().collect(),
-            dirty: false,
-        };
-        scene.arrange(0);
-        if saved.open.is_empty() && saved.rows.is_empty() {
-            scene.open_the_obvious();
-        }
-        // Open what was open, outermost first so each box is arranged before
-        // the boxes inside it.
-        let mut open: Vec<usize> =
-            (1..scene.items.len()).filter(|&i| scene.items[i].loaded && scene.want_open.contains(&scene.items[i].key)).collect();
-        open.sort_by_key(|&i| scene.items[i].key.len());
-        for i in open {
-            if scene.openable(i) {
-                scene.arrange(i);
-                scene.items[i].expand = Tween::fixed(1.0);
-            }
-        }
-        scene.refresh_links();
-        scene.dirty = false;
-        scene
+        shorten(&mut items);
+        Scene { items, atlas, file_syms: HashMap::new(), entered: HashSet::new() }
     }
 
-    /// The first time a repository is seen: when one directory holds most of
-    /// the code, the map starts with it open, so the first screen shows the
-    /// parts of the program and not one box that says `src`.
-    fn open_the_obvious(&mut self) {
-        let mut at = 0;
-        for _ in 0..3 {
-            let code = |i: &Item| if i.tests { 0 } else { i.loc };
-            let total: u64 = self.items[at].children.iter().map(|&c| code(&self.items[c])).sum();
-            let main = self.items[at].children.iter().copied().find(|&c| {
-                let child = &self.items[c];
-                matches!(child.kind, Kind::Dir | Kind::Package(_)) && child.children.len() > 1 && code(child) * 10 >= total * 6
-            });
-            let Some(main) = main else { break };
-            self.want_open.insert(self.items[main].key.clone());
-            at = main;
-        }
+    /// Takes the files in which a program starts or a route is answered.
+    pub fn set_entered<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        self.entered = paths.filter_map(|p| self.atlas.find(p)).map(|n| n as usize).collect();
     }
 
-    /// Splits a long list of children into the ones shown and a card for the rest.
-    fn limit_children(items: &mut Vec<Item>, i: usize) {
-        let count = items[i].children.len();
-        if count <= LIMIT {
-            items[i].shown = items[i].children.clone();
-            return;
-        }
-        let keep = LIMIT - 1;
-        let more = items.len();
-        let rest = count - keep;
-        items.push(Item {
-            key: format!("{}#more", items[i].key),
-            kind: Kind::More,
-            parent: Some(i),
-            children: Vec::new(),
-            shown: Vec::new(),
-            more: None,
-            hidden: false,
-            title: format!("+ {} more", compact(rest as u64)),
-            subtitle: String::new(),
-            tag: "",
-            loc: 0,
-            lang: items[i].lang,
-            tests: false,
-            file: None,
-            line: 0,
-            sym: None,
-            loaded: true,
-            has_symbols: false,
-            expand: Tween::fixed(0.0),
-            rows: Vec::new(),
-            arranged: false,
-        });
-        let mut shown: Vec<usize> = items[i].children[..keep].to_vec();
-        for at in keep..count {
-            let c = items[i].children[at];
-            items[c].hidden = true;
-        }
-        shown.push(more);
-        items[i].shown = shown;
-        items[i].more = Some(more);
-    }
-
-    pub fn is_open(&self, i: usize) -> bool {
-        self.items[i].expand.target() > 0.5
-    }
-
-    /// Whether clicking the item does something: it has children to show.
+    /// Whether there is anything to see inside it.
     pub fn openable(&self, i: usize) -> bool {
         let item = &self.items[i];
-        match item.kind {
-            Kind::Root => false,
-            Kind::More => true,
-            Kind::File if !item.loaded => item.has_symbols,
-            _ => !item.children.is_empty(),
-        }
+        if item.kind == Kind::File && !item.loaded { item.has_symbols } else { !item.children.is_empty() }
     }
 
-    /// The file to read before this item can open, if it has not been read.
+    /// The file to read before this item can be looked into, if it has not been read.
     pub fn needs_file(&self, i: usize) -> Option<i64> {
         let item = &self.items[i];
         (item.kind == Kind::File && !item.loaded).then_some(item.file).flatten()
-    }
-
-    /// Open files the saved state had open, whose symbols are still to be read.
-    pub fn wanted_files(&self) -> Vec<(usize, i64)> {
-        (0..self.items.len())
-            .filter(|&i| self.want_open.contains(&self.items[i].key))
-            .filter_map(|i| Some((i, self.needs_file(i)?)))
-            .filter(|&(i, _)| self.on_screen(i))
-            .collect()
-    }
-
-    /// Every box above the item is open.
-    fn on_screen(&self, i: usize) -> bool {
-        let mut cur = self.items[i].parent;
-        while let Some(p) = cur {
-            if !self.is_open(p) {
-                return false;
-            }
-            cur = self.items[p].parent;
-        }
-        true
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
@@ -359,86 +259,31 @@ impl Scene {
         self.atlas.find(path).map(|n| n as usize)
     }
 
-    /// The card that stands for a symbol, if its file's symbols have been read.
+    /// The item for a symbol, if its file's symbols have been read.
     pub fn sym_item(&self, file_item: usize, sym: i64) -> Option<usize> {
         let syms = self.file_syms.get(&file_item)?;
         *syms.item_of.get(usize::try_from(sym - syms.base).ok()?)?
     }
 
-    /// What is on the map in an item's place: the item if every box above it
-    /// is open, otherwise the outermost closed box that holds it. An item its
-    /// box is not showing is stood for by the box's "more" card.
-    pub fn on_map(&self, item: usize) -> usize {
-        let mut chain = vec![item];
-        while let Some(p) = self.items[*chain.last().expect("starts with one")].parent {
-            chain.push(p);
-        }
-        // From just under the root, down while the boxes are open.
-        let mut at = chain.len().saturating_sub(2);
-        loop {
-            let here = chain[at];
-            if self.items[here].hidden {
-                return self.items[here].parent.and_then(|p| self.items[p].more).unwrap_or(here);
+    /// Whether `item` is `above` or inside it.
+    pub fn within(&self, item: usize, above: usize) -> bool {
+        let mut at = Some(item);
+        while let Some(i) = at {
+            if i == above {
+                return true;
             }
-            if at == 0 || !self.is_open(here) {
-                return here;
-            }
-            at -= 1;
+            at = self.items[i].parent;
         }
+        false
     }
 
-    /// Brings an item out from behind its box's "more" card, and whatever
-    /// boxes above it are hidden the same way. True if the map changed.
-    pub fn bring_out(&mut self, item: usize) -> bool {
-        let mut chain = vec![item];
-        while let Some(p) = self.items[*chain.last().expect("starts with one")].parent {
-            chain.push(p);
+    /// The file an item is, or is in.
+    pub fn file_of(&self, item: usize) -> Option<usize> {
+        let mut at = item;
+        while self.items[at].kind != Kind::File {
+            at = self.items[at].parent?;
         }
-        let mut changed = false;
-        for &here in chain.iter().rev() {
-            changed |= self.promote(here);
-            if !self.is_open(here) {
-                break;
-            }
-        }
-        if changed {
-            self.refresh_links();
-            self.dirty = true;
-        }
-        changed
-    }
-
-    fn promote(&mut self, item: usize) -> bool {
-        if !self.items[item].hidden {
-            return false;
-        }
-        let Some(parent) = self.items[item].parent else { return false };
-        let Some(more) = self.items[parent].more else { return false };
-        self.items[item].hidden = false;
-        let p = &mut self.items[parent];
-        let at = p.shown.iter().position(|&c| c == more).unwrap_or(p.shown.len());
-        p.shown.insert(at, item);
-        if p.arranged {
-            match p.rows.iter_mut().find(|row| row.contains(&more)) {
-                Some(row) => {
-                    let at = row.iter().position(|&c| c == more).unwrap_or(row.len());
-                    row.insert(at, item);
-                }
-                None => p.rows.push(vec![item]),
-            }
-        }
-        let rest = p.children.len() + 1 - p.shown.len();
-        if rest == 0 {
-            p.shown.retain(|&c| c != more);
-            for row in &mut p.rows {
-                row.retain(|&c| c != more);
-            }
-            p.rows.retain(|row| !row.is_empty());
-            p.more = None;
-        } else {
-            self.items[more].title = format!("+ {} more", compact(rest as u64));
-        }
-        true
+        Some(at)
     }
 
     /// Adds a file's symbols as its children.
@@ -448,10 +293,9 @@ impl Scene {
         }
         let path = self.items[file_item].key.clone();
         let mut item_of: Vec<Option<usize>> = vec![None; view.syms.len()];
-        // Whether a symbol got a card of its own, or is stood for by what encloses it.
+        // Whether a symbol got an item of its own, or is stood for by what encloses it.
         let mut own = vec![false; view.syms.len()];
         let mut names: HashMap<String, u32> = HashMap::new();
-        let mut created: Vec<usize> = Vec::new();
         for (s, sym) in view.syms.iter().enumerate() {
             use SymKind::*;
             let holds_members = |k: SymKind| k.is_type() || matches!(k, Impl | Module);
@@ -461,9 +305,7 @@ impl Scene {
                 Some(p) => item_of[p].filter(|_| own[p] && holds_members(view.syms[p].kind)),
             };
             let worth = match sym.kind {
-                Const | Variable => {
-                    sym.flags & F_EXPORTED != 0 && sym.parent.is_none_or(|p| view.syms[p].kind == Module)
-                }
+                Const | Variable => sym.flags & F_EXPORTED != 0 && sym.parent.is_none_or(|p| view.syms[p].kind == Module),
                 _ => true,
             };
             let Some(parent) = parent_item.filter(|_| worth) else {
@@ -486,323 +328,306 @@ impl Scene {
                 kind: Kind::Sym(sym.kind),
                 parent: Some(parent),
                 children: Vec::new(),
-                shown: Vec::new(),
-                more: None,
-                hidden: false,
                 title: sym.name.clone(),
-                subtitle: String::new(),
-                tag: sym.kind.label(),
                 loc: lines,
-                lang: self.items[file_item].lang,
-                tests: self.items[file_item].tests,
+                code: lines,
+                files: 0,
+                test_files: 0,
                 file: self.items[file_item].file,
                 line: sym.line,
                 sym: Some(sym.id),
                 loaded: true,
                 has_symbols: false,
-                expand: Tween::fixed(0.0),
-                rows: Vec::new(),
-                arranged: false,
             });
             self.items[parent].children.push(item);
             item_of[s] = Some(item);
-            created.push(item);
         }
         self.items[file_item].loaded = true;
-        let mut owners: Vec<usize> = created.iter().filter_map(|&c| self.items[c].parent).collect();
-        owners.sort_unstable();
-        owners.dedup();
-        for owner in owners {
-            Self::limit_children(&mut self.items, owner);
-        }
-        let links = view.links.iter().map(|l| (l.from, l.to, l.count, l.prov >= Prov::Heuristic as u8)).collect();
+        let links = view.links.iter().filter(|l| l.prov < Prov::Heuristic as u8).map(|l| (l.from, l.to, l.count)).collect();
         let base = view.syms.first().map(|s| s.id).unwrap_or(0);
         self.file_syms.insert(file_item, FileSyms { base, item_of, links });
-        // Types the saved state had open.
-        for &c in &created {
-            if self.want_open.contains(&self.items[c].key) && self.openable(c) {
-                self.arrange(c);
-                self.items[c].expand = Tween::fixed(1.0);
-            }
+    }
+
+    // ---- what a view of one part shows ---------------------------------------------
+
+    /// How large an item is drawn when looking into `focus`: by its lines
+    /// that are not test code, unless test code is what is looked into.
+    fn size(&self, i: usize, focus: usize) -> u64 {
+        let item = &self.items[i];
+        if self.items[focus].code == 0 { item.loc } else { item.code }
+    }
+
+    /// The packages there are under an item, outermost only, with the
+    /// directories that hold none; loose files stay as they are.
+    fn packages(&self, i: usize, out: &mut Vec<usize>) {
+        for &c in &self.items[i].children {
+            if self.items[c].kind == Kind::Dir && self.holds_package(c) { self.packages(c, out) } else { out.push(c) }
         }
     }
 
-    /// Dependencies between the shown children of one box, as positions in `shown`.
-    fn links_among(&self, i: usize) -> Vec<(usize, usize, u64)> {
-        let shown = &self.items[i].shown;
-        let place: HashMap<usize, usize> = shown.iter().enumerate().map(|(p, &c)| (c, p)).collect();
-        let more = self.items[i].more.and_then(|m| place.get(&m).copied());
-        let mut out = Vec::new();
-        if i < self.atlas.nodes.len() && self.items[i].kind != Kind::File {
-            for l in self.atlas.links_inside(i as u32) {
-                let at = |n: u32| place.get(&(n as usize)).copied().or(more);
-                if let (Some(a), Some(b)) = (at(l.from), at(l.to))
-                    && l.weight > 0
-                {
-                    out.push((a, b, l.weight));
+    fn holds_package(&self, i: usize) -> bool {
+        self.items[i].children.iter().any(|&c| matches!(self.items[c].kind, Kind::Package(_)) || (self.items[c].kind == Kind::Dir && self.holds_package(c)))
+    }
+
+    /// What an item divides into, largest first, stepping through any one
+    /// part that holds most of it.
+    fn parts(&self, i: usize, focus: usize) -> Vec<usize> {
+        let mut parts = Vec::new();
+        if self.items[i].kind == Kind::Root { self.packages(i, &mut parts) } else { parts.clone_from(&self.items[i].children) }
+        for _ in 0..4 {
+            let total: u64 = parts.iter().map(|&p| self.size(p, focus)).sum();
+            let main = parts.iter().position(|&p| {
+                matches!(self.items[p].kind, Kind::Dir | Kind::Package(_)) && self.items[p].children.len() > 1 && self.size(p, focus) as f64 >= total as f64 * MOST
+            });
+            let Some(main) = main else { break };
+            let main = parts.swap_remove(main);
+            parts.extend(&self.items[main].children);
+        }
+        parts.retain(|&p| self.size(p, focus) > 0);
+        parts.sort_by_key(|&p| (std::cmp::Reverse(self.size(p, focus)), self.items[p].key.clone()));
+        parts
+    }
+
+    /// A name for each of these that tells it from the others: with the
+    /// directory it is in where two are called the same.
+    fn names(&self, of: &[usize]) -> Vec<String> {
+        let mut times: HashMap<&str, usize> = HashMap::new();
+        for &i in of {
+            *times.entry(self.items[i].title.as_str()).or_default() += 1;
+        }
+        of.iter()
+            .map(|&i| {
+                let item = &self.items[i];
+                // What a type can do is not the type.
+                if item.kind == Kind::Sym(SymKind::Impl) {
+                    return format!("impl {}", item.title);
                 }
-            }
-            return out;
-        }
-        // A file or a type: references between the symbols inside it.
-        let mut file = i;
-        while self.items[file].kind != Kind::File {
-            let Some(p) = self.items[file].parent else { return out };
-            file = p;
-        }
-        let Some(syms) = self.file_syms.get(&file) else { return out };
-        let child_of = |mut item: usize| -> Option<usize> {
-            loop {
-                let parent = self.items[item].parent?;
-                if parent == i {
-                    return place.get(&item).copied().or(more);
+                if matches!(item.kind, Kind::Sym(_)) && item.parent.is_some_and(|p| self.items[p].kind == Kind::File) {
+                    return item.title.clone();
                 }
-                item = parent;
-            }
-        };
-        for &(from, to, count, guess) in &syms.links {
-            let (Some(a), Some(b)) = (syms.item_of[from].and_then(child_of), syms.item_of[to].and_then(child_of)) else { continue };
-            if a != b && !guess {
-                out.push((a, b, count as u64));
-            }
-        }
-        out
+                match item.parent.filter(|&p| times[item.title.as_str()] > 1 && p != 0) {
+                    Some(p) => format!("{}/{}", self.items[p].title, item.title),
+                    None => item.title.clone(),
+                }
+            })
+            .collect()
     }
 
-    /// Decides where a box's shown children go: where they were last time if
-    /// that is known, otherwise by what depends on what.
-    fn arrange(&mut self, i: usize) {
-        if self.items[i].arranged {
-            return;
+    fn block(&self, i: usize, name: String, focus: usize) -> Block {
+        let mut parts = self.parts(i, focus);
+        let count = parts.len();
+        parts.truncate(PARTS);
+        let names = self.names(&parts);
+        let kids = parts.iter().zip(names).map(|(&p, name)| Kid { item: p, name, size: self.size(p, focus) }).collect();
+        Block { part: Part::of(i), name, size: self.size(i, focus), kids, count, holds: Vec::new() }
+    }
+
+    /// What the map shows when looking into a part of the code.
+    pub fn view(&self, focus: Part) -> View {
+        let of = focus.item;
+        let mut parts = self.parts(of, of);
+        let total: u64 = parts.iter().map(|&p| self.size(p, of)).sum();
+        let small = |p: &usize| (self.size(*p, of) as f64) < total as f64 * SMALL;
+        let mut keep = parts.iter().take_while(|p| !small(p)).count().min(BLOCKS);
+        if parts.len() - keep < 3 {
+            keep = parts.len();
         }
-        let shown = self.items[i].shown.clone();
-        let positions = match self.saved_rows.get(&self.items[i].key) {
-            Some(saved) => {
-                let place: HashMap<&str, usize> = shown.iter().enumerate().map(|(p, &c)| (self.items[c].key.as_str(), p)).collect();
-                let rows: Vec<Vec<usize>> =
-                    saved.iter().map(|row| row.iter().filter_map(|key| place.get(key.as_str()).copied()).collect()).collect();
-                layout::restore(&rows, shown.len())
+        let mut rest = parts.split_off(keep);
+        if focus.rest {
+            // Looking into the small things: they are what there is.
+            parts = std::mem::take(&mut rest);
+            parts.truncate(LISTED);
+        }
+        let names = self.names(&parts);
+        let blocks: Vec<Block> = parts.iter().zip(names).map(|(&p, name)| self.block(p, name, of)).collect();
+        let small = (!rest.is_empty()).then(|| {
+            let what = if rest.iter().all(|&p| matches!(self.items[p].kind, Kind::Package(_))) {
+                "smaller packages"
+            } else if self.items[of].kind == Kind::File {
+                "smaller ones"
+            } else {
+                "smaller parts"
+            };
+            Block {
+                part: Part::rest(of),
+                name: format!("{} {what}", rest.len()),
+                size: rest.iter().map(|&p| self.size(p, of)).sum(),
+                kids: rest.iter().zip(self.names(&rest)).map(|(&p, name)| Kid { item: p, name, size: self.size(p, of) }).collect(),
+                count: rest.len(),
+                holds: rest,
             }
-            None => {
-                let last: Vec<bool> = shown.iter().map(|&c| self.items[c].tests || self.items[c].kind == Kind::More).collect();
-                layout::arrange(shown.len(), &self.links_among(i), &last)
-            }
-        };
-        self.items[i].rows = positions.iter().map(|row| row.iter().map(|&p| shown[p]).collect()).collect();
-        self.items[i].arranged = true;
-        self.dirty = true;
+        });
+        let tests = if self.items[of].code == 0 { 0 } else { self.items[of].test_files };
+        let packages = blocks.iter().filter(|b| matches!(self.items[b.part.item].kind, Kind::Package(_))).count();
+        if of != 0 || focus.rest || packages < 3 {
+            let blocks = blocks.into_iter().chain(small).collect();
+            return View { bands: vec![Band { name: "", blocks }], tests };
+        }
+        View { bands: self.bands(blocks, small), tests }
     }
 
-    /// Opens or closes an item. A file must have been given its symbols first.
-    pub fn set_open(&mut self, i: usize, open: bool, now: Instant, dur: Duration) {
-        if !self.openable(i) || self.is_open(i) == open || self.items[i].kind == Kind::More {
-            return;
+    /// Sorts packages into those nothing else uses, those more use than they
+    /// use themselves, and the rest between.
+    fn bands(&self, blocks: Vec<Block>, small: Option<Block>) -> Vec<Band> {
+        let mut rep: Vec<u32> = (0..self.atlas.nodes.len() as u32).collect();
+        for b in &blocks {
+            self.stand_for(b.part.item, b.part.item, &mut rep);
         }
-        if open {
-            self.arrange(i);
-            self.want_open.insert(self.items[i].key.clone());
-        } else {
-            self.want_open.remove(&self.items[i].key);
-        }
-        self.items[i].expand.retarget(if open { 1.0 } else { 0.0 }, dur, now);
-        self.refresh_links();
-        self.dirty = true;
-    }
-
-    /// Opens an item with no animation: for putting back what was open.
-    pub fn open_now(&mut self, i: usize) {
-        if self.openable(i) && self.items[i].loaded && self.items[i].kind != Kind::More {
-            self.arrange(i);
-            self.items[i].expand = Tween::fixed(1.0);
-        }
-    }
-
-    /// The largest line count among each box's children, for drawing how big
-    /// a child is beside its siblings.
-    pub fn sibling_max(&self, i: usize) -> u64 {
-        let Some(parent) = self.items[i].parent else { return 1 };
-        self.items[parent].children.iter().map(|&c| self.items[c].loc).max().unwrap_or(1).max(1)
-    }
-
-    /// Shows every child of the box a "more" card belongs to.
-    pub fn reveal(&mut self, more: usize) {
-        let Some(parent) = self.items[more].parent else { return };
-        if self.items[parent].more != Some(more) {
-            return;
-        }
-        let children = self.items[parent].children.clone();
-        for &c in &children {
-            self.items[c].hidden = false;
-        }
-        let place: HashMap<usize, usize> = children.iter().enumerate().map(|(p, &c)| (c, p)).collect();
-        let rows: Vec<Vec<usize>> =
-            self.items[parent].rows.iter().map(|row| row.iter().filter_map(|c| place.get(c).copied()).collect()).collect();
-        let positions = layout::restore(&rows, children.len());
-        let item = &mut self.items[parent];
-        item.rows = positions.iter().map(|row| row.iter().map(|&p| children[p]).collect()).collect();
-        item.shown = children;
-        item.more = None;
-        self.refresh_links();
-        self.dirty = true;
-    }
-
-    /// Works out the dependencies between the items now on screen.
-    pub fn refresh_links(&mut self) {
-        let tree = self.atlas.nodes.len();
-        let shown = self.atlas.shown(|n| self.is_open(n as usize));
-        // A child its box is not showing is stood for by the box's "more" card.
-        let stand_in = |i: usize| -> usize {
-            match (self.items[i].hidden, self.items[i].parent.and_then(|p| self.items[p].more)) {
-                (true, Some(more)) => more,
-                _ => i,
-            }
-        };
-        let mut sums: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
-        for l in self.atlas.lift(&shown) {
-            let (from, to) = (stand_in(l.from as usize), stand_in(l.to as usize));
-            if from != to {
-                let sum = sums.entry((from, to)).or_default();
-                sum.0 += l.weight;
-                sum.1 += l.guess;
+        let mut users: HashMap<usize, u64> = HashMap::new();
+        let mut used: HashMap<usize, u64> = HashMap::new();
+        for l in self.atlas.lift(&rep) {
+            // Small things that nobody would call part of the design do not count.
+            if blocks.iter().any(|b| b.part.item == l.from as usize) {
+                *users.entry(l.to as usize).or_default() += l.weight;
+                *used.entry(l.from as usize).or_default() += l.weight;
             }
         }
-        // Inside open files: references between the symbols on screen.
-        for (&file, syms) in &self.file_syms {
-            if file >= tree || !self.is_open(file) || shown[file] != file as u32 {
+        let count = |of: &HashMap<usize, u64>, b: &Block| of.get(&b.part.item).copied().unwrap_or(0);
+        let starts = |b: &Block| self.entered.iter().any(|&f| self.within(f, b.part.item));
+        let (mut top, mut middle, mut bottom) = (Vec::new(), Vec::new(), Vec::new());
+        for b in blocks {
+            match (count(&users, &b), count(&used, &b)) {
+                (0, _) => top.push(b),
+                // A type or two borrowed from an app does not make it a library.
+                (by, uses) if by * 8 < uses && starts(&b) => top.push(b),
+                (by, uses) if by > uses * 2 => bottom.push(b),
+                _ => middle.push(b),
+            }
+        }
+        let entered = top.iter().any(starts);
+        if bottom.is_empty() && !middle.is_empty() { middle.extend(small) } else { bottom.extend(small) }
+        [
+            (if entered { "Apps" } else { "Used by nothing else here" }, top),
+            (if entered { "Used by the apps" } else { "Used by those above" }, middle),
+            ("Used by everything", bottom),
+        ]
+        .into_iter()
+        .filter(|b| !b.1.is_empty())
+        .map(|(name, blocks)| Band { name, blocks })
+        .collect()
+    }
+
+    /// Makes `by` stand for `i` and everything inside it.
+    fn stand_for(&self, i: usize, by: usize, rep: &mut [u32]) {
+        if let Some(r) = rep.get_mut(i) {
+            *r = by as u32;
+            for &c in &self.items[i].children {
+                self.stand_for(c, by, rep);
+            }
+        }
+    }
+
+    /// Where on a view an item is: the smallest part drawn that holds it. A
+    /// part with no room of its own is in what is left of its block.
+    pub fn place_in(&self, item: usize, view: &View) -> Option<Part> {
+        for b in view.blocks() {
+            if let Some(&held) = b.holds.iter().find(|&&h| self.within(item, h)) {
+                return Some(if b.kids.iter().any(|k| k.item == held) { Part::of(held) } else { b.part });
+            }
+            if b.part.rest || !self.within(item, b.part.item) {
                 continue;
             }
-            let rep = |item: usize| -> usize {
-                // The outermost closed symbol above it, or itself.
-                let mut chain = vec![item];
-                let mut cur = item;
-                while let Some(p) = self.items[cur].parent.filter(|&p| p != file) {
-                    chain.push(p);
-                    cur = p;
-                }
-                let mut rep = *chain.last().expect("the item itself");
-                for &c in chain.iter().rev().skip(1) {
-                    if !self.is_open(rep) {
-                        break;
-                    }
-                    rep = c;
-                }
-                stand_in(rep)
-            };
-            for &(from, to, count, guess) in &syms.links {
-                let (Some(a), Some(b)) = (syms.item_of[from], syms.item_of[to]) else { continue };
-                let (a, b) = (rep(a), rep(b));
-                if a != b {
-                    let sum = sums.entry((a, b)).or_default();
-                    if guess { sum.1 += count as u64 } else { sum.0 += count as u64 }
-                }
+            return Some(match b.kids.iter().find(|k| self.within(item, k.item)) {
+                Some(k) => Part::of(k.item),
+                None if item == b.part.item => b.part,
+                None => Part::rest(b.part.item),
+            });
+        }
+        None
+    }
+
+    /// The outermost block of the whole map an item is in, and its name.
+    pub fn area_of(&self, item: usize, map: &View) -> Option<(Part, String)> {
+        let part = self.place_in(item, map)?;
+        let block = map.block_of(part)?;
+        if !block.part.rest {
+            return Some((block.part, block.name.clone()));
+        }
+        // One of the smaller ones: named for itself.
+        let held = block.holds.iter().copied().find(|&h| self.within(item, h))?;
+        Some((Part::of(held), self.items[held].title.clone()))
+    }
+
+    /// What a picked part uses and what uses it. `map` is the view of the
+    /// whole repository, which what is not on the current view is named by.
+    pub fn near(&self, picked: Part, view: &View, map: &View) -> Near {
+        let mut near = Near::default();
+        if matches!(self.items[picked.item].kind, Kind::Sym(_)) {
+            self.near_symbols(picked.item, view, &mut near);
+            return near;
+        }
+        // Everything stands for the part drawn for it, or failing that for its
+        // block on the whole map.
+        let nodes = self.atlas.nodes.len();
+        let mut rep: Vec<u32> = (0..nodes as u32).collect();
+        for b in map.blocks().filter(|b| !b.part.rest) {
+            self.stand_for(b.part.item, b.part.item, &mut rep);
+        }
+        for b in map.blocks() {
+            b.holds.iter().for_each(|&h| self.stand_for(h, h, &mut rep));
+        }
+        for b in view.blocks() {
+            b.holds.iter().chain((!b.part.rest).then_some(&b.part.item)).for_each(|&h| self.stand_for(h, h, &mut rep));
+        }
+        let home = view.block_of(picked).map(|b| b.part);
+        let inside = home.is_some_and(|h| h != picked);
+        if let Some(b) = home.and_then(|h| view.block(h)).filter(|_| inside) {
+            b.kids.iter().for_each(|k| self.stand_for(k.item, k.item, &mut rep));
+        }
+        let me = match view.block(picked) {
+            Some(b) if b.part.rest => {
+                let of = b.holds.clone();
+                of.iter().for_each(|&h| self.stand_for(h, nodes.min(of[0]), &mut rep));
+                of.first().copied().unwrap_or(0)
+            }
+            _ => picked.item,
+        };
+        let links = self.atlas.lift(&rep);
+        // Most of what one thing uses is a handful of others; what follows
+        // from a use or two is not worth lighting half the map for.
+        let most = |of: &mut dyn Iterator<Item = u64>| of.max().unwrap_or(0) / 200;
+        let (floor_out, floor_in) =
+            (most(&mut links.iter().filter(|l| l.from as usize == me).map(|l| l.weight)), most(&mut links.iter().filter(|l| l.to as usize == me).map(|l| l.weight)));
+        for l in links {
+            let (out, other) = if l.from as usize == me { (true, l.to as usize) } else if l.to as usize == me { (false, l.from as usize) } else { continue };
+            if l.weight <= if out { floor_out } else { floor_in } || other == 0 {
+                continue;
+            }
+            let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
+            // Test code is not on the map.
+            if self.items[other].code > 0 || self.items[me].code == 0 {
+                named.push(self.items[other].title.clone());
+            }
+            if let Some(part) = self.place_in(other, view) {
+                let block = view.block_of(part).map(|b| b.part);
+                let part = if block == home && inside { part } else { block.unwrap_or(part) };
+                *parts.entry(part).or_default() += l.weight;
             }
         }
-        let mut links: Vec<Link> =
-            sums.into_iter().map(|((from, to), (weight, guess))| Link { from, to, weight, guess, strong: false }).collect();
-        links.sort_unstable_by_key(|l| (std::cmp::Reverse(l.weight), std::cmp::Reverse(l.guess), l.from, l.to));
-        // At rest: each item's two strongest uses, and no more than a screen can hold calmly.
-        let mut per_source: HashMap<usize, u8> = HashMap::new();
-        let mut strong = 0;
-        for l in &mut links {
-            let n = per_source.entry(l.from).or_default();
-            if l.weight > 0 && *n < 2 && strong < 140 {
-                *n += 1;
-                strong += 1;
-                l.strong = true;
+        near
+    }
+
+    fn near_symbols(&self, picked: usize, view: &View, near: &mut Near) {
+        let Some(syms) = self.file_of(picked).and_then(|f| self.file_syms.get(&f)) else { return };
+        let mut sums: HashMap<(bool, usize), u64> = HashMap::new();
+        for &(from, to, count) in &syms.links {
+            let (Some(from), Some(to)) = (syms.item_of[from], syms.item_of[to]) else { continue };
+            let (a, b) = (self.within(from, picked), self.within(to, picked));
+            match (a, b) {
+                (true, false) => *sums.entry((true, to)).or_default() += count as u64,
+                (false, true) => *sums.entry((false, from)).or_default() += count as u64,
+                _ => {}
             }
         }
-        self.links = links;
-    }
-
-    fn open_amount(&self, i: usize, when: When) -> f32 {
-        match when {
-            When::At(now) => self.items[i].expand.value(now),
-            When::Settled => self.items[i].expand.target(),
-        }
-    }
-
-    pub fn animating(&self, now: Instant) -> bool {
-        self.items.iter().any(|i| i.expand.active(now))
-    }
-
-    fn measure(&mut self, i: usize, when: When) -> (f32, f32) {
-        let kind = self.items[i].kind;
-        let c = card(kind);
-        let t = self.open_amount(i, when);
-        if t <= 0.0 || self.items[i].rows.is_empty() {
-            self.geo[i] = Geo { size: (c.w, c.h), open_size: (c.w, c.h), offset: self.geo[i].offset, t: 0.0 };
-            return (c.w, c.h);
-        }
-        let (pad, (gap, gap_y), header) = if kind == Kind::Root { (0.0, ROOT_GAP, 0.0) } else { (PAD, GAP, c.h) };
-        let rows = std::mem::take(&mut self.items[i].rows);
-        let (mut y, mut widest) = (header, 0.0f32);
-        for row in &rows {
-            let (mut x, mut tallest) = (pad, 0.0f32);
-            for &child in row {
-                let (w, h) = self.measure(child, when);
-                self.geo[child].offset = (x, y);
-                x += w + gap;
-                tallest = tallest.max(h);
-            }
-            widest = widest.max(x - gap + pad);
-            y += tallest + gap_y;
-        }
-        self.items[i].rows = rows;
-        let open_size = (widest.max(c.w), y - gap_y + pad);
-        let size = (lerp(c.w, open_size.0, t), lerp(c.h, open_size.1, t));
-        self.geo[i] = Geo { size, open_size, offset: self.geo[i].offset, t };
-        size
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn position(&self, i: usize, x: f32, y: f32, scale: f32, alpha: f32, depth: u8, out: &mut Vec<Placed>) {
-        let g = self.geo[i];
-        out.push(Placed { item: i, rect: Rect { x, y, w: g.size.0 * scale, h: g.size.1 * scale }, scale, alpha, open: g.t, depth });
-        if g.t <= 0.0 {
-            return;
-        }
-        // While the box opens, its children grow out of where they will end
-        // up, scaled to the box as it is now.
-        let (sx, sy) = (g.size.0 / g.open_size.0, g.size.1 / g.open_size.1);
-        let k = lerp(0.4, 1.0, g.t);
-        let child_alpha = alpha * ((g.t - 0.25) / 0.75).clamp(0.0, 1.0);
-        for row in &self.items[i].rows {
-            for &child in row {
-                let cg = self.geo[child];
-                let (cx, cy) = ((cg.offset.0 + cg.size.0 / 2.0) * sx, (cg.offset.1 + cg.size.1 / 2.0) * sy);
-                let (w, h) = (cg.size.0 * k, cg.size.1 * k);
-                self.position(child, x + (cx - w / 2.0) * scale, y + (cy - h / 2.0) * scale, scale * k, child_alpha, depth + 1, out);
+        let mut sums: Vec<((bool, usize), u64)> = sums.into_iter().filter(|s| !self.within(picked, s.0.1)).collect();
+        sums.sort_by_key(|s| (std::cmp::Reverse(s.1), s.0));
+        for ((out, other), times) in sums {
+            let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
+            named.push(self.items[other].title.clone());
+            if let Some(part) = self.place_in(other, view) {
+                *parts.entry(part).or_default() += times;
             }
         }
-    }
-
-    /// Where everything on the map is, parents before their children. The
-    /// root comes first and is not itself drawn.
-    pub fn place(&mut self, when: When) -> Vec<Placed> {
-        self.geo.resize(self.items.len(), Geo::default());
-        self.measure(0, when);
-        let mut out = Vec::new();
-        self.position(0, 0.0, 0.0, 1.0, 1.0, 0, &mut out);
-        out
-    }
-
-    /// What to write down so the map opens next time as it is now.
-    pub fn export(&self) -> (Vec<String>, HashMap<String, Vec<Vec<String>>>) {
-        // Forget what was open in files and directories that are gone.
-        let known: HashSet<&str> = self.items.iter().map(|i| i.key.as_str()).collect();
-        let mut open: Vec<String> = self
-            .want_open
-            .iter()
-            .filter(|key| known.contains(key.split('#').next().unwrap_or(key)))
-            .cloned()
-            .collect();
-        open.sort();
-        let mut rows = self.saved_rows.clone();
-        for item in self.items.iter().filter(|i| i.arranged) {
-            let named = item.rows.iter().map(|row| row.iter().map(|&c| self.items[c].key.clone()).collect()).collect();
-            rows.insert(item.key.clone(), named);
-        }
-        (open, rows)
     }
 }
 
@@ -813,61 +638,117 @@ mod tests {
 
     use super::*;
 
-    /// A scene of one folder of seventy files, which is more than a box shows
-    /// at once, and the index it was read from.
-    fn crowded(name: &str) -> (Scene, Store, std::path::PathBuf) {
+    /// A repository written out for a test and read back as a map.
+    fn made(name: &str, files: &[(&str, String)]) -> (Scene, Store, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("recon-app-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("lib")).unwrap();
-        for n in 0..70 {
-            // Bigger files are listed first, so `f00.py` is the last of them.
-            let body = format!("def work_{n}():\n    pass\n{}", "# more\n".repeat(n));
-            std::fs::write(root.join(format!("lib/f{n:02}.py")), body).unwrap();
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
-        std::fs::write(root.join("main.py"), "from lib.f00 import work_0\n\nwork_0()\n").unwrap();
         let db = root.join("index.db");
         index::index(&root, &db, &IndexOptions { threads: 1, ..Default::default() }).unwrap();
         let store = Store::open(&db).unwrap();
         let atlas = Arc::new(Atlas::load(&store).unwrap());
-        (Scene::new(atlas, &Saved::default()), store, root)
+        (Scene::new(atlas), store, root)
+    }
+
+    fn lines(n: usize) -> String {
+        "x = 1\n".repeat(n)
+    }
+
+    fn named(view: &View) -> Vec<&str> {
+        view.blocks().map(|b| b.name.as_str()).collect()
     }
 
     #[test]
-    fn what_a_box_hides_is_stood_for_and_can_be_brought_out() {
-        let (mut scene, store, root) = crowded("hidden");
-        let file = scene.file_item("lib/f00.py").expect("the file is on the map");
-        let dir = scene.items[file].parent.unwrap();
-        assert!(scene.items[file].hidden, "seventy files do not fit in one box");
-        let now = Instant::now();
-        if dir != 0 {
-            scene.set_open(dir, false, now, Duration::ZERO);
-            assert_eq!(scene.on_map(file), dir, "inside a closed box, the box stands for it");
-            scene.set_open(dir, true, now, Duration::ZERO);
-        }
-        let more = scene.items[dir].more.expect("a card for the rest");
-        assert_eq!(scene.on_map(file), more);
-        assert_eq!(scene.items[more].title, "+ 11 more");
-
-        assert!(scene.bring_out(file));
-        assert!(!scene.bring_out(file), "nothing to do the second time");
-        assert_eq!(scene.on_map(file), file);
-        assert_eq!(scene.items[more].title, "+ 10 more");
-        assert_eq!(scene.items[dir].shown.iter().filter(|&&c| c == file).count(), 1);
-        // The card for the rest stays last.
-        assert_eq!(scene.items[dir].shown.last(), Some(&more));
-
-        // A function is stood for by its file until the file is open.
-        let id = scene.items[file].file.unwrap();
-        let view = recon_core::atlas::file_view(&store, id).unwrap();
-        let work = view.syms.iter().find(|s| s.name == "work_0").unwrap().id;
-        assert_eq!(scene.sym_item(file, work), None, "the file has not been read yet");
-        scene.set_file(file, &view);
-        let card = scene.sym_item(file, work).expect("a card for the function");
-        assert_eq!(scene.items[card].title, "work_0");
-        assert_eq!(scene.on_map(card), file);
-        scene.set_open(file, true, now, Duration::ZERO);
-        assert_eq!(scene.on_map(card), card);
+    fn one_large_folder_is_stepped_through_and_tests_take_no_room() {
+        let (scene, store, root) = made(
+            "step",
+            &[
+                ("src/api/a.py", lines(300)),
+                ("src/api/b.py", lines(100)),
+                ("src/core/a.py", lines(200)),
+                ("src/core/model/m.py", lines(90)),
+                ("tools/run.py", lines(60)),
+                ("tests/test_all.py", lines(5000)),
+            ],
+        );
+        let view = scene.view(Part::default());
+        assert_eq!(named(&view), ["api", "core", "run.py"].map(|n| if n == "run.py" { "tools" } else { n }));
+        assert_eq!(view.tests, 1);
+        let api = view.blocks().next().unwrap();
+        assert_eq!(api.kids.iter().map(|k| (k.name.as_str(), k.size)).collect::<Vec<_>>(), [("a.py", 301), ("b.py", 101)]);
+        // Looking into the tests, they are what there is.
+        let tests = scene.find("tests").unwrap();
+        assert_eq!(scene.view(Part::of(tests)).blocks().map(|b| b.size).sum::<u64>(), 5001);
+        // Where a file is on this view.
+        let m = scene.file_item("src/core/model/m.py").unwrap();
+        assert_eq!(scene.items[scene.place_in(m, &view).unwrap().item].key, "src/core/model");
+        assert_eq!(scene.place_in(scene.file_item("tests/test_all.py").unwrap(), &view), None);
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn small_things_go_in_one_block_that_can_be_looked_into() {
+        let mut files: Vec<(String, String)> = (0..30).map(|n| (format!("d{n:02}/a.py"), lines(2 + n))).collect();
+        files.push(("big/a.py".into(), lines(9000)));
+        files.push(("other/a.py".into(), lines(8000)));
+        let files: Vec<(&str, String)> = files.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+        let (scene, store, root) = made("small", &files);
+        let view = scene.view(Part::default());
+        assert_eq!(named(&view), ["big", "other", "30 smaller parts"]);
+        // Each has a cell of its own in the block they share.
+        let d03 = scene.place_in(scene.file_item("d03/a.py").unwrap(), &view).unwrap();
+        assert_eq!((scene.items[d03.item].key.as_str(), d03.rest), ("d03", false));
+        assert_eq!(view.block_of(d03).map(|b| b.part), Some(Part::rest(0)));
+        let inside = scene.view(Part::rest(0));
+        assert_eq!(inside.blocks().count(), 30);
+        assert!(inside.blocks().all(|b| !b.part.rest));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_picked_part_lights_what_it_uses_and_what_uses_it() {
+        let call = |from: &str| format!("from {from} import thing\n\ndef thing():\n    pass\n\ndef go():\n    thing()\n{}", lines(80));
+        let (mut scene, store, root) = made(
+            "near",
+            &[
+                ("web/__init__.py", String::new()),
+                ("lib/__init__.py", String::new()),
+                ("db/__init__.py", String::new()),
+                ("web/a.py", "from lib.a import thing\n\ndef page():\n    thing()\n".to_string() + &lines(100)),
+                ("lib/a.py", "from db.a import run\n\ndef thing():\n    run()\n\ndef other():\n    thing()\n".to_string() + &lines(100)),
+                ("db/a.py", "def run():\n    pass\n".to_string() + &lines(100)),
+                ("alone/a.py", call("nowhere")),
+            ],
+        );
+        let view = scene.view(Part::default());
+        let lib = Part::of(scene.find("lib").unwrap());
+        let near = scene.near(lib, &view, &view);
+        assert_eq!(near.uses.keys().map(|p| scene.items[p.item].title.as_str()).collect::<Vec<_>>(), ["db"]);
+        assert_eq!(near.used_by_named, ["web"]);
+        // Inside a file, one function lights the others.
+        let file = scene.file_item("lib/a.py").unwrap();
+        let read = recon_core::atlas::file_view(&store, scene.items[file].file.unwrap()).unwrap();
+        assert!(scene.needs_file(file).is_some());
+        scene.set_file(file, &read);
+        assert!(scene.needs_file(file).is_none());
+        let thing = read.syms.iter().find(|s| s.name == "thing").unwrap().id;
+        let thing = scene.sym_item(file, thing).unwrap();
+        let inside = scene.view(Part::of(file));
+        let near = scene.near(Part::of(thing), &inside, &view);
+        assert_eq!((near.uses_named.len(), near.used_by_named), (0, vec!["other".to_string()]));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn numbers_are_said_the_way_the_map_says_them() {
+        assert_eq!([999, 1000, 9949, 9950, 77400, 554_000, 1_200_000].map(compact), ["999", "1.0k", "9.9k", "10k", "77k", "554k", "1.2M"]);
+        assert_eq!([12, 1883, 1_234_567].map(commas), ["12", "1,883", "1,234,567"]);
     }
 }
