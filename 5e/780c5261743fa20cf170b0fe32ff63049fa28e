@@ -1,0 +1,65 @@
+crates/recon-app/src/session.rs
+  s_56f6d0e466a12a::t_a6221acb875597 506
+crates/recon-core/src/store.rs
+  s_56f6d0e466a12a::t_bb7db14ceb4509 23
+crates/recon-app/src/scene.rs
+  s_56f6d0e466a12a::t_8c881b0190c892 9,332-333,342,360-362
+  s_56f6d0e466a12a::t_fbcd70de025dae 363-364
+crates/recon-app/src/treemap.rs
+  s_56f6d0e466a12a::t_8c881b0190c892 30,32-33,190-191,193-205,233,238,249,350-362
+  s_56f6d0e466a12a::t_71681ff2c13db2 31,219-223,343-349
+mvp-plan.md
+  s_56f6d0e466a12a::t_bf32336f2c43bd 882-893
+crates/recon-core/src/lang/python.rs
+  s_56f6d0e466a12a::t_56573f5f797266 617
+  s_56f6d0e466a12a::t_e93e5b0749dfb3 772-796
+  s_56f6d0e466a12a::t_bb7db14ceb4509 611-616,618-685,695-696
+crates/recon-core/tests/tables.rs
+  s_56f6d0e466a12a::t_8c881b0190c892 449-460,462-464,466-467,471
+  s_56f6d0e466a12a::t_335f4a82872803 461,465,468-470
+crates/recon-core/tests/routes.rs
+  s_56f6d0e466a12a::t_bb7db14ceb4509 144
+crates/recon-core/src/index.rs
+  s_56f6d0e466a12a::t_bb7db14ceb4509 809-819,878-883,897-900
+crates/recon-app/src/script.rs
+  s_56f6d0e466a12a::t_8c881b0190c892 482
+crates/recon-app/src/canvas.rs
+  s_56f6d0e466a12a::t_335f4a82872803 1510
+  s_56f6d0e466a12a::t_1c7a730de0a787 1377,1489,1491-1509,2105,2110-2123
+  s_56f6d0e466a12a::t_56573f5f797266 25,1485,1490,1511
+  s_56f6d0e466a12a::t_5f32a18a95fdd0 1512-1513
+crates/recon-app/src/guide.rs
+  s_56f6d0e466a12a::t_ec73939e0d951d 138,945-946,1604-1607,1609
+  s_56f6d0e466a12a::t_1c7a730de0a787 37-38,45-46,59-62,90-92,141-155,157-158,293,445-449,757,895,923,934-938,954-957,981,1006-1033,1035-1045,1049,1054,1056-1067,1075,1077,1084,1086,1090-1091,1096,1098,1193,1197-1200,1220,1248-1256,1258-1259,1263-1265,1561-1563,1603,1608,1610-1611,1614-1621,1659,1661-1663,1814,1885-1901,1903-1905
+  s_56f6d0e466a12a::t_56573f5f797266 156,294,758,767
+  s_56f6d0e466a12a::t_eb1c58d840211a 476-478,2001-2003
+  s_56f6d0e466a12a::t_335f4a82872803 15,159-160,1055
+  s_56f6d0e466a12a::t_307bb2d3771891 1257,1288,1807-1813,1902,2013-2014
+  s_56f6d0e466a12a::t_04bb8371c1ab01 450,1815
+crates/recon-app/src/chat.rs
+  s_56f6d0e466a12a::t_cc826b62ef8501 10
+  s_56f6d0e466a12a::t_a6221acb875597 18,26-28,47-48,85-86,129-144,308,312-313,399-425,599-600,602-609,612,621,634,637-651,688-695,697-707,747,755,758,771,775,790,810,830-838,928-929,937,939-967,1079-1080,1282-1322
+crates/recon-core/src/query.rs
+  s_56f6d0e466a12a::t_bb7db14ceb4509 62-63,65-72,74-82,84-103,105-109
+  s_56f6d0e466a12a::t_335f4a82872803 64,73,83,104
+crates/recon-app/src/view.rs
+  s_56f6d0e466a12a::t_8c881b0190c892 79,200-201,454
+  s_56f6d0e466a12a::t_eb1c58d840211a 203
+  s_56f6d0e466a12a::t_a6221acb875597 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5e780c5261743fa20cf170b0fe32ff63049fa28e",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
