@@ -34,8 +34,8 @@ const GAP: f32 = 10.0;
 const PAD: f32 = 10.0;
 /// What is found is listed at least this wide, and so are a route's paths.
 const FIND_W: f32 = 520.0;
-/// The map drawn small is no taller than this.
-const SMALL_H: f32 = 250.0;
+/// How tall one package is on the map drawn small: a line of small text.
+const BAR: f32 = 21.0;
 /// What is said of a route or a program after its name has this much room,
 /// and is said at all if the page is then no longer than so many windows.
 const SAID_W: f32 = 280.0;
@@ -134,8 +134,8 @@ pub struct Door {
     pub count: String,
 }
 
-/// The whole map drawn small, for a page to show where in the code it is
-/// about: its blocks, and which of them have to do with it.
+/// The whole map drawn small, a bar for each package, for a page to show
+/// where in the code it is about.
 #[derive(Default)]
 pub struct Small {
     pub cells: Vec<SmallCell>,
@@ -302,6 +302,8 @@ pub struct Guide {
     pub changed_open: Option<String>,
     /// Something of what the page is about is on the map.
     marked: bool,
+    /// How many packages the map drawn small has.
+    bars: usize,
     /// What the model said the change comes to.
     pub told: Option<String>,
     asking_told: bool,
@@ -964,9 +966,9 @@ impl Guide {
     }
 
     /// Whether the map, drawn small, has anything on it to show.
-    pub fn set_marked(&mut self, marked: bool) {
-        if self.marked != marked {
-            self.marked = marked;
+    pub fn set_marked(&mut self, marked: bool, bars: usize) {
+        if (self.marked, self.bars) != (marked, bars) {
+            (self.marked, self.bars) = (marked, bars);
             self.page.stale = true;
         }
     }
@@ -1217,7 +1219,7 @@ impl Guide {
     /// Where in the code what the page is about is, on a card of its own.
     fn map_card(&self, files: usize, said: &str, list: &mut List, window: &mut Window) {
         list.begin("In the code", files, window);
-        let h = ((list.width - LEFT - RIGHT) * MINI.1 / MINI.0).min(SMALL_H);
+        let h = self.bars.max(1) as f32 * BAR;
         list.push(h + 8.0, Some(Act::OnMap), Look::Map, "".into(), "".into(), "".into());
         if !said.is_empty() {
             list.text(said, true, window);
@@ -1601,23 +1603,20 @@ impl Guide {
             }
             Look::Map => {
                 let r = Rect { x: x + LEFT, y, w: w - LEFT - RIGHT, h: row.h - 8.0 };
-                // From edge to edge, without the space there is around the map itself.
-                let edge = |of: fn(&Rect) -> f32, pick: fn(f32, f32) -> f32| small.cells.iter().map(|c| of(&c.rect)).reduce(pick).unwrap_or(0.0);
-                let (x0, y0) = (edge(|r| r.x, f32::min), edge(|r| r.y, f32::min));
-                let (kx, ky) = (r.w / (edge(|r| r.x + r.w, f32::max) - x0).max(1.0), r.h / (edge(|r| r.y + r.h, f32::max) - y0).max(1.0));
+                let (kx, ky) = (r.w / MINI.0, r.h / MINI.1);
                 for cell in &small.cells {
-                    let c = Rect { x: r.x + (cell.rect.x - x0) * kx, y: r.y + (cell.rect.y - y0) * ky, w: (cell.rect.w * kx).max(1.0), h: (cell.rect.h * ky).max(1.0) };
+                    let c = Rect { x: r.x + cell.rect.x * kx, y: r.y + cell.rect.y * ky, w: cell.rect.w * kx, h: (cell.rect.h * ky).max(1.0) };
                     round(window, &c, 2.0, col(if cell.on { L4 } else { L2 }, alpha));
                     if cell.writes {
-                        dot(window, c.x + c.w.min(18.0) / 2.0, c.y + c.h.min(18.0) / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
+                        dot(window, c.x + 9.0, c.y + c.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
                     }
-                    let before = if cell.writes { 18.0 } else { 6.0 };
-                    if cell.on && c.h >= 18.0 {
-                        let name = pen.fit(&cell.name, Face::Plain, SMALL, c.w - before - 5.0, window);
-                        // Three letters and an ellipsis say nothing.
-                        if name == cell.name || name.chars().count() >= 6 {
-                            pen.text(&name, Face::Plain, c.x + before, c.y + 1.5, SMALL, text, window, cx);
-                        }
+                    if cell.on && c.h >= 14.0 {
+                        // On its bar if it fits there, or else after it.
+                        let before = if cell.writes { 18.0 } else { 6.0 };
+                        let wide = pen.width(&cell.name, Face::Plain, SMALL, window);
+                        let at = if before + wide + 6.0 <= c.w { before } else { c.w.max(if cell.writes { 14.0 } else { 0.0 }) + 6.0 };
+                        let name = pen.fit(&cell.name, Face::Plain, SMALL, r.w - at, window);
+                        pen.text(&name, Face::Plain, c.x + at, c.y + (c.h - SMALL.line) / 2.0, SMALL, text, window, cx);
                     }
                 }
             }

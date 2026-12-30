@@ -47,11 +47,6 @@ pub fn button(window: &mut Window, r: &Rect, over: bool, alpha: f32) {
     raise(window, r, if over { L4 } else { L3 }, 6.0, alpha);
 }
 
-/// A line round the inside of something.
-pub fn outline(window: &mut Window, r: &Rect, radius: f32, width: f32, color: Hsla) {
-    window.paint_quad(quad(bounds(r), px(radius), transparent_black(), px(width), color, BorderStyle::Solid));
-}
-
 /// The mark on something that goes somewhere, or with `down`, that lists something.
 pub fn chevron(window: &mut Window, x: f32, y: f32, down: bool, color: Hsla) {
     let line = if down { [(x - 3.5, y - 1.75), (x, y + 1.75), (x + 3.5, y - 1.75)] } else { [(x - 1.75, y - 3.5), (x + 1.75, y), (x - 1.75, y + 3.5)] };
@@ -107,6 +102,36 @@ pub fn wire(window: &mut Window, points: &[(f32, f32)], radius: f32, color: Hsla
         from = at;
     }
     if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// A line from one thing on the map to another: level as it leaves and as it
+/// arrives, and in one curve between.
+#[derive(Clone, Copy, Debug)]
+pub struct Curve {
+    pub from: (f32, f32),
+    /// Where it starts to turn, and where it has.
+    pub turns: (f32, f32),
+    pub to: (f32, f32),
+}
+
+/// Draws several as one shape, so that where they run together they are no
+/// darker than one.
+pub fn curves(window: &mut Window, lines: &[Curve], width: f32, color: Hsla) {
+    let mut path = PathBuilder::stroke(px(width));
+    let at = |x: f32, y: f32| point(px(x), px(y));
+    for line in lines {
+        let ((x0, y0), (x1, x2), (x3, y3)) = (line.from, line.turns, line.to);
+        let middle = (x1 + x2) / 2.0;
+        path.move_to(at(x0, y0));
+        path.line_to(at(x1, y0));
+        path.cubic_bezier_to(at(x2, y3), at(middle, y0), at(middle, y3));
+        path.line_to(at(x3, y3));
+    }
+    if !lines.is_empty()
+        && let Ok(path) = path.build()
+    {
         window.paint_path(path, color);
     }
 }

@@ -25,11 +25,6 @@ impl Rect {
     pub fn toward(&self, to: &Rect, t: f32) -> Rect {
         Rect { x: lerp(self.x, to.x, t), y: lerp(self.y, to.y, t), w: lerp(self.w, to.w, t), h: lerp(self.h, to.h, t) }
     }
-    /// Where this lands when `from` is stretched to cover `to`.
-    pub fn carried(&self, from: &Rect, to: &Rect) -> Rect {
-        let (kx, ky) = (to.w / from.w.max(1.0), to.h / from.h.max(1.0));
-        Rect { x: to.x + (self.x - from.x) * kx, y: to.y + (self.y - from.y) * ky, w: self.w * kx, h: self.h * ky }
-    }
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }

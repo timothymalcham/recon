@@ -1,7 +1,7 @@
 //! The window: what it is showing, and what every key, click and event from
 //! the index does to that. `view` draws it and `session` talks to the model.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use recon_core::query::{self, Place, Start};
 use recon_core::resolve::boundary::Boundary;
 use recon_core::store::Store;
 
+use crate::cards::Turn;
 use crate::changed::{Loaded, Ready, Seen, Since};
 use crate::chat::Chat;
 use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
@@ -25,17 +26,17 @@ use crate::geom::{Rect, Tween};
 use crate::guide::{Act, Door, FOUND, FOUND_FUNCTIONS, Guide, MAX_FLOWS, Matches, Tab, endings, sentence, touches};
 use crate::pen::Pen;
 use crate::saved::{self, Saved};
-use crate::scene::{Kind, Near, Part, Scene, View, commas, compact, lines};
+use crate::scene::{Column, Kind, Near, Part, Scene, View, commas, compact, lines};
 use crate::script::{After, Script};
 use crate::settings::Choice;
 use crate::timeline::{Found, Hit as TimeHit, Phase, Step, Timeline};
-use crate::treemap::{Plan, plan};
+use crate::tree::{self, Plan, Wanted};
 use crate::way::Way;
 
 /// How long the map takes to go from one part of the code to another, and
 /// the panel on the right to come out.
 pub const MOTION: Duration = Duration::from_millis(320);
-/// How many of the files on the map have their functions read, to be drawn in them.
+/// How many of the files among the packages have their functions read, to be drawn as boxes.
 const FILES_READ: usize = 24;
 /// The strip above the map that says where the reader is, and the one under
 /// it that says what they are looking at.
@@ -43,33 +44,10 @@ pub const BAR_H: f32 = 52.0;
 pub const FOOT_H: f32 = 42.0;
 /// The panel on the right, which code and the chat share.
 pub const SIDE_W: f32 = 480.0;
-/// The size the whole map is laid out at for the small one beside a path,
-/// which is drawn at a sixth of it.
+/// The size of the whole map drawn small, beside a path.
 pub const MINI: (f32, f32) = (172.0, 118.0);
-pub const MINI_SCALE: f32 = 6.0;
 /// The row over the map of what opens the routes, the tables and what changed.
 pub const DOORS_H: f32 = 50.0;
-
-/// The map on its way from one part of the code to another.
-pub(crate) struct Turn {
-    pub view: View,
-    pub plan: Plan,
-    /// What was written in its cells.
-    pub blurbs: HashMap<Part, crate::about::Blurb>,
-    pub doors: Vec<DoorCard>,
-    pub how: How,
-    pub start: Instant,
-}
-
-#[derive(Clone)]
-pub(crate) enum How {
-    /// The same blocks, each going to where there is room for it now.
-    Slide(HashMap<Part, Rect>),
-    /// Into the part of the old map that was here.
-    Into(Rect),
-    /// Back out to where what was looked into is on the new map.
-    Out(Rect),
-}
 
 /// A door as the map has it: where, once that has been worked out, and how
 /// much there is behind it as far as there is room to say.
@@ -112,8 +90,6 @@ pub enum Hot {
     Find,
     Show(Side),
     Close,
-    /// Look into what is selected.
-    Open,
     Explain,
     /// List the paths from the selected function to the outside.
     Paths,
@@ -148,7 +124,7 @@ enum Press {
     Side,
     Timeline,
     Hot(Hot),
-    /// A block or a part of one, or nothing.
+    /// A row or a box on a card, or nothing.
     Map(Option<Part>),
 }
 
@@ -181,13 +157,24 @@ pub struct MapView {
     pub(crate) whole: Rect,
     pub(crate) now: Instant,
 
-    /// The part of the code the map is looking into, and what it shows of it.
-    pub looking: Part,
-    pub shown: View,
+    /// What is open on the map, from the package down. The last of them is
+    /// what the reader has picked, whether or not there is anything in it.
+    pub(crate) path: Vec<usize>,
+    /// The last of those with something in it, which has the last card. The
+    /// whole repository if nothing is open.
+    pub looking: usize,
+    /// What is listed on each card, and where it all goes.
+    pub(crate) columns: Vec<Column>,
     pub plan: Plan,
-    /// What the whole repository divides into, whatever is looked into.
+    /// The cards that list everything, however long that is, and how far
+    /// down each the reader is.
+    full: HashSet<usize>,
+    scrolls: HashMap<usize, f32>,
+    /// What was picked last has yet to be brought into view.
+    follow: bool,
+    /// What the whole repository divides into, whatever is open.
     pub map: View,
-    pub(crate) mini: Plan,
+    pub(crate) mini: Vec<(Part, Rect)>,
     /// What opens a page from the whole map, and whether that has changed.
     offers: Vec<Door>,
     offers_stale: bool,
@@ -201,19 +188,21 @@ pub struct MapView {
     pub(crate) page_lit: HashMap<Part, (u32, u32)>,
     /// The room and the window the plan was made for.
     plan_for: (f32, f32, Rect),
-    /// The map has to be laid out again. With a part, it was gone into, or come back out of.
-    stale: Option<Option<(Part, bool)>>,
-    before: Option<View>,
+    /// The map has to be laid out again, and whether everything on it is to
+    /// be seen going to its new place.
+    stale: Option<bool>,
     pub(crate) turn: Option<Turn>,
-    pub selected: Option<Part>,
     pub(crate) near: Near,
     pub(crate) hover: Option<Part>,
     /// What is lit, by the part of the map it is drawn in: how many files
     /// there, those that write to the table before those that do not.
     pub(crate) lit: Option<(Lit, HashMap<Part, (u32, u32)>)>,
+    /// The boxes for what is too small to have its own that hold something
+    /// lit. The row of the same name may not: more things have rows than boxes.
+    pub(crate) lit_rest: HashSet<Part>,
     lit_stale: bool,
-    /// What each cell has to do with what is selected: how often it is used
-    /// by it, and how often it uses it.
+    /// What everything on the map has to do with what is picked: how often it
+    /// is used by it, and how often it uses it.
     pub(crate) touched: HashMap<Part, (u64, u64)>,
     pub(crate) abouts: crate::about::Abouts,
     /// What the routes and programs do, as it is read.
@@ -252,9 +241,9 @@ pub struct MapView {
     code_stale: bool,
     pub chat: Chat,
     press: Option<Press>,
-    /// The click before went into something, so what is under the pointer now
-    /// is not what a double click was aimed at.
-    went_in: bool,
+    /// What was clicked last. A double click is on that, whatever has come to
+    /// be under the pointer since.
+    clicked: Option<Part>,
     /// What can be pressed outside the panels, as drawn in the last frame.
     pub(crate) hot: Vec<(Rect, Hot)>,
     pub(crate) hot_hover: Option<Hot>,
@@ -404,11 +393,15 @@ impl MapView {
             pen: Pen::new(),
             whole: Rect::default(),
             now,
-            looking: Part::default(),
-            shown: View::default(),
+            path: Vec::new(),
+            looking: 0,
+            columns: Vec::new(),
             plan: Plan::default(),
+            full: HashSet::new(),
+            scrolls: HashMap::new(),
+            follow: false,
             map: View::default(),
-            mini: Plan::default(),
+            mini: Vec::new(),
             offers: Vec::new(),
             offers_stale: true,
             doors: Vec::new(),
@@ -418,12 +411,11 @@ impl MapView {
             page_lit: HashMap::new(),
             plan_for: (0.0, 0.0, Rect::default()),
             stale: None,
-            before: None,
             turn: None,
-            selected: None,
             near: Near::default(),
             hover: None,
             lit: None,
+            lit_rest: HashSet::new(),
             lit_stale: false,
             touched: HashMap::new(),
             abouts: Default::default(),
@@ -446,7 +438,7 @@ impl MapView {
             code_stale: true,
             chat: Chat::default(),
             press: None,
-            went_in: false,
+            clicked: None,
             hot: Vec::new(),
             hot_hover: None,
             ai: None,
@@ -491,10 +483,13 @@ impl MapView {
         self.scene = None;
         self.reader = None;
         self.indexed_once = false;
-        self.looking = Part::default();
-        (self.shown, self.map, self.plan) = (View::default(), View::default(), Plan::default());
-        (self.stale, self.before, self.turn) = (None, None, None);
-        (self.selected, self.hover, self.lit) = (None, None, None);
+        (self.looking, self.map, self.plan) = (0, View::default(), Plan::default());
+        self.path.clear();
+        self.columns.clear();
+        self.full.clear();
+        self.scrolls.clear();
+        (self.stale, self.turn) = (None, None);
+        (self.hover, self.lit) = (None, None);
         self.touched.clear();
         self.abouts = Default::default();
         self.guide = Guide::default();
@@ -656,7 +651,7 @@ impl MapView {
 
     fn snapshot(&self) -> Saved {
         match &self.scene {
-            Some(scene) => Saved { focus: scene.items[self.looking.item].key.clone(), rest: self.looking.rest },
+            Some(scene) => Saved { focus: scene.items[self.looking].key.clone(), rest: self.full.contains(&self.looking) },
             None => self.saved.clone(),
         }
     }
@@ -682,8 +677,10 @@ impl MapView {
     /// what was selected.
     fn install(&mut self, atlas: Arc<Atlas>) {
         self.stats.installs += 1;
-        let key_of = |p: Part| self.scene.as_ref().map(|s| (s.items[p.item].key.clone(), p.rest));
-        let selected = self.selected.and_then(key_of);
+        let key_of = |i: usize| self.scene.as_ref().map(|s| s.items[i].key.clone());
+        let picked = self.path.last().and_then(|&i| key_of(i));
+        let full: Vec<String> = self.full.iter().filter_map(|&i| key_of(i)).collect();
+        let scrolls: Vec<(String, f32)> = self.scrolls.iter().filter_map(|(&i, &s)| Some((key_of(i)?, s))).collect();
         let reading = self.guide.chosen.and_then(|i| self.guide.entries.get(i)).map(|e| (e.name.clone(), e.path.clone()));
         let (flow, step, playing) = (self.guide.flow, self.guide.step, self.playing());
         let pointed = self.pointed.take().filter(|_| playing);
@@ -698,16 +695,24 @@ impl MapView {
         let entered: Vec<String> = self.guide.entries.iter().filter(|e| matches!(e.kind, EntryKind::Binary | EntryKind::Route)).map(|e| e.path.clone()).collect();
         if let Some(scene) = &mut self.scene {
             scene.set_entered(entered.iter().map(String::as_str));
-            self.map = scene.view(Part::default());
-            self.mini = plan(&self.map, MINI.0 * MINI_SCALE, MINI.1 * MINI_SCALE);
+            self.map = scene.whole();
+            self.mini = tree::small(&self.map, MINI.0, MINI.1);
         }
-        self.looking = self.item_called(&saved.focus).map(|item| Part { item, rest: saved.rest }).unwrap_or_default();
+        self.read_boxes();
+        // Whatever goes by these numbers now is something else.
+        self.full = full.iter().filter_map(|key| self.item_called(key)).collect();
+        self.scrolls = scrolls.iter().filter_map(|(key, s)| Some((self.item_called(key)?, *s))).collect();
+        self.path.clear();
+        self.columns.clear();
+        let at = picked.and_then(|key| self.item_called(&key)).or_else(|| self.item_called(&saved.focus)).unwrap_or(0);
+        self.go(at);
+        if saved.rest {
+            self.full.insert(self.looking);
+        }
         self.saved = saved;
-        self.selected = selected.and_then(|(key, rest)| Some(Part { item: self.item_called(&key)?, rest }));
         self.hover = None;
         self.turn = None;
-        self.shown = self.view_of(self.looking);
-        self.stale = Some(None);
+        self.stale = Some(false);
         self.apply_notes();
         self.chat.suggestions = self.suggestions();
         // The index has caught up with the files, so what is compared is current.
@@ -884,7 +889,17 @@ impl MapView {
         if new {
             self.offers = self.guide.doors();
         }
-        let strip = if self.looking == Part::default() && !self.offers.is_empty() { DOORS_H } else { 0.0 };
+        // What a card is of may have been read since it was laid out.
+        if let Some(scene) = &self.scene {
+            for column in self.columns.iter_mut().filter(|c| c.of != 0) {
+                let said = self.abouts.of(&scene.items[column.of].key).is_some();
+                if column.said != said {
+                    column.said = said;
+                    self.stale.get_or_insert(true);
+                }
+            }
+        }
+        let strip = self.sheet_top();
         let room = (w, h - strip, self.whole);
         if self.stale.is_none() && self.plan_for == room {
             if new {
@@ -892,37 +907,23 @@ impl MapView {
             }
             return;
         }
-        let stale = self.stale.take();
-        let whole = Rect { x: 0.0, y: 0.0, w, h };
-        let same_window = self.plan_for.2 == self.whole;
-        let rects: HashMap<Part, Rect> = if same_window { self.rects_now() } else { HashMap::new() };
-        let mut laid = plan(&self.shown, w, (h - strip).max(1.0));
-        laid.cells.iter_mut().for_each(|c| c.rect.y += strip);
-        laid.heads.iter_mut().for_each(|h| h.2 += strip);
-        let old = std::mem::replace(&mut self.plan, laid);
+        let moves = self.stale.take().unwrap_or(true) && self.plan_for.2 == self.whole && !self.playing() && !crate::geom::reduced();
+        let from = (moves && !self.plan.cards.is_empty()).then(|| self.plan_now());
+        let title = self.repo_name.to_string();
+        let follow = std::mem::take(&mut self.follow).then(|| self.path.last().copied()).flatten();
+        self.plan = tree::plan(&self.columns, &Wanted { w, h, top: strip, title: &title, full: &self.full, scrolls: &self.scrolls, follow });
+        self.scrolls.extend(self.plan.scrolls.iter().map(|(&of, &s)| (of, s)));
         let doors = self.doors_in(strip);
         let doors = std::mem::replace(&mut self.doors, doors);
         self.plan_for = room;
         self.lit_stale = true;
-        let blurbs = std::mem::take(&mut self.abouts.blurbs);
         self.ask_abouts();
-        let before = self.before.take();
-        if self.playing() || !same_window || old.cells.is_empty() || crate::geom::reduced() {
-            self.turn = None;
-            return;
-        }
-        let how = match (stale.flatten(), &before) {
-            (Some((into, true)), Some(_)) => match old.cell(into) {
-                Some(cell) => How::Into(cell.rect),
-                None => How::Into(Rect { x: w * 0.25, y: h * 0.25, w: w * 0.5, h: h * 0.5 }),
-            },
-            (Some((from, false)), Some(_)) => {
-                let at = self.scene.as_ref().and_then(|s| s.place_in(from.item, &self.shown)).map(|p| self.drawn(p)).and_then(|p| self.plan.cell(p));
-                How::Out(at.map(|c| c.rect).unwrap_or(whole))
-            }
-            _ => How::Slide(rects),
-        };
-        self.turn = Some(Turn { view: before.unwrap_or_default(), plan: old, blurbs, doors, how, start: self.now });
+        self.turn = from.map(|from| Turn::new(from, doors, self.now));
+    }
+
+    /// How much of the top of the map the doors have, over the whole of it.
+    pub(crate) fn sheet_top(&self) -> f32 {
+        if self.path.is_empty() && !self.offers.is_empty() { DOORS_H } else { 0.0 }
     }
 
     /// The doors over the whole map, or none over a part of it. How wide each
@@ -934,124 +935,71 @@ impl MapView {
         self.offers.iter().map(|door| DoorCard { door: door.clone(), rect: Rect { x: 0.0, y: 14.0, w: 0.0, h: strip - 14.0 }, count: "".into(), placed: false }).collect()
     }
 
-    /// The cell a part of the code is drawn in: its own if there is room for
-    /// one, else the one for what is left of its block, else the block.
-    pub(crate) fn drawn(&self, part: Part) -> Part {
-        if self.plan.cell(part).is_some() {
-            return part;
+    /// What stands on the map for an item: the smallest thing drawn that
+    /// holds it, or the row that says how many more there are.
+    pub(crate) fn drawn(&self, item: usize) -> Option<Part> {
+        let scene = self.scene.as_ref()?;
+        for column in self.columns.iter().rev().filter(|c| scene.within(item, c.of)) {
+            let Some(row) = column.rows().find(|r| scene.within(item, r.item)) else { continue };
+            let boxed = column.inside.get(&row.item).and_then(|kids| kids.iter().find(|k| scene.within(item, k.item))).map(|k| Part::of(k.item));
+            let own = [boxed, Some(Part::of(row.item))].into_iter().flatten().find(|&p| self.plan.place(p).is_some());
+            // The first cards are left out where there is no room for them.
+            return own.or(Some(Part::rest(column.of)).filter(|&p| self.plan.place(p).is_some()));
         }
-        let Some(block) = self.shown.block_of(part).map(|b| b.part) else { return part };
-        let rest = Part::rest(block.item);
-        if self.plan.cell(rest).is_some() { rest } else { block }
+        None
     }
 
     // ---- looking around the map ----------------------------------------------------
 
-    /// What the map shows of a part. A file standing as a block shows its
-    /// functions, if there are not too many to read.
-    fn view_of(&mut self, part: Part) -> View {
-        let files: Vec<usize> = match &self.scene {
-            Some(scene) => scene.view(part).blocks().map(|b| b.part.item).filter(|&i| scene.needs_file(i).is_some()).take(FILES_READ).collect(),
-            _ => Vec::new(),
-        };
+    /// Reads the functions of files that stand among the packages, if there
+    /// are not too many, for the boxes that show what is in them.
+    fn read_boxes(&mut self) {
+        let Some(scene) = &self.scene else { return };
+        let files: Vec<usize> = self.map.blocks().map(|b| b.part.item).filter(|&i| scene.needs_file(i).is_some()).take(FILES_READ).collect();
+        if files.is_empty() {
+            return;
+        }
         for file in files {
             self.load_file(file);
         }
-        self.scene.as_ref().map(|s| s.view(part)).unwrap_or_default()
+        if let Some(scene) = &self.scene {
+            self.map = scene.whole();
+        }
     }
 
-    /// Has the map look into a part of the code.
-    pub fn look_into(&mut self, part: Part) {
+    /// What the reader has picked, while the map is what they see.
+    pub(crate) fn picked(&self) -> Option<Part> {
+        self.path.last().filter(|_| self.guide.tab == Tab::Map).map(|&i| Part::of(i))
+    }
+
+    /// Whether there is nothing in an item to open: it is to be read.
+    fn leaf(&self, item: usize) -> bool {
+        self.path.last() == Some(&item) && self.looking != item
+    }
+
+    /// Picks an item, and opens everything on the way down to it and the
+    /// item itself, if there is anything in it. The whole repository closes
+    /// all of them.
+    pub(crate) fn go(&mut self, item: usize) {
         self.now = Instant::now();
-        if part == self.looking || !self.load_file(part.item) {
-            return;
-        }
-        let view = self.view_of(part);
+        self.load_file(item);
         let Some(scene) = &self.scene else { return };
-        if view.blocks().next().is_none() {
-            return;
+        let path = scene.path_to(item, &self.map);
+        let new = path != self.path || self.columns.is_empty();
+        if new {
+            self.looking = path.iter().rev().copied().find(|&i| scene.holds_any(i)).unwrap_or(0);
+            // A card that has been closed opens as new.
+            self.full.retain(|i| *i == 0 || path.contains(i));
+            self.scrolls.retain(|i, _| *i == 0 || path.contains(i));
+            self.columns = scene.columns(&path, &self.map);
+            self.path = path;
+            self.stale = Some(true);
+            self.hover = None;
+            self.touch();
         }
-        let from = self.looking;
-        let inward = scene.within(part.item, from.item) && (part.item != from.item || part.rest);
-        self.before = Some(std::mem::replace(&mut self.shown, view));
-        self.looking = part;
-        self.stale = Some(Some(if inward { (self.last_drawn(part), true) } else { (from, false) }));
-        self.selected = None;
-        self.near = Near::default();
-        self.hover = None;
-        self.touch();
-    }
-
-    /// The cell of the map as it was that a part was gone into from.
-    fn last_drawn(&self, part: Part) -> Part {
-        let (Some(scene), Some(before)) = (&self.scene, &self.before) else { return part };
-        if self.plan.cell(part).is_some() {
-            return part;
-        }
-        let Some(at) = scene.place_in(part.item, before) else { return part };
-        let block = before.block_of(at).map(|b| b.part).unwrap_or(at);
-        [at, Part::rest(block.item), block].into_iter().find(|&p| self.plan.cell(p).is_some()).unwrap_or(at)
-    }
-
-    /// The nearest part of the code above this one whose map has it on it. A
-    /// folder that holds nearly all of the one above is stepped through.
-    fn above(&self, part: Part) -> Part {
-        let Some(scene) = &self.scene else { return Part::default() };
-        if part.rest {
-            return Part::of(part.item);
-        }
-        let mut at = scene.items[part.item].parent;
-        while let Some(up) = at.filter(|&up| up != 0) {
-            let view = scene.view(Part::of(up));
-            if scene.place_in(part.item, &view).is_some() && self.home_of(up) == up {
-                return Part::of(up);
-            }
-            at = scene.items[up].parent;
-        }
-        Part::default()
-    }
-
-    /// The part to look into to see what this one holds: itself, or what is
-    /// above it if looking into that shows the same.
-    fn home_of(&self, item: usize) -> usize {
-        let Some(scene) = &self.scene else { return item };
-        let mut at = item;
-        while let Some(up) = scene.items[at].parent {
-            if scene.place_in(at, &scene.view(Part::of(up))).is_some() {
-                break;
-            }
-            at = up;
-        }
-        at
-    }
-
-    /// Goes back out to what is above.
-    pub fn look_out(&mut self) -> bool {
-        if self.looking == Part::default() {
-            return false;
-        }
-        let from = self.looking;
-        self.look_into(self.above(from));
-        // Where the reader has just been is picked out on the way back.
-        self.select((!from.rest).then_some(from).filter(|&p| self.shown.block(p).is_some()));
-        true
-    }
-
-    /// Looks into a part, or where there is nothing more to see in it, reads its code.
-    pub fn open_part(&mut self, part: Part) {
-        let Some(scene) = &self.scene else { return };
-        if part.rest || scene.openable(part.item) {
-            self.look_into(part);
-        } else {
-            self.select(Some(part));
-            self.show_code();
-        }
-    }
-
-    pub fn select(&mut self, part: Option<Part>) {
-        self.selected = part;
-        self.near = match (part, &self.scene) {
-            (Some(part), Some(scene)) => scene.near(part, &self.shown, &self.map),
+        self.follow = true;
+        self.near = match (self.path.last(), &self.scene) {
+            (Some(&item), Some(scene)) => scene.near(item, &self.columns),
             _ => Near::default(),
         };
         self.lit_stale = true;
@@ -1059,47 +1007,61 @@ impl MapView {
         self.recall_card();
     }
 
-    /// Selects a part of the code by its item, on the map as it is if it is
-    /// drawn there and otherwise on the map of what it is in.
-    fn show_item(&mut self, item: usize) {
-        let Some(scene) = &self.scene else { return };
-        let here = scene.place_in(item, &self.shown).filter(|p| *p == Part::of(item) && self.plan.cell(*p).is_some());
-        if here.is_none() {
-            let up = self.above(Part::of(item));
-            self.look_into(up);
+    /// Has the map look into a part of the code, or list all of it.
+    pub fn look_into(&mut self, part: Part) {
+        self.go(part.item);
+        if part.rest {
+            self.full.insert(part.item);
+            self.stale = Some(true);
         }
-        let Some(scene) = &self.scene else { return };
-        let at = scene.place_in(item, &self.shown);
-        self.select(at);
     }
 
-    /// Shows a file, or one of its functions if the file is what is being looked into.
-    pub(crate) fn show_place(&mut self, path: &str, sym: Option<i64>) {
-        let Some(scene) = &self.scene else { return };
-        let Some(file) = scene.file_item(path) else { return };
-        let inside = sym.filter(|_| scene.within(self.looking.item, file)).and_then(|s| scene.sym_item(file, s));
-        self.show_item(inside.unwrap_or(file));
-    }
-
-    /// Shows one part of the map by its path, or looks into it.
-    pub fn show_part(&mut self, path: &str, open: bool) {
-        let Some(item) = self.scene.as_ref().and_then(|s| s.file_item(path)) else { return };
+    /// Lists everything on a card, or only what there is room for again.
+    pub fn toggle_full(&mut self, of: usize) {
         self.now = Instant::now();
+        if of != 0 && !self.path.contains(&of) {
+            return self.look_into(Part::rest(of));
+        }
+        if !self.full.remove(&of) {
+            self.full.insert(of);
+        } else {
+            self.scrolls.remove(&of);
+        }
+        self.stale = Some(true);
+    }
+
+    /// Goes back out to what is above.
+    pub fn look_out(&mut self) -> bool {
+        let Some((_, before)) = self.path.split_last() else { return false };
+        self.go(before.last().copied().unwrap_or(0));
+        true
+    }
+
+    /// Picks something, or with nothing lets go of what there is nothing in.
+    pub fn select(&mut self, part: Option<Part>) {
+        self.go(part.map_or(self.looking, |p| p.item));
+    }
+
+    /// Shows a file, or one of its functions.
+    pub(crate) fn show_place(&mut self, path: &str, sym: Option<i64>) {
+        let Some(file) = self.scene.as_ref().and_then(|s| s.file_item(path)) else { return };
+        if sym.is_some() {
+            self.load_file(file);
+        }
+        let inside = sym.and_then(|s| self.scene.as_ref()?.sym_item(file, s));
+        self.go(inside.unwrap_or(file));
+    }
+
+    /// Shows one part of the map by its path.
+    pub fn show_part(&mut self, path: &str) {
+        let Some(item) = self.scene.as_ref().and_then(|s| s.file_item(path)) else { return };
         self.close_flow();
         self.show_map();
-        if open && self.scene.as_ref().is_some_and(|s| s.openable(item)) {
-            let home = self.home_of(item);
-            self.look_into(Part::of(home));
-        } else {
-            self.show_item(item);
-        }
+        self.go(item);
     }
 
     /// What `query::place` knows the item as, and its key on the map.
     pub(crate) fn place_of(&mut self, part: Part) -> Option<(Place, String)> {
-        if part.rest {
-            return None;
-        }
         let (what, key) = {
             let it = self.scene.as_ref()?.items.get(part.item)?;
             let what = match it.kind {
@@ -1116,8 +1078,8 @@ impl MapView {
     /// asking the model anything: an explanation that is still good for the
     /// code as it is now is shown with it, and one that is not is dropped.
     fn recall_card(&mut self) {
-        let Some(part) = self.selected else { return };
-        let Some((place, key)) = self.place_of(part) else { return };
+        let Some(&item) = self.path.last() else { return };
+        let Some((place, key)) = self.place_of(Part::of(item)) else { return };
         if self.card_asks.values().any(|(k, _)| *k == key) {
             return;
         }
@@ -1128,14 +1090,18 @@ impl MapView {
     }
 
     /// Works out what is lit on the map and where: the files that touch the
-    /// open table, what has changed, or the parts of a domain.
+    /// open table, what has changed, or the parts of a domain. And what
+    /// everything on it has to do with what is picked.
     fn light(&mut self) {
         self.lit_stale = false;
         self.lit = None;
+        self.lit_rest.clear();
         self.touched.clear();
         let Some(scene) = &self.scene else { return };
-        for (&part, sums) in &self.near.within {
-            let all = self.touched.entry(self.drawn(part)).or_default();
+        // Those that are not listed are in the row that stands for them.
+        let hidden: HashMap<usize, Part> = self.columns.iter().flat_map(|c| c.rows().map(move |r| (r.item, c.of))).filter(|r| self.plan.row(Part::of(r.0)).is_none()).map(|(item, of)| (item, Part::rest(of))).collect();
+        for (&item, sums) in &self.near.rows {
+            let all = self.touched.entry(hidden.get(&item).copied().unwrap_or(Part::of(item))).or_default();
             *all = (all.0 + sums.0, all.1 + sums.1);
         }
         self.page_lit.clear();
@@ -1162,26 +1128,46 @@ impl MapView {
             let sums = of.entry(part).or_default();
             if first { sums.0 += 1 } else { sums.1 += 1 }
         };
-        // A page has only the blocks of the whole map to show it on.
+        let files = files.into_iter().filter_map(|(path, first)| Some((scene.file_item(path)?, first)));
+        // A page has only the packages to show it on.
         if on_page.is_some() {
-            for (path, first) in &files {
-                let block = scene.file_item(path).and_then(|i| scene.place_in(i, &self.map)).and_then(|p| self.map.block_of(p));
-                if let Some(block) = block {
-                    add(&mut self.page_lit, block.part, *first);
+            for (item, first) in files {
+                if let Some(block) = scene.block_in(item, &self.map) {
+                    add(&mut self.page_lit, block.part, first);
                 }
             }
-            self.guide.set_marked(!self.page_lit.is_empty());
+            self.guide.set_marked(!self.page_lit.is_empty(), self.mini.len());
             return;
         }
         let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
-        for (path, first) in &files {
-            let Some(part) = scene.file_item(path).and_then(|i| scene.place_in(i, &self.shown)).map(|p| self.drawn(p)) else { continue };
-            // The part's own cell, and the block's, for a block drawn without its parts.
-            let block = self.shown.block_of(part).map(|b| b.part).filter(|b| *b != part);
-            [Some(part), block].into_iter().flatten().for_each(|p| add(&mut of, p, *first));
-            // A block that belongs to a domain whole belongs to it with all its parts.
-            if kind == Lit::Domain {
-                self.plan.cells.iter().filter(|c| c.block == Some(part) && c.part != part).for_each(|c| add(&mut of, c.part, true));
+        let boxes: HashMap<Part, usize> = self.plan.cards.iter().flat_map(|c| &c.slabs).map(|s| (s.part, s.of)).collect();
+        let mut lit = Vec::new();
+        for (item, first) in files {
+            lit.push(item);
+            // Everything it is in, and what stands for those that are not drawn.
+            let mut at = Some(item);
+            // What has a box for this file already: the folders in between
+            // that are stepped through have none, and are not in the rest.
+            let mut boxed: HashSet<usize> = HashSet::new();
+            while let Some(i) = at.filter(|&i| i != 0) {
+                add(&mut of, Part::of(i), first);
+                if let Some(&rest) = hidden.get(&i) {
+                    add(&mut of, rest, first);
+                }
+                boxed.extend(boxes.get(&Part::of(i)));
+                at = scene.items[i].parent;
+                if let Some(up) = at.filter(|up| *up != 0 && !boxed.contains(up) && boxes.contains_key(&Part::rest(*up))) {
+                    self.lit_rest.insert(Part::rest(up));
+                }
+            }
+        }
+        // What belongs to a domain belongs to it with all its parts.
+        if kind == Lit::Domain {
+            let drawn: Vec<Part> = self.plan.cards.iter().flat_map(|c| c.rows.iter().map(|r| r.part).chain(c.slabs.iter().map(|s| s.part))).collect();
+            for part in drawn {
+                if !of.contains_key(&part) && lit.iter().any(|&l| scene.within(part.item, l)) {
+                    of.insert(part, (1, 0));
+                }
             }
         }
         self.lit = Some((kind, of));
@@ -1238,7 +1224,7 @@ impl MapView {
         self.close_flow();
         self.show_map();
         self.select(None);
-        self.look_into(Part::default());
+        self.go(0);
         self.lit_stale = true;
     }
 
@@ -1256,12 +1242,12 @@ impl MapView {
     // ---- what the bar over the map says --------------------------------------------
 
     /// Where the reader is, from the whole map down: each with what goes back
-    /// to it, or none. What is picked is not a place: it is said at the foot.
+    /// to it, or none.
     pub(crate) fn crumbs(&self) -> Vec<(String, Option<Hot>)> {
         let mut out = vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default())))];
         let Some(scene) = &self.scene else { return out };
         let table = self.guide.table.and_then(|t| self.guide.tables.get(t)).map(|t| (t.name.clone(), Some(Hot::Back)));
-        let whole = self.looking == Part::default();
+        let whole = self.path.is_empty();
         let page = Some(self.guide.tab).filter(|t| *t != Tab::Map).or(self.marking.filter(|_| whole && !self.playing()));
         if let Some(page) = page {
             out.push((self.guide.name_of(page).to_string(), Some(Hot::Page(page))));
@@ -1276,23 +1262,13 @@ impl MapView {
         if self.playing() || page.is_some() {
             return out;
         }
-        let mut chain = Vec::new();
-        let mut at = Some(self.looking.item).filter(|&i| i != 0);
-        while let Some(i) = at {
-            chain.push((scene.items[i].title.clone(), Some(Hot::Look(Part::of(i)))));
-            at = scene.items[i].parent.filter(|&p| p != 0);
-        }
-        chain.reverse();
+        let mut chain: Vec<(String, Option<Hot>)> = self.path.iter().map(|&i| (scene.items[i].title.clone(), Some(Hot::Look(Part::of(i))))).collect();
         // A long way down, the middle is left out.
         if chain.len() > 4 {
             let hidden = chain[chain.len() - 3].1;
             chain.splice(1..chain.len() - 2, [("\u{2026}".to_string(), hidden)]);
         }
         out.extend(chain);
-        if self.looking.rest {
-            let name = scene.view(Part::of(self.looking.item)).block(Part::rest(self.looking.item)).map(|b| b.name.clone());
-            out.push((name.unwrap_or_else(|| "smaller parts".into()), None));
-        }
         if let Some((lit, _)) = &self.lit {
             let name = match lit {
                 Lit::Domain => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| (d.name.clone(), None)),
@@ -1315,7 +1291,7 @@ impl MapView {
             return self.guide.facts();
         }
         let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{} {many}", commas(n as u64)) };
-        if let Some(part) = self.selected.filter(|p| !p.rest) {
+        if let Some(part) = self.picked() {
             let it = &scene.items[part.item];
             let mut out = vec![(
                 format!("{}, ", it.title) + &match it.kind {
@@ -1328,7 +1304,7 @@ impl MapView {
                 false,
             )];
             // Chosen from the routes and programs, and there is nowhere to go from it.
-            if let Some(i) = self.guide.chosen.filter(|&i| self.guide.flows.is_empty() && self.guide.entries.get(i).is_some_and(|e| e.path == it.key)) {
+            if let Some(i) = self.guide.chosen.filter(|&i| self.guide.flows.is_empty() && self.guide.entries.get(i).is_some_and(|e| e.path == it.key || (e.sym.is_some() && e.sym == it.sym))) {
                 out.insert(0, (self.guide.why_none(i).to_string(), false));
                 return out;
             }
@@ -1338,7 +1314,9 @@ impl MapView {
                 out.push((first.replace(['`', '*'], ""), false));
                 return out;
             }
-            if let Some(said) = self.abouts.of(&it.key) {
+            // Its card says so already, if it has one with room for that.
+            let on_card = self.plan.cards.iter().any(|c| c.of == part.item && c.said);
+            if let Some(said) = self.abouts.of(&it.key).filter(|_| !on_card) {
                 out.push((said.to_string(), false));
             }
             let few = if self.area().w > 900.0 { 4 } else { 2 };
@@ -1347,12 +1325,17 @@ impl MapView {
                     out.push((format!("{label} {}", names.iter().take(few).cloned().collect::<Vec<_>>().join(", ")), false));
                 }
             }
+            if !matches!(it.kind, Kind::File | Kind::Sym(_)) && it.code > 0 && it.test_files > 0 {
+                out.push((format!("Without {}", count(it.test_files as usize, "test file", "test files")), false));
+            }
             return out;
         }
-        // What the pointer is on, since not every name has room on the map.
-        if let Some(part) = self.selected.or(self.hover) {
-            let size = self.plan.cell(part).map(|c| c.size).unwrap_or(0);
-            let name = if part.rest { self.shown.block(part).map(|b| b.name.clone()).unwrap_or_else(|| "The rest".into()) } else { scene.items[part.item].title.clone() };
+        // What the pointer is on, since not every box has room for its name.
+        if let Some(part) = self.hover.filter(|p| !p.rest || self.plan.row(*p).is_some_and(|r| r.count > 0)) {
+            let (name, size) = match self.plan.row(part).filter(|r| r.part.rest) {
+                Some(row) => (row.name.clone(), row.size),
+                None => (scene.items[part.item].title.clone(), if scene.items[part.item].code > 0 { scene.items[part.item].code } else { scene.items[part.item].loc }),
+            };
             let mut out = vec![(format!("{name}, {}", lines(commas(size))), false)];
             out.extend(self.noted(part).map(|said| (said, false)));
             return out;
@@ -1373,19 +1356,14 @@ impl MapView {
             Some((Lit::Changed, _)) => self.changes.iter().flat_map(|c| [(c.summary(), false), (c.against.clone(), false)]).collect(),
             Some((Lit::Domain, _)) => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| (d.about.replace('`', ""), false)).into_iter().collect(),
             None => {
-                let without = match self.shown.tests {
-                    0 if scene.tests_inside(self.looking.item) => ", without its tests".into(),
+                let without = match scene.items[0].test_files {
                     0 => String::new(),
                     n => format!(", without {}", count(n as usize, "test file", "test files")),
                 };
-                let shown = self.shown.blocks().count();
-                match self.looking.rest.then(|| scene.view(Part::of(self.looking.item)).block(self.looking).map(|b| b.count)).flatten() {
-                    Some(all) if all > shown => vec![(format!("The {shown} largest, by lines of code"), false)],
-                    _ if self.looking == Part::default() => {
-                        vec![(format!("{} {}, {}", compact(self.totals.0 as u64), if self.totals.0 == 1 { "file" } else { "files" }, lines(compact(self.totals.1))), false), (format!("Sized by lines of code{without}"), false)]
-                    }
-                    _ => vec![(format!("Sized by lines of code{without}"), false)],
-                }
+                vec![
+                    (format!("{} {}, {}", compact(self.totals.0 as u64), if self.totals.0 == 1 { "file" } else { "files" }, lines(compact(self.totals.1))), false),
+                    (format!("Sized by lines of code{without}"), false),
+                ]
             }
         }
     }
@@ -1395,9 +1373,8 @@ impl MapView {
         const NAMES: usize = 8;
         let list = |names: Vec<&str>| (!names.is_empty()).then(|| format!("Holds {}", names.join(", ")));
         if part.rest {
-            let block = self.shown.block(part).or_else(|| self.shown.block_of(part))?;
-            // Those that have a cell of their own are not in this one.
-            return list(block.kids.iter().filter(|k| self.plan.cell(Part::of(k.item)).is_none()).map(|k| k.name.as_str()).take(NAMES).collect());
+            let column = self.columns.iter().find(|c| c.of == part.item)?;
+            return list(column.rows().filter(|r| self.plan.row(Part::of(r.item)).is_none()).map(|r| r.name.as_str()).take(NAMES).collect());
         }
         let key = &self.scene.as_ref()?.items[part.item].key;
         self.abouts.of(key).map(|said| said.to_string()).or_else(|| list(self.abouts.names(key).iter().map(String::as_str).take(NAMES).collect()))
@@ -1550,7 +1527,7 @@ impl MapView {
 
     /// The function selected on the map, if paths could be followed from it.
     pub(crate) fn selected_function(&self) -> Option<(i64, String, String, u32)> {
-        let it = self.scene.as_ref()?.items.get(self.selected.filter(|p| !p.rest)?.item)?;
+        let it = self.scene.as_ref()?.items.get(self.picked()?.item)?;
         let Kind::Sym(kind) = it.kind else { return None };
         if !matches!(kind, recon_core::model::SymKind::Function | recon_core::model::SymKind::Method) {
             return None;
@@ -1747,50 +1724,59 @@ impl MapView {
         match key {
             "0" => {
                 self.close_flow();
-                self.select(None);
-                self.look_into(Part::default());
+                self.go(0);
             }
-            "enter" | "space" => {
-                if let Some(part) = self.selected {
-                    self.open_part(part);
-                }
-            }
-            "left" | "right" | "up" | "down" if !self.playing() => self.step_block(key),
+            "enter" | "space" => match self.path.last().copied() {
+                Some(item) if self.leaf(item) || self.scene.as_ref().is_some_and(|s| s.items[item].kind == Kind::File) => self.show_code(),
+                _ => self.step("right"),
+            },
+            "left" | "right" | "up" | "down" if !self.playing() => self.step(key),
             "c" => self.toggle_code(),
             "escape" if self.side_out() => self.close_side(),
-            "escape" if self.selected.is_some() => self.select(None),
             "escape" if self.guide.domain.is_some() => self.choose_domain(None),
-            "escape" | "backspace" if self.marking.is_some() && self.looking == Part::default() => self.go_back(),
+            "escape" | "backspace" if self.marking.is_some() && self.path.is_empty() => self.go_back(),
             "escape" | "backspace" => return self.look_out(),
             _ => return false,
         }
         true
     }
 
-    /// Selects the nearest block in a direction from the one selected.
-    fn step_block(&mut self, key: &str) {
-        let from = self.selected.and_then(|p| self.plan.cell(p)).map(|c| (c.block, c.rect));
-        let level = from.and_then(|f| f.0);
-        let next = self
-            .plan
-            .cells
-            .iter()
-            .filter(|c| c.block == level && Some(c.part) != self.selected)
-            .filter_map(|c| {
-                let Some((_, at)) = from else { return Some((c.rect.x + c.rect.y * 4.0, c.part)) };
-                let ((ax, ay), (bx, by)) = (at.center(), c.rect.center());
-                let (dx, dy) = (bx - ax, by - ay);
-                let (along, off) = match key {
-                    "left" => (-dx, dy),
-                    "right" => (dx, dy),
-                    "up" => (-dy, dx),
-                    _ => (dy, dx),
-                };
-                (along > 1.0).then_some((along + off.abs() * 2.0, c.part))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, part)) = next {
-            self.select(Some(part));
+    /// Goes to the next thing on the same card or the one before it, into
+    /// what is open, or back out of it.
+    fn step(&mut self, key: &str) {
+        if key == "left" {
+            self.look_out();
+            return;
+        }
+        let at = self.path.last().copied();
+        let into = key == "right" || at.is_none();
+        let depth = if into { self.columns.len() - 1 } else { self.path.len() - 1 };
+        // There is nothing in what is picked.
+        if into && at.is_some_and(|at| self.leaf(at)) {
+            return;
+        }
+        let Some(column) = self.columns.get(depth) else { return };
+        let listed = |of: usize, all: bool| -> Vec<usize> { column.rows().map(|r| r.item).filter(|&i| all || self.full.contains(&of) || self.plan.row(Part::of(i)).is_some()).collect() };
+        let rows = listed(column.of, false);
+        let now = at.filter(|_| !into).and_then(|at| rows.iter().position(|&r| r == at));
+        let next = match (now, key) {
+            (None, "up") => rows.last().copied(),
+            (None, _) => rows.first().copied(),
+            (Some(n), "up") => n.checked_sub(1).map(|n| rows[n]),
+            (Some(n), _) if n + 1 < rows.len() => Some(rows[n + 1]),
+            // Past the last of those there is room for are the others.
+            (Some(_), _) => {
+                let all = listed(column.of, true);
+                let of = column.of;
+                let next = all.iter().copied().find(|i| !rows.contains(i));
+                if next.is_some() {
+                    self.full.insert(of);
+                }
+                next
+            }
+        };
+        if let Some(next) = next {
+            self.go(next);
         }
     }
 
@@ -1839,7 +1825,7 @@ impl MapView {
         if self.guide.tab != Tab::Map {
             return Press::Page;
         }
-        Press::Map(self.plan.at(x - area.x, y - area.y).map(|c| c.part))
+        Press::Map(self.plan.at(x - area.x, y - area.y))
     }
 
     pub(crate) fn mouse_down(&mut self, event: &MouseDownEvent) {
@@ -1908,7 +1894,7 @@ impl MapView {
             // A place an answer cites lights up on the map while the pointer is on it.
             _ => self.chat.hovered_cite().and_then(|(path, _)| {
                 let scene = self.scene.as_ref()?;
-                Some(self.drawn(scene.place_in(scene.file_item(path)?, &self.shown)?))
+                self.drawn(scene.file_item(path)?)
             }),
         };
     }
@@ -1952,20 +1938,23 @@ impl MapView {
         }
     }
 
-    /// A click selects what is clicked, whatever that is. The next one on it
-    /// goes into it, whether at once or later. A click beside everything lets go.
+    /// A click opens what is clicked, beside what it is in. What has nothing
+    /// in it is picked, and the next click on it reads its code.
     fn click_part(&mut self, part: Part, twice: bool) {
-        if twice && self.went_in {
-            return;
-        }
-        self.went_in = twice || self.selected == Some(part);
-        if self.went_in {
-            self.open_part(part);
-            return;
-        }
-        self.select(Some(part));
-        if self.code_open() && self.selected.is_some() {
+        // Everything may have moved since the first of the two.
+        let part = if twice { self.clicked.unwrap_or(part) } else { part };
+        self.clicked = Some(part);
+        if part.rest {
+            if !twice {
+                self.toggle_full(part.item);
+            }
+        } else if self.leaf(part.item) {
             self.show_code();
+        } else if !twice {
+            self.go(part.item);
+            if self.code_open() {
+                self.show_code();
+            }
         }
     }
 
@@ -1976,7 +1965,6 @@ impl MapView {
             Hot::Look(part) => {
                 self.show_timeline(false);
                 self.close_flow();
-                self.select(None);
                 // What is lit stays lit on the way up, but for the whole of it.
                 let marking = self.marking.filter(|_| part != Part::default());
                 self.show_map();
@@ -1999,11 +1987,6 @@ impl MapView {
             }
             Hot::Show(Side::Ask) => self.start_typing(),
             Hot::Close => self.close_side(),
-            Hot::Open => {
-                if let Some(part) = self.selected {
-                    self.open_part(part);
-                }
-            }
             Hot::Explain => self.explain(),
             Hot::Paths => self.paths_from_selected(),
             Hot::Narrate => self.narrate(),
@@ -2044,7 +2027,18 @@ impl MapView {
                 }
             }
             _ if event.modifiers.platform || event.modifiers.control => self.squeeze(dy * 0.006, x, y),
-            _ => {}
+            // The card under the pointer, or all of those for the packages.
+            _ => {
+                let area = self.area();
+                if let Some(of) = self.plan.pane_at(x - area.x, y - area.y) {
+                    let at = self.scrolls.entry(of).or_default();
+                    let to = (*at - dy).max(0.0);
+                    if to != *at {
+                        *at = to;
+                        self.stale.get_or_insert(false);
+                    }
+                }
+            }
         }
     }
 
@@ -2052,7 +2046,7 @@ impl MapView {
         self.squeeze(event.delta, event.position.x.into(), event.position.y.into());
     }
 
-    /// Spreading two fingers over a block looks into it; bringing them
+    /// Spreading two fingers over something opens it; bringing them
     /// together goes back out.
     fn squeeze(&mut self, by: f32, x: f32, y: f32) {
         if self.turn.is_some() || self.playing() || self.pinched * by < 0.0 {
@@ -2065,9 +2059,8 @@ impl MapView {
         if self.pinched > 0.3 {
             self.pinched = 0.0;
             if let Press::Map(Some(part)) = self.press_at(x, y) {
-                let block = self.plan.cell(part).and_then(|c| c.block).unwrap_or(part);
-                if self.scene.as_ref().is_some_and(|s| block.rest || s.openable(block.item)) {
-                    self.look_into(block);
+                if part.rest || self.scene.as_ref().is_some_and(|s| s.openable(part.item)) {
+                    self.look_into(part);
                 }
             }
         } else if self.pinched < -0.3 {
@@ -2110,7 +2103,7 @@ impl MapView {
             Act::FoundFile(n) => {
                 if let Some((path, _)) = self.guide.found.files.0.get(n).cloned() {
                     self.guide.clear_find();
-                    self.show_part(&path, false);
+                    self.show_part(&path);
                 }
             }
             Act::FoundType(n) => {
@@ -2143,7 +2136,7 @@ impl MapView {
             Act::Domain(d) => self.choose_domain(if self.guide.domain == Some(d) { None } else { Some(d) }),
             Act::Part(d, p) => {
                 if let Some(path) = self.guide.domains.get(d).and_then(|dom| dom.parts.get(p)).cloned() {
-                    self.show_part(&path, false);
+                    self.show_part(&path);
                 }
             }
             Act::Since => self.next_since(),
@@ -2616,7 +2609,7 @@ impl MapView {
             TimeHit::Part(milestone, part) => {
                 if let Some(path) = self.timeline.part(milestone, part) {
                     self.show_timeline(false);
-                    self.show_part(&path, false);
+                    self.show_part(&path);
                 }
             }
         }
@@ -2631,15 +2624,16 @@ impl MapView {
             let Some(entry) = self.guide.entries.iter().position(|e| e.name == spot.name && e.path == spot.path) else { return };
             self.act(Act::Entry(entry));
         } else {
-            self.show_part(&spot.path, true);
+            self.show_part(&spot.path);
         }
         self.guide.lead = Some(lead);
     }
 
     /// An entry point with no path to follow: shows where it is.
     fn show_entry(&mut self, entry: usize) {
-        let Some(path) = self.guide.entries.get(entry).map(|e| e.path.clone()) else { return };
-        self.show_part(&path, false);
+        let Some((path, sym)) = self.guide.entries.get(entry).map(|e| (e.path.clone(), e.sym)) else { return };
+        self.show_part(&path);
+        self.show_place(&path, sym);
     }
 
     // ---- paths ---------------------------------------------------------------------
@@ -2777,7 +2771,7 @@ impl MapView {
     /// Shows the code of the step being read, or failing that of what is
     /// selected on the map.
     pub fn show_code(&mut self) {
-        let shown = if self.playing() { self.step_code() } else { self.selected.and_then(|part| self.item_code(part)) };
+        let shown = if self.playing() { self.step_code() } else { self.picked().and_then(|part| self.item_code(part)) };
         self.code_stale = false;
         match shown {
             Some(shown) => self.put_code(shown),
@@ -2862,7 +2856,7 @@ impl MapView {
     /// The code behind a block on the map: a function, or the top of a file.
     fn item_code(&mut self, part: Part) -> Option<Shown> {
         let scene = self.scene.as_ref()?;
-        let it = scene.items.get(part.item).filter(|_| !part.rest)?;
+        let it = scene.items.get(part.item)?;
         let holder = scene.file_of(part.item)?;
         let file = scene.items[holder].file?;
         let path = scene.items[holder].key.clone();

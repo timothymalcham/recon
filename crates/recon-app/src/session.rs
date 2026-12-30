@@ -144,7 +144,7 @@ impl MapView {
             let writing = reach.ways.iter().filter(|w| w.access & recon_core::model::WRITES != 0).count();
             out.push(format!("Database table open: {}, touched by {} functions. {} entry points reach it, {writing} of them a write.", table.name, table.users, reach.ways.len()));
         }
-        if let (Some(part), Some(scene)) = (self.selected.filter(|p| !p.rest), &self.scene) {
+        if let (Some(part), Some(scene)) = (self.picked(), &self.scene) {
             let it = &scene.items[part.item];
             match it.kind {
                 Kind::Sym(kind) => out.push(format!("Selected on the map: {} {} ({}:{})", kind.label(), it.title, it.key.split('#').next().unwrap_or(""), it.line)),
@@ -366,12 +366,12 @@ impl MapView {
 
     /// Whether the model can be asked what the selected item is for.
     pub(crate) fn can_explain(&self) -> bool {
-        self.selected.is_some_and(|p| !p.rest)
+        self.picked().is_some()
     }
 
     /// Asks what the selected item is for.
     pub fn explain(&mut self) {
-        let Some((place, key)) = self.selected.and_then(|part| self.place_of(part)) else { return };
+        let Some((place, key)) = self.picked().and_then(|part| self.place_of(part)) else { return };
         self.now = Instant::now();
         self.show_side(Side::Ask);
         if self.spent() {
@@ -525,7 +525,7 @@ impl MapView {
         {
             return format!("Ask about step {}, {}", step + 1, short(&hop.name));
         }
-        match (self.selected.filter(|p| !p.rest), &self.scene) {
+        match (self.picked(), &self.scene) {
             (Some(part), Some(scene)) => format!("Ask about {}", scene.items[part.item].title),
             _ => "Ask about this code".into(),
         }

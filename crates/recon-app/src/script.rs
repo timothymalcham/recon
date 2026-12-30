@@ -2,7 +2,8 @@
 //! `RECON_SCRIPT="ready;shot:root;open:crates;wait:600;shot:crates;quit"`.
 //!
 //! Steps: `ready` (wait for the first index), `wait:<ms>`, `fit` (the whole
-//! map), `open:<path>` (look into a part, or `open:*` into the small ones),
+//! map), `open:<path>` (look into a part), `more` (list everything on the
+//! last card, or put it away again),
 //! `close` (go back out), `hover:<path>`, `select:<path>`, `mark` and
 //! `stats:<name>` (frame times since the mark), `dump` (what is on the map,
 //! as text), `shot:<name>` (a PNG in `RECON_SHOTS`, in builds with the
@@ -127,7 +128,7 @@ impl Script {
                     view.press_hot(Hot::Look(Part::default()));
                     self.wait_until = moved;
                 }
-                "open" => match if arg == "*" { view.shown.blocks().map(|b| b.part).find(|p| p.rest) } else { part(view) } {
+                "open" => match part(view) {
                     Some(part) => {
                         view.look_into(part);
                         self.wait_until = moved;
@@ -138,10 +139,14 @@ impl Script {
                     view.look_out();
                     self.wait_until = moved;
                 }
+                "more" => {
+                    view.toggle_full(view.looking);
+                    self.wait_until = moved;
+                }
                 "hover" => {
                     let area = view.area();
-                    match part(view).and_then(|p| view.plan.cell(p)).map(|c| c.rect) {
-                        Some(r) => view.point_to(area.x + r.x + 8.0, area.y + r.y + 8.0),
+                    match part(view).and_then(|p| view.plan.place(p)) {
+                        Some(r) => view.point_to(area.x + r.x + r.w.min(16.0) / 2.0, area.y + r.y + r.h / 2.0),
                         None => eprintln!("script: {arg:?} is not on the map"),
                     }
                     self.wait_until = pause(450);
@@ -154,7 +159,7 @@ impl Script {
                 }
                 "select" => {
                     let part = part(view);
-                    view.select(part);
+                    if part.is_some() { view.select(part) }
                     self.wait_until = pause(450);
                 }
                 "tab" => {
@@ -382,7 +387,7 @@ impl Script {
                     if !view.press_key(arg) {
                         eprintln!("script: the key {arg:?} did nothing");
                     }
-                    self.wait_until = pause(300);
+                    self.wait_until = pause(30);
                 }
                 "press" | "typed" => {
                     let keys: Vec<String> = match verb {
@@ -456,8 +461,8 @@ fn report(name: &str, view: &mut MapView) {
     );
 }
 
-/// What is on the map: each heading, its blocks and the parts drawn in them,
-/// with what is lit or picked out.
+/// What is on the map: each card with what is listed on it, how that has to
+/// do with what is open, and what is lit.
 pub fn dump(view: &MapView) {
     for line in view.describe_guide() {
         eprintln!("{line}");
@@ -465,25 +470,18 @@ pub fn dump(view: &MapView) {
     let crumbs: Vec<String> = view.crumbs().into_iter().map(|c| c.0).collect();
     let facts: Vec<String> = view.facts().into_iter().map(|f| f.0).collect();
     eprintln!("bar: {} | {}", crumbs.join(" / "), facts.join(" | "));
-    eprintln!("map: {} cells, installed {} times", view.plan.cells.len(), view.stats.installs);
+    eprintln!("map: {} cards, installed {} times", view.plan.cards.len(), view.stats.installs);
     if let Some((lit, of)) = &view.lit {
-        eprintln!("lit: {lit:?} in {} cells", of.len());
+        eprintln!("lit: {lit:?} in {} parts", of.len());
     }
-    for band in &view.shown.bands {
-        eprintln!("  {}", if band.name.is_empty() { "-" } else { band.name });
-        for b in &band.blocks {
-            let kids: Vec<String> = view
-                .plan
-                .cells
-                .iter()
-                .filter(|c| c.block == Some(b.part))
-                .map(|c| match b.kids.iter().find(|k| !c.part.rest && k.item == c.part.item) {
-                    Some(k) => format!("{} {}", k.name, crate::scene::compact(c.size)),
-                    None => format!("{} more {}", c.count, crate::scene::compact(c.size)),
-                })
-                .collect();
-            let on = if view.selected == Some(b.part) { "*" } else { "" };
-            eprintln!("    {on}{} {} [{}]", b.name, crate::scene::compact(b.size), kids.join(", "));
+    for card in &view.plan.cards {
+        let (at, scrolled) = (card.rect, if card.height > card.body.h + 0.5 { format!(", {:.0} of {:.0} down", card.scroll, card.height - card.body.h) } else { String::new() });
+        eprintln!("  {:?} {} [{:.0},{:.0} {:.0}x{:.0}{scrolled}] {} boxes", card.kind, card.title, at.x, at.y, at.w, at.h, card.slabs.len());
+        for row in &card.rows {
+            let mark = if row.open { "*" } else { "" };
+            let near = view.touched.get(&row.part).map(|(used, uses)| format!(" used {used}, uses {uses}")).unwrap_or_default();
+            let lit = view.lit.as_ref().and_then(|(_, of)| of.get(&row.part)).map(|n| format!(" lit {n:?}")).unwrap_or_default();
+            eprintln!("    {mark}{} {}{near}{lit}", row.name, crate::scene::compact(row.size));
         }
     }
 }

@@ -1,6 +1,7 @@
 //! What there is to put on the map: every package, directory, file and symbol
-//! as an item, and which of them are drawn for whatever the map is looking
-//! into. No GPUI types: `treemap` lays out what `view` returns.
+//! as an item, what the whole of it divides into, and what is listed on each
+//! card on the way down to whatever is open. No GPUI types: `tree` lays out
+//! what `columns` returns.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -9,16 +10,19 @@ use recon_core::atlas::{Atlas, FileView, NodeKind};
 use recon_core::model::{F_EXPORTED, F_TEST, Prov, SymKind};
 use recon_core::project::PackageKind;
 
-/// How many blocks a view has at most, and how many parts one block is given.
-/// The layout draws fewer of the parts where there is no room for them.
+/// How many blocks the whole repository has at most, and how many parts one
+/// is given. The layout draws fewer of the parts where there is no room.
 const BLOCKS: usize = 26;
 const PARTS: usize = 90;
-/// How many of the smaller parts are drawn when they are looked into.
-const LISTED: usize = 72;
+/// What constants and the like are listed under, the last of a file.
+pub const VALUES: &str = "Values";
+/// How many things on one card are put in the order they use each other. The
+/// smaller ones come after them, by size.
+const ORDERED: usize = 60;
 /// A child with this share of its parent's code is stepped through: a map
 /// that is one box called `src` says nothing.
 const MOST: f64 = 0.7;
-/// A block with less than this share of the view goes in with the other smaller ones.
+/// A block with less than this share of the whole goes in with the other smaller ones.
 const SMALL: f64 = 0.0045;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,8 +57,8 @@ pub struct Item {
     has_symbols: bool,
 }
 
-/// Something drawn on the map: an item, or what is left of an item once its
-/// larger parts have been drawn.
+/// Something drawn on the map: an item, or what is left of an item once the
+/// parts of it there is room for have been drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Part {
     pub item: usize,
@@ -85,8 +89,6 @@ pub struct Block {
     pub size: u64,
     /// Its own parts, largest first.
     pub kids: Vec<Kid>,
-    /// How many parts it has in all, of which only the largest are listed.
-    pub count: usize,
     /// For a block of small things, what they are.
     pub holds: Vec<usize>,
 }
@@ -98,12 +100,10 @@ pub struct Band {
     pub blocks: Vec<Block>,
 }
 
-/// What the map shows of one part of the code.
+/// What the whole repository divides into.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct View {
     pub bands: Vec<Band>,
-    /// Test files under it that are left out of the sizes.
-    pub tests: u32,
 }
 
 impl View {
@@ -113,21 +113,57 @@ impl View {
     pub fn block(&self, part: Part) -> Option<&Block> {
         self.blocks().find(|b| b.part == part)
     }
-    /// The block a part of the map is in, itself if it is one.
-    pub fn block_of(&self, part: Part) -> Option<&Block> {
-        self.block(part).or_else(|| self.blocks().find(|b| (part.rest && b.part == Part::of(part.item)) || b.kids.iter().any(|k| !part.rest && k.item == part.item)))
+}
+
+/// One thing listed on a card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub item: usize,
+    pub name: String,
+    pub size: u64,
+    /// Test code: listed only because it has been gone to, and no part of
+    /// what its card is drawn to the size of.
+    pub test: bool,
+    /// Too small beside the others to be listed until it is asked for.
+    pub small: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    /// Empty where there is only one.
+    pub name: &'static str,
+    pub rows: Vec<Entry>,
+}
+
+/// What is listed of one thing on the way down to what is open: the whole
+/// repository first, then what is open in it, and so on.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Column {
+    pub of: usize,
+    pub title: String,
+    pub size: u64,
+    /// What it is for is known, and is said under its name.
+    pub said: bool,
+    pub sections: Vec<Section>,
+    /// Which of them is open, or picked.
+    pub open: Option<usize>,
+    /// The parts of each, for the whole repository while nothing in it is open.
+    pub inside: HashMap<usize, Vec<Entry>>,
+}
+
+impl Column {
+    pub fn rows(&self) -> impl Iterator<Item = &Entry> {
+        self.sections.iter().flat_map(|s| &s.rows)
     }
 }
 
-/// What a picked part uses and is used by, among the other parts drawn, with
+/// What the picked thing uses and is used by, among all that is listed, with
 /// how many times: established uses only.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Near {
-    pub uses: HashMap<Part, u64>,
-    pub used_by: HashMap<Part, u64>,
-    /// The same for the parts inside each of those: used by it, and using it.
-    pub within: HashMap<Part, (u64, u64)>,
-    /// The same by name, strongest first, whether or not each has room on the map.
+    /// By item: how often it is used by the picked one, and how often it uses it.
+    pub rows: HashMap<usize, (u64, u64)>,
+    /// By name, strongest first.
     pub uses_named: Vec<String>,
     pub used_by_named: Vec<String>,
 }
@@ -311,6 +347,18 @@ impl Scene {
                 None => Some(file_item),
                 Some(p) => item_of[p].filter(|_| own[p] && holds_members(view.syms[p].kind)),
             };
+            // What a type can do is listed with the type, where the file has it.
+            if sym.kind == Impl
+                && let Some(of) = parent_item
+                && let Some(ty) = (0..s).find(|&t| own[t] && view.syms[t].kind.is_type() && view.syms[t].name == sym.name && view.syms[t].parent == sym.parent).and_then(|t| item_of[t])
+            {
+                let lines = (sym.end_line.saturating_sub(sym.line) + 1) as u64;
+                let test = sym.flags & F_TEST != 0 || self.items[of].code == 0;
+                self.items[ty].loc += lines;
+                self.items[ty].code += if test { 0 } else { lines };
+                (own[s], item_of[s]) = (true, Some(ty));
+                continue;
+            }
             let worth = match sym.kind {
                 Const | Variable => sym.flags & F_EXPORTED != 0 && sym.parent.is_none_or(|p| view.syms[p].kind == Module),
                 _ => true,
@@ -357,15 +405,10 @@ impl Scene {
         self.file_syms.insert(file_item, FileSyms { base, item_of, links });
     }
 
-    /// A file with code in it and its own tests beside that.
-    pub fn tests_inside(&self, i: usize) -> bool {
-        self.items[i].kind == Kind::File && self.items[i].code > 0 && self.items[i].children.iter().any(|&c| self.items[c].code == 0)
-    }
+    // ---- what each part divides into ---------------------------------------------------
 
-    // ---- what a view of one part shows ---------------------------------------------
-
-    /// How large an item is drawn when looking into `focus`: by its lines
-    /// that are not test code, unless test code is what is looked into.
+    /// How large an item is drawn as a part of `focus`: by its lines that are
+    /// not test code, unless test code is what is looked into.
     fn size(&self, i: usize, focus: usize) -> u64 {
         let item = &self.items[i];
         if self.items[focus].code == 0 { item.loc } else { item.code }
@@ -429,11 +472,10 @@ impl Scene {
 
     fn block(&self, i: usize, name: String, focus: usize) -> Block {
         let mut parts = self.parts(i, focus);
-        let count = parts.len();
         parts.truncate(PARTS);
         let names = self.names(&parts);
         let kids = parts.iter().zip(names).map(|(&p, name)| Kid { item: p, name, size: self.size(p, focus) }).collect();
-        Block { part: Part::of(i), name, size: self.size(i, focus), kids, count, holds: Vec::new() }
+        Block { part: Part::of(i), name, size: self.size(i, focus), kids, holds: Vec::new() }
     }
 
     /// The names of the largest things in an item, as far as they are known.
@@ -443,48 +485,33 @@ impl Scene {
         self.names(&parts)
     }
 
-    /// What the map shows when looking into a part of the code.
-    pub fn view(&self, focus: Part) -> View {
-        let of = focus.item;
-        let mut parts = self.parts(of, of);
-        let total: u64 = parts.iter().map(|&p| self.size(p, of)).sum();
-        let small = |p: &usize| (self.size(*p, of) as f64) < total as f64 * SMALL;
-        let mut keep = parts.iter().take_while(|p| !small(p)).count().min(BLOCKS);
+    /// What the whole repository divides into.
+    pub fn whole(&self) -> View {
+        let mut parts = self.parts(0, 0);
+        let total: u64 = parts.iter().map(|&p| self.size(p, 0)).sum();
+        let mut keep = parts.iter().take_while(|&&p| self.size(p, 0) as f64 >= total as f64 * SMALL).count().min(BLOCKS);
         if parts.len() - keep < 3 {
             keep = parts.len();
         }
-        let mut rest = parts.split_off(keep);
-        if focus.rest {
-            // Looking into the small things: they are what there is.
-            parts = std::mem::take(&mut rest);
-            parts.truncate(LISTED);
-        }
+        let rest = parts.split_off(keep);
         let names = self.names(&parts);
-        let blocks: Vec<Block> = parts.iter().zip(names).map(|(&p, name)| self.block(p, name, of)).collect();
+        let blocks: Vec<Block> = parts.iter().zip(names).map(|(&p, name)| self.block(p, name, 0)).collect();
         let small = (!rest.is_empty()).then(|| {
-            let what = if rest.iter().all(|&p| matches!(self.items[p].kind, Kind::Package(_))) {
-                "smaller packages"
-            } else if self.items[of].kind == Kind::File {
-                "smaller ones"
-            } else {
-                "smaller parts"
-            };
+            let what = if rest.iter().all(|&p| matches!(self.items[p].kind, Kind::Package(_))) { "smaller packages" } else { "smaller parts" };
             Block {
-                part: Part::rest(of),
+                part: Part::rest(0),
                 name: format!("{} {what}", rest.len()),
-                size: rest.iter().map(|&p| self.size(p, of)).sum(),
-                kids: rest.iter().zip(self.names(&rest)).map(|(&p, name)| Kid { item: p, name, size: self.size(p, of) }).collect(),
-                count: rest.len(),
+                size: rest.iter().map(|&p| self.size(p, 0)).sum(),
+                kids: rest.iter().zip(self.names(&rest)).map(|(&p, name)| Kid { item: p, name, size: self.size(p, 0) }).collect(),
                 holds: rest,
             }
         });
-        let tests = if self.items[of].code == 0 { 0 } else { self.items[of].test_files };
         let packages = blocks.iter().filter(|b| matches!(self.items[b.part.item].kind, Kind::Package(_))).count();
-        if of != 0 || focus.rest || packages < 3 {
+        if packages < 3 {
             let blocks = blocks.into_iter().chain(small).collect();
-            return View { bands: vec![Band { name: "", blocks }], tests };
+            return View { bands: vec![Band { name: "", blocks }] };
         }
-        View { bands: self.bands(blocks, small), tests }
+        View { bands: self.bands(blocks, small) }
     }
 
     /// Sorts packages into those nothing else uses, those more use than they
@@ -538,29 +565,14 @@ impl Scene {
         }
     }
 
-    /// Where on a view an item is: the smallest part drawn that holds it. A
-    /// part with no room of its own is in what is left of its block.
-    pub fn place_in(&self, item: usize, view: &View) -> Option<Part> {
-        for b in view.blocks() {
-            if let Some(&held) = b.holds.iter().find(|&&h| self.within(item, h)) {
-                return Some(if b.kids.iter().any(|k| k.item == held) { Part::of(held) } else { b.part });
-            }
-            if b.part.rest || !self.within(item, b.part.item) {
-                continue;
-            }
-            return Some(match b.kids.iter().find(|k| self.within(item, k.item)) {
-                Some(k) => Part::of(k.item),
-                None if item == b.part.item => b.part,
-                None => Part::rest(b.part.item),
-            });
-        }
-        None
+    /// The block of the whole repository an item is in.
+    pub fn block_in<'a>(&self, item: usize, map: &'a View) -> Option<&'a Block> {
+        map.blocks().find(|b| if b.part.rest { b.holds.iter().any(|&h| self.within(item, h)) } else { self.within(item, b.part.item) })
     }
 
-    /// The outermost block of the whole map an item is in, and its name.
+    /// The outermost block of the whole repository an item is in, and its name.
     pub fn area_of(&self, item: usize, map: &View) -> Option<(Part, String)> {
-        let part = self.place_in(item, map)?;
-        let block = map.block_of(part)?;
+        let block = self.block_in(item, map)?;
         if !block.part.rest {
             return Some((block.part, block.name.clone()));
         }
@@ -569,115 +581,232 @@ impl Scene {
         Some((Part::of(held), self.items[held].title.clone()))
     }
 
-    /// What a picked part uses and what uses it. `map` is the view of the
-    /// whole repository, which what is not on the current view is named by.
-    pub fn near(&self, picked: Part, view: &View, map: &View) -> Near {
-        let mut near = Near::default();
-        if matches!(self.items[picked.item].kind, Kind::Sym(_)) {
-            self.near_symbols(picked.item, view, &mut near);
-            return near;
+    // ---- the way down to one part ------------------------------------------------------
+
+    /// What has to be opened, one after the other, to come to an item, which
+    /// is the last of them. Nothing for one that is stepped through at the
+    /// top: what it holds is listed there already.
+    pub fn path_to(&self, item: usize, map: &View) -> Vec<usize> {
+        let (mut path, mut at) = (Vec::new(), 0);
+        while at != item {
+            let Some(next) = self.row_with(item, at, map) else { break };
+            path.push(next);
+            at = next;
         }
-        // Everything stands for the part drawn for it, or failing that for its
-        // block on the whole map.
-        let nodes = self.atlas.nodes.len();
-        let mut rep: Vec<u32> = (0..nodes as u32).collect();
-        for b in map.blocks().filter(|b| !b.part.rest) {
-            self.stand_for(b.part.item, b.part.item, &mut rep);
-        }
-        for b in map.blocks() {
-            b.holds.iter().for_each(|&h| self.stand_for(h, h, &mut rep));
-        }
-        for b in view.blocks() {
-            b.holds.iter().chain((!b.part.rest).then_some(&b.part.item)).for_each(|&h| self.stand_for(h, h, &mut rep));
-        }
-        let home = view.block_of(picked).map(|b| b.part);
-        let inside = home.is_some_and(|h| h != picked);
-        if let Some(b) = home.and_then(|h| view.block(h)).filter(|_| inside) {
-            b.kids.iter().for_each(|k| self.stand_for(k.item, k.item, &mut rep));
-        }
-        // In the other blocks each part answers for itself too, so that only
-        // those that have to do with it are lit.
-        let mut block_of: HashMap<usize, usize> = HashMap::new();
-        for b in view.blocks().filter(|b| !b.part.rest && Some(b.part) != home) {
-            for k in b.kids.iter().filter(|k| k.item < nodes) {
-                self.stand_for(k.item, k.item, &mut rep);
-                block_of.insert(k.item, b.part.item);
-            }
-        }
-        let me = match view.block(picked) {
-            Some(b) if b.part.rest => {
-                let of = b.holds.clone();
-                of.iter().for_each(|&h| self.stand_for(h, nodes.min(of[0]), &mut rep));
-                of.first().copied().unwrap_or(0)
-            }
-            _ => picked.item,
-        };
-        // Whether it is used, the block or package at the other end, how many
-        // times, and which parts of that block.
-        type End = (bool, usize);
-        let mut ends: HashMap<End, (u64, Vec<(usize, u64)>)> = HashMap::new();
-        for l in self.atlas.lift(&rep) {
-            let (out, at) = if l.from as usize == me { (true, l.to as usize) } else if l.to as usize == me { (false, l.from as usize) } else { continue };
-            let end = ends.entry((out, block_of.get(&at).copied().unwrap_or(at))).or_default();
-            end.0 += l.weight;
-            end.1.push((at, l.weight));
-        }
-        let mut ends: Vec<(End, (u64, Vec<(usize, u64)>))> = ends.into_iter().collect();
-        ends.sort_by_key(|(end, sum)| (std::cmp::Reverse(sum.0), *end));
-        // Most of what one thing uses is a handful of others; what follows
-        // from a use or two is not worth lighting half the map for.
-        let most = |of: &mut dyn Iterator<Item = u64>| of.max().unwrap_or(0) / 200;
-        let floor = |out: bool| most(&mut ends.iter().filter(|e| e.0.0 == out).map(|e| e.1.0));
-        let (floor_out, floor_in) = (floor(true), floor(false));
-        for ((out, other), (weight, inner)) in ends {
-            if weight <= if out { floor_out } else { floor_in } || other == 0 {
-                continue;
-            }
-            let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
-            // Test code is not on the map.
-            if self.items[other].code > 0 || self.items[me].code == 0 {
-                named.push(self.items[other].title.clone());
-            }
-            if let Some(part) = self.place_in(other, view) {
-                let block = view.block_of(part).map(|b| b.part);
-                let part = if block == home && inside { part } else { block.unwrap_or(part) };
-                *parts.entry(part).or_default() += weight;
-                for (at, times) in inner {
-                    // What is in none of its parts is with what is left of it.
-                    let cell = if at == part.item && !part.rest { Part::rest(at) } else { Part::of(at) };
-                    let sums = near.within.entry(cell).or_default();
-                    *if out { &mut sums.0 } else { &mut sums.1 } += times;
-                }
-            }
-        }
-        near
+        path
     }
 
-    fn near_symbols(&self, picked: usize, view: &View, near: &mut Near) {
-        let Some(syms) = self.file_of(picked).and_then(|f| self.file_syms.get(&f)) else { return };
-        let home = view.block_of(Part::of(picked)).map(|b| b.part);
-        let mut sums: HashMap<(bool, usize), u64> = HashMap::new();
-        for &(from, to, count) in &syms.links {
-            let (Some(from), Some(to)) = (syms.item_of[from], syms.item_of[to]) else { continue };
-            let (a, b) = (self.within(from, picked), self.within(to, picked));
-            match (a, b) {
-                (true, false) => *sums.entry((true, to)).or_default() += count as u64,
-                (false, true) => *sums.entry((false, from)).or_default() += count as u64,
+    /// Which of the parts of `of` an item is in.
+    fn row_with(&self, item: usize, of: usize, map: &View) -> Option<usize> {
+        let listed = if of == 0 { map.blocks().flat_map(|b| if b.part.rest { b.holds.clone() } else { vec![b.part.item] }).collect() } else { self.parts(of, of) };
+        if let Some(&row) = listed.iter().find(|&&r| self.within(item, r)) {
+            return Some(row);
+        }
+        // Test code is not among them. What is stepped through is passed by.
+        let mut at = of;
+        loop {
+            at = self.items[at].children.iter().copied().find(|&c| self.within(item, c))?;
+            if !listed.iter().any(|&l| self.within(l, at)) {
+                return Some(at);
+            }
+        }
+    }
+
+    /// Whether there is anything to list of an item, once its file has been read.
+    pub fn holds_any(&self, i: usize) -> bool {
+        !self.parts(i, i).is_empty()
+    }
+
+    /// What is listed on each card on the way down: the whole repository,
+    /// then the parts of each thing on the path. The last on the path has a
+    /// card of its own unless there is nothing in it.
+    pub fn columns(&self, path: &[usize], map: &View) -> Vec<Column> {
+        let mut out = vec![self.first_column(path.first().copied(), map)];
+        for (n, &of) in path.iter().enumerate() {
+            if self.holds_any(of) {
+                out.push(self.column(of, path.get(n + 1).copied()));
+            }
+        }
+        out
+    }
+
+    fn entry(&self, item: usize, name: String, focus: usize) -> Entry {
+        Entry { item, name, size: self.size(item, focus), test: false, small: false }
+    }
+
+    fn first_column(&self, open: Option<usize>, map: &View) -> Column {
+        let mut sections: Vec<Section> = map
+            .bands
+            .iter()
+            .map(|band| Section {
+                name: band.name,
+                rows: band
+                    .blocks
+                    .iter()
+                    .flat_map(|b| {
+                        let of = |item, name: &str, size| Entry { item, name: name.to_string(), size, test: false, small: b.part.rest };
+                        if b.part.rest { b.kids.iter().map(|k| of(k.item, &k.name, k.size)).collect() } else { vec![of(b.part.item, &b.name, b.size)] }
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.add_test(open, 0, &mut sections);
+        let mut inside = HashMap::new();
+        if open.is_none() {
+            // Worked out for all of them at once, since each time goes
+            // through every use there is.
+            let blocks: Vec<&Block> = map.blocks().filter(|b| !b.part.rest && !b.kids.is_empty()).collect();
+            let all: Vec<usize> = blocks.iter().flat_map(|b| b.kids.iter().map(|k| k.item)).collect();
+            let links = self.links_between(&all);
+            for b in blocks {
+                let kids: Vec<usize> = b.kids.iter().map(|k| k.item).collect();
+                let names: HashMap<usize, &str> = b.kids.iter().map(|k| (k.item, k.name.as_str())).collect();
+                let kids = if self.items[b.part.item].kind == Kind::File { kids } else { self.arranged(kids, &links) };
+                inside.insert(b.part.item, kids.into_iter().map(|k| self.entry(k, names[&k].to_string(), 0)).collect());
+            }
+        }
+        Column { of: 0, title: String::new(), size: self.items[0].code, said: false, sections, open, inside }
+    }
+
+    fn column(&self, of: usize, open: Option<usize>) -> Column {
+        let parts = self.parts(of, of);
+        let item = &self.items[of];
+        let order = match item.kind {
+            Kind::File | Kind::Sym(_) => parts,
+            _ => {
+                let links = self.links_between(&parts[..parts.len().min(ORDERED)]);
+                self.arranged(parts, &links)
+            }
+        };
+        let names = self.names(&order);
+        let rows = order.iter().zip(names).map(|(&p, name)| self.entry(p, name, of));
+        let mut sections: Vec<Section> = Vec::new();
+        if item.kind == Kind::File {
+            let mut kinds = [("Types", Vec::new()), ("Functions", Vec::new()), (VALUES, Vec::new())];
+            for row in rows {
+                use SymKind::*;
+                let n = match self.items[row.item].kind {
+                    Kind::Sym(Function | Method | Macro) => 1,
+                    Kind::Sym(Const | Variable) => 2,
+                    _ => 0,
+                };
+                kinds[n].1.push(row);
+            }
+            sections.extend(kinds.into_iter().filter(|k| !k.1.is_empty()).map(|(name, rows)| Section { name, rows }));
+            if let [only] = &mut sections[..] {
+                only.name = "";
+            }
+        } else {
+            sections.push(Section { name: "", rows: rows.collect() });
+        }
+        self.add_test(open, of, &mut sections);
+        let title = self.names(&[of]).remove(0);
+        let size = if item.code > 0 { item.code } else { item.loc };
+        Column { of, title, size, said: false, sections, open, inside: HashMap::new() }
+    }
+
+    /// Lists test code that has been gone to, which is otherwise left out.
+    fn add_test(&self, open: Option<usize>, of: usize, sections: &mut Vec<Section>) {
+        let Some(open) = open.filter(|&o| !sections.iter().any(|s| s.rows.iter().any(|r| r.item == o))) else { return };
+        let row = Entry { size: self.items[open].loc, test: true, ..self.entry(open, self.items[open].title.clone(), of) };
+        match sections.last_mut() {
+            Some(last) => last.rows.push(row),
+            None => sections.push(Section { name: "", rows: vec![row] }),
+        }
+    }
+
+    /// How often each of these uses each of the others, by its files.
+    fn links_between(&self, of: &[usize]) -> Vec<(usize, usize, u64)> {
+        // Everything else stands for nothing.
+        let mut rep: Vec<u32> = vec![0; self.atlas.nodes.len()];
+        for &i in of {
+            self.stand_for(i, i, &mut rep);
+        }
+        self.atlas.lift(&rep).into_iter().filter(|l| l.from != 0 && l.to != 0).map(|l| (l.from as usize, l.to as usize, l.weight)).collect()
+    }
+
+    /// Puts parts in the order they use each other, those that use the most
+    /// of the others first. They come largest first, and beyond the first
+    /// [`ORDERED`] stay so.
+    fn arranged(&self, mut parts: Vec<usize>, links: &[(usize, usize, u64)]) -> Vec<usize> {
+        let after = parts.split_off(parts.len().min(ORDERED));
+        // Where a program starts comes before all it holds, whatever is known
+        // to use it: a crate's `lib.rs` is named by every file in it.
+        let starts = |&i: &usize| matches!(self.items[i].title.as_str(), "main.rs" | "lib.rs" | "main.py" | "__main__.py" | "main.ts" | "main.js");
+        let (mut out, parts): (Vec<usize>, Vec<usize>) = parts.into_iter().partition(starts);
+        let at: HashMap<usize, usize> = parts.iter().enumerate().map(|(n, &p)| (p, n)).collect();
+        let links: Vec<(usize, usize, u64)> = links.iter().filter_map(|l| Some((*at.get(&l.0)?, *at.get(&l.1)?, l.2))).collect();
+        out.extend(crate::order::users_first(parts.len(), &links).into_iter().map(|n| parts[n]));
+        out.extend(after);
+        out
+    }
+
+    /// What a picked item uses and what uses it, among everything listed.
+    /// Inside a file these are functions and types; on the cards before that,
+    /// what has to do with the file.
+    pub fn near(&self, picked: usize, columns: &[Column]) -> Near {
+        let mut near = Near::default();
+        let nodes = self.atlas.nodes.len();
+        let outer = self.file_of(picked).unwrap_or(picked);
+        // Two rows never hold each other, but for those the picked one is in.
+        let apart = |row: usize, of: usize| !self.within(row, of) && !self.within(of, row);
+        let mut rep: Vec<u32> = vec![0; nodes];
+        for row in columns.iter().flat_map(Column::rows).filter(|r| r.item < nodes && apart(r.item, outer)) {
+            self.stand_for(row.item, row.item, &mut rep);
+        }
+        self.stand_for(outer, outer, &mut rep);
+        let mut sums: HashMap<usize, (u64, u64)> = HashMap::new();
+        for l in self.atlas.lift(&rep) {
+            match (l.from as usize, l.to as usize) {
+                (0, _) | (_, 0) => {}
+                (from, to) if from == outer => sums.entry(to).or_default().0 += l.weight,
+                (from, to) if to == outer => sums.entry(from).or_default().1 += l.weight,
                 _ => {}
             }
         }
-        let mut sums: Vec<((bool, usize), u64)> = sums.into_iter().filter(|s| !self.within(picked, s.0.1)).collect();
-        sums.sort_by_key(|s| (std::cmp::Reverse(s.1), s.0));
-        for ((out, other), times) in sums {
-            let (parts, named) = if out { (&mut near.uses, &mut near.uses_named) } else { (&mut near.used_by, &mut near.used_by_named) };
-            named.push(self.items[other].title.clone());
-            if let Some(part) = self.place_in(other, view) {
-                let block = view.block_of(part).map(|b| b.part);
-                *parts.entry(if block == home { part } else { block.unwrap_or(part) }).or_default() += times;
-                let sums = near.within.entry(part).or_default();
-                *if out { &mut sums.0 } else { &mut sums.1 } += times;
-            }
+        // Most of what one thing uses is a handful of others; what follows
+        // from a use or two is not worth marking half of them for.
+        let floor = |of: fn(&(u64, u64)) -> u64| sums.values().map(of).max().unwrap_or(0) / 200;
+        let (out, back) = (floor(|s| s.0), floor(|s| s.1));
+        for s in sums.values_mut() {
+            *s = (if s.0 > out { s.0 } else { 0 }, if s.1 > back { s.1 } else { 0 });
         }
+        sums.retain(|_, s| *s != (0, 0));
+        if outer != picked {
+            let mut own: HashMap<usize, (u64, u64)> = HashMap::new();
+            let rows: HashSet<usize> = columns.iter().flat_map(Column::rows).map(|r| r.item).filter(|&r| r >= nodes && apart(r, picked)).collect();
+            let row_of = |mut i: usize| loop {
+                if rows.contains(&i) {
+                    return Some(i);
+                }
+                i = self.items[i].parent?;
+            };
+            for &(from, to, count) in self.file_syms.get(&outer).map_or(&[][..], |s| &s.links) {
+                let Some(syms) = self.file_syms.get(&outer) else { break };
+                let (Some(from), Some(to)) = (syms.item_of[from], syms.item_of[to]) else { continue };
+                match (self.within(from, picked), self.within(to, picked)) {
+                    (true, false) => row_of(to).into_iter().for_each(|r| own.entry(r).or_default().0 += count as u64),
+                    (false, true) => row_of(from).into_iter().for_each(|r| own.entry(r).or_default().1 += count as u64),
+                    _ => {}
+                }
+            }
+            (near.uses_named, near.used_by_named) = self.by_name(&own);
+            near.rows = own;
+        } else {
+            (near.uses_named, near.used_by_named) = self.by_name(&sums);
+        }
+        near.rows.extend(sums);
+        near
+    }
+
+    /// The names of what is used, and of what uses, strongest first.
+    fn by_name(&self, sums: &HashMap<usize, (u64, u64)>) -> (Vec<String>, Vec<String>) {
+        let list = |of: fn(&(u64, u64)) -> u64| {
+            let mut rows: Vec<(u64, usize)> = sums.iter().map(|(&i, s)| (of(s), i)).filter(|r| r.0 > 0).collect();
+            rows.sort_by_key(|r| (std::cmp::Reverse(r.0), r.1));
+            rows.into_iter().map(|r| self.items[r.1].title.clone()).collect()
+        };
+        (list(|s| s.0), list(|s| s.1))
     }
 }
 
@@ -712,6 +841,10 @@ mod tests {
         view.blocks().map(|b| b.name.as_str()).collect()
     }
 
+    fn listed(column: &Column) -> Vec<&str> {
+        column.rows().map(|r| r.name.as_str()).collect()
+    }
+
     #[test]
     fn one_large_folder_is_stepped_through_and_tests_take_no_room() {
         let (scene, store, root) = made(
@@ -725,44 +858,51 @@ mod tests {
                 ("tests/test_all.py", lines(5000)),
             ],
         );
-        let view = scene.view(Part::default());
-        assert_eq!(named(&view), ["api", "core", "run.py"].map(|n| if n == "run.py" { "tools" } else { n }));
-        assert_eq!(view.tests, 1);
-        let api = view.blocks().next().unwrap();
+        let map = scene.whole();
+        assert_eq!(named(&map), ["api", "core", "tools"]);
+        let api = map.blocks().next().unwrap();
         assert_eq!(api.kids.iter().map(|k| (k.name.as_str(), k.size)).collect::<Vec<_>>(), [("a.py", 301), ("b.py", 101)]);
-        // Looking into the tests, they are what there is.
-        let tests = scene.find("tests").unwrap();
-        assert_eq!(scene.view(Part::of(tests)).blocks().map(|b| b.size).sum::<u64>(), 5001);
-        // Where a file is on this view.
+        // The way down to a file, which starts below what is stepped through.
         let m = scene.file_item("src/core/model/m.py").unwrap();
-        assert_eq!(scene.items[scene.place_in(m, &view).unwrap().item].key, "src/core/model");
-        assert_eq!(scene.place_in(scene.file_item("tests/test_all.py").unwrap(), &view), None);
+        let path = scene.path_to(m, &map);
+        assert_eq!(path.iter().map(|&i| scene.items[i].key.as_str()).collect::<Vec<_>>(), ["src/core", "src/core/model", "src/core/model/m.py"]);
+        assert!(scene.path_to(scene.find("src").unwrap(), &map).is_empty());
+        let columns = scene.columns(&path[..2], &map);
+        assert_eq!(columns.iter().map(listed).collect::<Vec<_>>(), [vec!["api", "core", "tools"], vec!["a.py", "model"], vec!["m.py"]]);
+        assert_eq!((columns[0].open, columns[1].open, columns[2].open), (Some(path[0]), Some(path[1]), None));
+        // Tests are listed once they are gone to, and take up nothing.
+        let tests = scene.path_to(scene.file_item("tests/test_all.py").unwrap(), &map);
+        assert_eq!(tests.len(), 2);
+        let columns = scene.columns(&tests[..1], &map);
+        let last = columns[0].rows().last().unwrap();
+        assert_eq!((last.name.as_str(), last.test, last.size), ("tests", true, 5001));
+        assert_eq!(columns[1].rows().map(|r| (r.size, r.test)).collect::<Vec<_>>(), [(5001, false)]);
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn small_things_go_in_one_block_that_can_be_looked_into() {
+    fn small_things_are_listed_last_and_said_to_be_small() {
         let mut files: Vec<(String, String)> = (0..30).map(|n| (format!("d{n:02}/a.py"), lines(2 + n))).collect();
         files.push(("big/a.py".into(), lines(9000)));
         files.push(("other/a.py".into(), lines(8000)));
         let files: Vec<(&str, String)> = files.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
         let (scene, store, root) = made("small", &files);
-        let view = scene.view(Part::default());
-        assert_eq!(named(&view), ["big", "other", "30 smaller parts"]);
-        // Each has a cell of its own in the block they share.
-        let d03 = scene.place_in(scene.file_item("d03/a.py").unwrap(), &view).unwrap();
-        assert_eq!((scene.items[d03.item].key.as_str(), d03.rest), ("d03", false));
-        assert_eq!(view.block_of(d03).map(|b| b.part), Some(Part::rest(0)));
-        let inside = scene.view(Part::rest(0));
-        assert_eq!(inside.blocks().count(), 30);
-        assert!(inside.blocks().all(|b| !b.part.rest));
+        let map = scene.whole();
+        assert_eq!(named(&map), ["big", "other", "30 smaller parts"]);
+        let columns = scene.columns(&[], &map);
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].rows().map(|r| r.small).collect::<Vec<_>>(), [vec![false; 2], vec![true; 30]].concat());
+        assert_eq!(columns[0].inside.len(), 2);
+        let d03 = scene.file_item("d03/a.py").unwrap();
+        assert_eq!(scene.path_to(d03, &map).len(), 2);
+        assert_eq!(scene.block_in(d03, &map).map(|b| b.part), Some(Part::rest(0)));
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn a_picked_part_lights_what_it_uses_and_what_uses_it() {
+    fn a_picked_part_marks_what_it_uses_and_what_uses_it() {
         let call = |from: &str| format!("from {from} import thing\n\ndef thing():\n    pass\n\ndef go():\n    thing()\n{}", lines(80));
         let (mut scene, store, root) = made(
             "near",
@@ -771,32 +911,55 @@ mod tests {
                 ("lib/__init__.py", String::new()),
                 ("db/__init__.py", String::new()),
                 ("web/a.py", "from lib.a import thing\n\ndef page():\n    thing()\n".to_string() + &lines(100)),
-                ("lib/a.py", "from db.a import run\n\ndef thing():\n    run()\n\ndef other():\n    thing()\n".to_string() + &lines(100)),
+                ("lib/a.py", "from db.a import run\nfrom lib.b import low\n\ndef thing():\n    run()\n    low()\n\ndef other():\n    thing()\n".to_string() + &lines(100)),
+                ("lib/b.py", "def low():\n    pass\n".to_string() + &lines(300)),
                 ("db/a.py", "def run():\n    pass\n".to_string() + &lines(100)),
                 ("alone/a.py", call("nowhere")),
             ],
         );
-        let view = scene.view(Part::default());
-        let lib = Part::of(scene.find("lib").unwrap());
-        let near = scene.near(lib, &view, &view);
-        assert_eq!(near.uses.keys().map(|p| scene.items[p.item].title.as_str()).collect::<Vec<_>>(), ["db"]);
-        assert_eq!(near.used_by_named, ["web"]);
-        // In each, the file that has to do with it.
-        let mut within: Vec<(&str, (u64, u64))> = near.within.iter().map(|(p, sums)| (scene.items[p.item].key.as_str(), *sums)).collect();
-        within.sort();
-        assert!(matches!(within[..], [("db/a.py", (1.., 0)), ("web/a.py", (0, 1..))]), "{within:?}");
-        assert_eq!(scene.largest(lib.item, 5)[0], "a.py");
-        // Inside a file, one function lights the others.
+        let map = scene.whole();
+        let lib = scene.find("lib").unwrap();
+        let near = scene.near(lib, &scene.columns(&[lib], &map));
+        assert_eq!((near.uses_named, near.used_by_named), (vec!["db".to_string()], vec!["web".to_string()]));
+        assert_eq!(scene.largest(lib, 5)[0], "b.py");
+        // What uses the other comes first, though it is the smaller.
         let file = scene.file_item("lib/a.py").unwrap();
         let read = recon_core::atlas::file_view(&store, scene.items[file].file.unwrap()).unwrap();
         assert!(scene.needs_file(file).is_some());
         scene.set_file(file, &read);
         assert!(scene.needs_file(file).is_none());
+        let columns = scene.columns(&[lib, file], &map);
+        assert_eq!(listed(&columns[1])[..2], ["a.py", "b.py"]);
+        // A file marks what it has to do with on every card, packages too.
+        let near = scene.near(file, &columns);
+        let mut said: Vec<(&str, bool, bool)> = near.rows.iter().map(|(&i, s)| (scene.items[i].key.as_str(), s.0 > 0, s.1 > 0)).collect();
+        said.sort();
+        assert_eq!(said, [("db", true, false), ("lib/b.py", true, false), ("web", false, true)]);
+        // Inside a file, one function marks the others.
         let thing = read.syms.iter().find(|s| s.name == "thing").unwrap().id;
-        let thing = scene.sym_item(file, thing).unwrap();
-        let inside = scene.view(Part::of(file));
-        let near = scene.near(Part::of(thing), &inside, &view);
+        let near = scene.near(scene.sym_item(file, thing).unwrap(), &columns);
         assert_eq!((near.uses_named.len(), near.used_by_named), (0, vec!["other".to_string()]));
+        assert!(near.rows.contains_key(&scene.find("db").unwrap()));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_type_is_listed_with_what_it_can_do_and_apart_from_functions() {
+        let code = "pub struct Map {\n    a: u32,\n}\n\nimpl Map {\n    pub fn new() -> Map {\n        Map { a: 0 }\n    }\n}\n\npub fn go() -> Map {\n    Map::new()\n}\n";
+        let (mut scene, store, root) = made("types", &[("src/lib.rs", code.to_string()), ("Cargo.toml", "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".into())]);
+        let file = scene.file_item("src/lib.rs").unwrap();
+        let read = recon_core::atlas::file_view(&store, scene.items[file].file.unwrap()).unwrap();
+        scene.set_file(file, &read);
+        let map = scene.whole();
+        let columns = scene.columns(&scene.path_to(file, &map), &map);
+        let last = columns.last().unwrap();
+        assert_eq!(last.sections.iter().map(|s| (s.name, s.rows.iter().map(|r| (r.name.as_str(), r.size)).collect())).collect::<Vec<(_, Vec<_>)>>(), [("Types", vec![("Map", 8)]), ("Functions", vec![("go", 3)])]);
+        // Its functions are on its own card, and going to one goes through it.
+        let new = scene.sym_item(file, read.syms.iter().find(|s| s.name == "new").unwrap().id).unwrap();
+        let path = scene.path_to(new, &map);
+        assert_eq!(scene.items[path[path.len() - 2]].title, "Map");
+        assert_eq!(listed(scene.columns(&path, &map).last().unwrap()), ["new"]);
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }

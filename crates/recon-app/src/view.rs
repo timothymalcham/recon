@@ -1,7 +1,6 @@
 //! Draws the window: the bar, the map, the path being read, the panel on the
 //! right and what comes up over them. What there is to draw is in `canvas`.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
@@ -10,20 +9,15 @@ use gpui::{
 };
 use recon_core::index::Stage;
 
-use crate::canvas::{BAR_H, DOORS_H, DoorCard, FOOT_H, Hot, How, Lit, MINI, MINI_SCALE, MOTION, MapView, SetHit, Side};
-use crate::geom::{Rect, ease};
+use crate::canvas::{BAR_H, DoorCard, FOOT_H, Hot, MINI, MapView, SetHit, Side};
+use crate::geom::Rect;
 use crate::guide::{Small, SmallCell, Tab};
 use crate::pen::{BODY, Face, SMALL, TITLE};
-use crate::scene::{Kind, Part, View, commas, compact, lines};
+use crate::scene::{Kind, Part, compact};
 use crate::settings::Choice;
 use crate::surface::{self, BUTTON_H, button, clipped, raise, ring, round, rule, shadow, wedge, wire};
 use crate::theme::*;
-use crate::treemap::{Cell, HEAD};
 use crate::way::Way;
-
-/// While the map is gone into or come out of, the names on the old one are
-/// gone by this far through it, and those on the new one start to come.
-const HANDOVER: f32 = 0.4;
 
 /// How much is left of what goes and how much there is of what comes, when
 /// one fills the window after the other. Most of the first is gone before
@@ -37,81 +31,10 @@ fn turned(t: f32) -> (f32, f32) {
 const IN: f32 = 10.0;
 const APART: f32 = 18.0;
 
-/// How one cell of the map is drawn besides where it is.
-#[derive(Clone)]
-struct Look {
-    level: Tint,
-    strong: bool,
-    alpha: f32,
-    /// How much of its words is to be seen, whatever is seen of the rest.
-    ink: f32,
-    /// Something else is picked out.
-    back: bool,
-    /// Only its name and what is said of it, without what it is for.
-    brief: bool,
-    ring: bool,
-    /// Said of it in place of its size: the first of these there is room for.
-    said: Option<(Vec<String>, Tint)>,
-}
-
-impl Look {
-    fn new(level: Tint, strong: bool) -> Look {
-        Look { level, strong, alpha: 1.0, ink: 1.0, back: false, brief: false, ring: false, said: None }
-    }
-
-    fn tint(&self, tint: Tint) -> Hsla {
-        if self.back { col(TEXT, self.ink * BACK_INK) } else { col(tint, self.ink) }
-    }
-
-    /// What is said in `room`, if anything fits.
-    fn say(&self, size: &str, room: f32, pen: &crate::pen::Pen, window: &mut Window) -> Option<(SharedString, Hsla)> {
-        let own = [size.to_string()];
-        let (says, tint) = self.said.as_ref().map_or((&own[..], SOFT), |(says, tint)| (&says[..], *tint));
-        let said = says.iter().map(|s| SharedString::from(s.clone())).find(|s| pen.width(s, Face::Plain, SMALL, window) <= room)?;
-        Some((said, self.tint(tint)))
-    }
-}
-
-/// How often one thing uses another, in words: the whole of it, and shorter
-/// for where there is less room.
-fn used_said(by: &str, short: &str, me: Option<&str>, n: u64) -> Vec<String> {
-    let times = if n == 1 { "once".to_string() } else { format!("{} times", commas(n)) };
-    let brief = times.clone();
-    me.map(|me| format!("{by} {me} {times}")).into_iter().chain([format!("{short} {times}"), brief]).collect()
-}
-
-/// So many files, and what they do.
-fn files_said(n: u32, one: &str, many: &str) -> Vec<String> {
-    let (files, does) = if n == 1 { ("1 file".to_string(), one) } else { (format!("{n} files"), many) };
-    vec![format!("{files} {does}"), files]
-}
-
 /// Choices offered for the token limit.
 const CAPS: [(Option<i64>, &str); 4] = [(Some(100_000), "100k"), (Some(300_000), "300k"), (Some(1_000_000), "1M"), (None, "No limit")];
 
 impl MapView {
-    /// Where every cell of the map is at this moment, by what it is of.
-    pub(crate) fn rects_now(&self) -> HashMap<Part, Rect> {
-        // What is left of the smaller parts goes by the name of their block: the block has it.
-        self.plan.cells.iter().filter(|c| c.block != Some(c.part)).map(|c| (c.part, self.rect_now(c).0)).collect()
-    }
-
-    /// Where a cell of the map is at this moment, and how much of it is to be seen.
-    fn rect_now(&self, cell: &Cell) -> (Rect, f32) {
-        let Some(turn) = &self.turn else { return (cell.rect, 1.0) };
-        let t = ease(self.now.saturating_duration_since(turn.start).as_secs_f32() / MOTION.as_secs_f32());
-        let Rect { w, h, .. } = self.map_area();
-        let whole = Rect { x: 0.0, y: 0.0, w, h };
-        match &turn.how {
-            How::Slide(from) => match from.get(&cell.part).filter(|_| cell.block != Some(cell.part)) {
-                Some(from) => (from.toward(&cell.rect, t), 1.0),
-                None => (cell.rect, t),
-            },
-            How::Into(at) => (cell.rect.carried(&whole, &at.toward(&whole, t)), t),
-            How::Out(at) => (cell.rect.carried(at, &whole.toward(at, t)), t),
-        }
-    }
-
     pub(crate) fn paint(&mut self, whole: Bounds<Pixels>, hitbox: &Hitbox, window: &mut Window, cx: &mut App) {
         let begun = Instant::now();
         let gap = self.stats.last_start.map(|at| begun.duration_since(at).as_secs_f32() * 1000.0);
@@ -128,7 +51,6 @@ impl MapView {
             self.paint_waiting(window, cx);
         } else {
             let area = self.area();
-            self.write_blurbs(window);
             self.place_doors(window);
             clipped(window, &area, |window| self.paint_middle(&area, window, cx));
             let bar = self.bar_rect();
@@ -195,10 +117,10 @@ impl MapView {
 
     /// The whole map drawn small, with what the page is about picked out.
     fn small(&self) -> Small {
-        let cells = self.mini.cells.iter().filter(|c| c.block.is_none()).map(|c| {
-            let on = self.page_lit.get(&c.part);
-            let name = self.map.block(c.part).map(|b| b.name.clone().into()).unwrap_or_default();
-            SmallCell { rect: c.rect, name, on: on.is_some(), writes: self.guide.tab == Tab::Tables && on.is_some_and(|n| n.0 > 0) }
+        let cells = self.mini.iter().map(|&(part, rect)| {
+            let on = self.page_lit.get(&part);
+            let name = self.map.block(part).map(|b| b.name.clone().into()).unwrap_or_default();
+            SmallCell { rect, name, on: on.is_some(), writes: self.guide.tab == Tab::Tables && on.is_some_and(|n| n.0 > 0) }
         });
         Small { cells: cells.collect() }
     }
@@ -227,7 +149,7 @@ impl MapView {
     /// One of the doors to a page, over the whole map. It looks like the
     /// buttons and not like the blocks under it: it goes somewhere else.
     #[allow(clippy::too_many_arguments)]
-    fn paint_door(&self, area: &Rect, card: &DoorCard, at: &Rect, alpha: f32, ink: f32, window: &mut Window, cx: &mut App) {
+    pub(crate) fn paint_door(&self, area: &Rect, card: &DoorCard, at: &Rect, alpha: f32, ink: f32, window: &mut Window, cx: &mut App) {
         let r = Rect { x: area.x + at.x, y: area.y + at.y, ..*at };
         let (pen, door) = (&self.pen, &card.door);
         button(window, &r, self.hot_hover == Some(Hot::Page(door.tab)), alpha);
@@ -236,244 +158,6 @@ impl MapView {
             let wide = pen.text(&door.title.into(), Face::Plain, r.x + 14.0, y, BODY, col(TEXT, ink), window, cx);
             pen.text(&card.count, Face::Plain, r.x + 22.0 + wide, y, BODY, col(SOFT, ink), window, cx);
             surface::chevron(window, r.x + r.w - 14.0, r.y + r.h / 2.0, false, col(SOFT, ink));
-        });
-    }
-
-    fn look_of(&self, cell: &Cell) -> Look {
-        let part = cell.part;
-        let block = cell.block.unwrap_or(part);
-        let mut level = if cell.block.is_some() { 2 } else { 1 };
-        let over = self.hover.filter(|_| !self.playing());
-        let mut look = Look::new(L1, cell.block.is_none() && !part.rest);
-        // What stands on something that is raised is raised with it, by as
-        // much: a part is always lighter than the block under it.
-        if cell.block.is_some() {
-            level += usize::from(self.selected == Some(block)) + usize::from(over == Some(block));
-        }
-        if let Some(picked) = self.selected {
-            let home = self.plan.cell(picked).map(|c| c.block.unwrap_or(c.part));
-            let inside = home != Some(picked);
-            if part == picked {
-                level += 1;
-                look.ring = true;
-            } else if (part == home.unwrap_or(part) && cell.block.is_none() && home.is_some()) || (home == Some(block) && !inside) {
-                // The block it is in, or its own parts.
-            } else {
-                look.brief = true;
-                let whole = cell.block.is_none() || home == Some(block);
-                let (used, uses) = if whole {
-                    (self.near.uses.get(&part).copied().unwrap_or(0), self.near.used_by.get(&part).copied().unwrap_or(0))
-                } else {
-                    self.touched.get(&part).copied().unwrap_or((0, 0))
-                };
-                if used + uses == 0 {
-                    look.back = true;
-                } else {
-                    // Which of the two uses the other, and how often, in words.
-                    let me = self.scene.as_ref().filter(|_| !picked.rest).map(|s| s.items[picked.item].title.clone());
-                    let me = me.filter(|_| whole);
-                    look.said = Some((if used >= uses { used_said("Used by", "Used", me.as_deref(), used) } else { used_said("Uses", "Uses it", me.as_deref(), uses) }, TEXT));
-                    if !cell.open {
-                        level = level.max(if cell.block.is_some() { 3 } else { 2 });
-                    }
-                }
-            }
-        } else if let Some((lit, of)) = &self.lit {
-            match of.get(&part) {
-                None => look.back = true,
-                Some(_) if cell.open => {}
-                Some(&(first, second)) => {
-                    level = 3;
-                    look.strong = true;
-                    look.said = match lit {
-                        Lit::Table if first > 0 => Some((files_said(first, "writes it", "write it"), WRITES)),
-                        Lit::Table => Some((files_said(second, "reads it", "read it"), SOFT)),
-                        Lit::Changed => Some((files_said(first, "changed", "changed"), SOFT)),
-                        Lit::Domain => None,
-                    };
-                }
-            }
-        }
-        if over == Some(part) {
-            level += 1;
-        }
-        if look.back {
-            look.alpha = BACK;
-        }
-        look.level = [L1, L2, L3, L4][(level - 1).min(3)];
-        look
-    }
-
-    fn paint_map(&mut self, area: &Rect, alpha: f32, window: &mut Window, cx: &mut App) {
-        // What is being gone away from fades first, so that two sets of
-        // names are never read at once.
-        if let Some(turn) = &self.turn
-            && !matches!(turn.how, How::Slide(_))
-        {
-            let t = ease(self.now.saturating_duration_since(turn.start).as_secs_f32() / MOTION.as_secs_f32());
-            let whole = Rect { x: 0.0, y: 0.0, w: area.w, h: area.h };
-            let fade = (1.0 - t * 1.8).max(0.0) * alpha;
-            let ink = (1.0 - t / HANDOVER).max(0.0) * alpha;
-            for cell in &turn.plan.cells {
-                let r = match &turn.how {
-                    How::Into(at) => cell.rect.carried(at, &at.toward(&whole, t)),
-                    How::Out(at) => cell.rect.carried(&whole, &whole.toward(at, t)),
-                    How::Slide(_) => cell.rect,
-                };
-                let level = if cell.block.is_some() { L2 } else { L1 };
-                let look = Look { alpha: fade, ink, ..Look::new(level, cell.block.is_none()) };
-                self.paint_cell(area, &turn.view, cell, &r, &look, turn.blurbs.get(&cell.part), window, cx);
-            }
-            for card in &turn.doors {
-                let r = match &turn.how {
-                    How::Into(at) => card.rect.carried(at, &at.toward(&whole, t)),
-                    How::Out(at) => card.rect.carried(&whole, &whole.toward(at, t)),
-                    How::Slide(_) => card.rect,
-                };
-                self.paint_door(area, card, &r, fade, ink, window, cx);
-            }
-        }
-        let fresh = if self.turn.as_ref().is_some_and(|t| !matches!(t.how, How::Slide(_))) { self.plan.cells.first().map_or(1.0, |c| self.rect_now(c).1) } else { 1.0 };
-        // The names on it come once those that were there have gone.
-        let told = |seen: f32| ((seen - HANDOVER) / (1.0 - HANDOVER)).clamp(0.0, 1.0);
-        for (name, x, y) in &self.plan.heads {
-            self.pen.text(&(*name).into(), Face::Strong, area.x + x, area.y + y + 3.0, TITLE, col(TEXT, told(fresh) * alpha), window, cx);
-        }
-        for card in &self.doors {
-            let r = match self.turn.as_ref().map(|t| (&t.how, t.start)) {
-                Some((How::Out(at), start)) => {
-                    let t = ease(self.now.saturating_duration_since(start).as_secs_f32() / MOTION.as_secs_f32());
-                    let whole = Rect { x: 0.0, y: 0.0, w: area.w, h: area.h };
-                    card.rect.carried(at, &whole.toward(at, t))
-                }
-                _ => card.rect,
-            };
-            self.paint_door(area, card, &r, fresh * alpha, told(fresh) * alpha, window, cx);
-        }
-        let mut rung = None;
-        for cell in &self.plan.cells {
-            let (r, seen) = self.rect_now(cell);
-            let mut look = self.look_of(cell);
-            look.alpha *= seen * alpha;
-            look.ink = told(seen) * alpha;
-            self.paint_cell(area, &self.shown, cell, &r, &look, self.abouts.blurbs.get(&cell.part), window, cx);
-            if look.ring && cell.block != Some(cell.part) {
-                rung = Some((r, if cell.block.is_some() { 4.0 } else { 8.0 }, look.alpha));
-            }
-        }
-        // Over everything, since the parts of a block come after it.
-        if let Some((r, radius, a)) = rung {
-            ring(window, &Rect { x: area.x + r.x + 1.0, y: area.y + r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, radius, a);
-        }
-        if self.plan.cells.is_empty() && self.turn.is_none() {
-            let y = area.y + 16.0 + if self.doors.is_empty() { 0.0 } else { DOORS_H };
-            self.pen.text(&"There is no Rust, Python, TypeScript or JavaScript here to map.".into(), Face::Plain, area.x + 24.0, y, BODY, col(SOFT, alpha), window, cx);
-        }
-        if self.guide.tab == Tab::Map && !self.playing() {
-            let doors = self.doors.iter().map(|c| (Rect { x: area.x + c.rect.x, y: area.y + c.rect.y, ..c.rect }, Hot::Page(c.door.tab)));
-            self.hot.extend(doors);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_cell(&self, area: &Rect, view: &View, cell: &Cell, at: &Rect, look: &Look, blurb: Option<&crate::about::Blurb>, window: &mut Window, cx: &mut App) {
-        let r = Rect { x: area.x + at.x, y: area.y + at.y, ..*at };
-        let a = look.alpha;
-        if a < 0.01 || !r.intersects(area) {
-            return;
-        }
-        let pen = &self.pen;
-        raise(window, &r, look.level, if cell.block.is_some() { 4.0 } else { 8.0 }, a);
-        // What the next click goes into has the mark of what goes somewhere.
-        const INTO: f32 = 16.0;
-        let into = look.ring && (cell.part.rest || self.scene.as_ref().is_some_and(|s| s.openable(cell.part.item)));
-        // Cut to the room it will have, so that a name does not flicker
-        // through every shorter form of itself as its cell grows.
-        let (w, h) = (cell.rect.w, cell.rect.h);
-        let words = |window: &mut Window, draw: &mut dyn FnMut(&mut Window)| {
-            // Only what is moving can be smaller than its words.
-            if (at.w - w).abs() < 0.5 && (at.h - h).abs() < 0.5 { draw(window) } else { clipped(window, &r, |window| draw(window)) }
-        };
-        // There is room for one note, and what is said of it now comes first.
-        let blurb = blurb.filter(|_| !look.back && !look.brief && look.said.is_none());
-        let soft = blurb.map_or(0.0, |b| b.seen(self.now)) * look.ink;
-        let body = |window: &mut Window, cx: &mut App| {
-            for (x, y, line) in blurb.iter().flat_map(|b| &b.lines) {
-                pen.text(line, Face::Plain, r.x + x, r.y + y, SMALL, col(SOFT, soft), window, cx);
-            }
-        };
-        let Some(block) = cell.block else {
-            let Some(b) = view.block(cell.part) else { return };
-            if h < 20.0 || w < 40.0 {
-                return;
-            }
-            // In the middle of one that is only a strip.
-            let top = if h < HEAD + 6.0 { ((h - BODY.line) / 2.0).floor() } else { 11.0 };
-            // What stands for several has no name of its own.
-            let (face, tint) = if cell.part.rest && !look.strong { (Face::Plain, SOFT) } else { (Face::Strong, TEXT) };
-            let into = into && pen.width(&b.name.clone().into(), face, BODY, window) <= w - 24.0 - INTO;
-            let w = if into { w - INTO } else { w };
-            let name = pen.fit(&b.name, face, BODY, w - 24.0, window);
-            let wide = pen.width(&name, face, BODY, window);
-            let size = lines(compact(cell.size));
-            // One drawn without its parts says how many there are, if it can.
-            let full = format!("{size} in {} parts", b.count);
-            let room = w - 32.0 - wide;
-            let long = !cell.open && !cell.part.rest && b.count > 1 && pen.width(&full.clone().into(), Face::Plain, SMALL, window) <= room;
-            let beside = look.say(if long { &full } else { &size }, room, pen, window);
-            let under = if beside.is_none() && !cell.open && h >= HEAD + 20.0 && blurb.is_none_or(|b| b.lines.is_empty()) { look.say(&size, w - 20.0, pen, window) } else { None };
-            let x = 20.0 + wide;
-            let said_w = beside.as_ref().map_or(0.0, |s| pen.width(&s.0, Face::Plain, SMALL, window));
-            // All of what it says of itself, or none.
-            let headline = blurb.and_then(|b| b.headline.as_ref()).filter(|said| beside.is_some() && x + said_w + 16.0 + pen.width(said, Face::Plain, SMALL, window) <= w - 12.0);
-            words(window, &mut |window| {
-                pen.text(&name, face, r.x + 12.0, r.y + top, BODY, look.tint(tint), window, cx);
-                if let Some((said, ink)) = &beside {
-                    pen.text(said, Face::Plain, r.x + x, r.y + top + 1.5, SMALL, *ink, window, cx);
-                }
-                if let Some((said, ink)) = &under {
-                    pen.text(said, Face::Plain, r.x + 12.0, r.y + HEAD - 6.0, SMALL, *ink, window, cx);
-                }
-                if let Some(headline) = headline {
-                    pen.text(headline, Face::Plain, r.x + x + said_w + 16.0, r.y + top + 1.5, SMALL, col(SOFT, soft), window, cx);
-                }
-                body(window, cx);
-                if into {
-                    surface::chevron(window, r.x + r.w - 16.0, r.y + top + BODY.line / 2.0, false, col(TEXT, look.ink));
-                }
-            });
-            return;
-        };
-        if h <= 17.0 {
-            return;
-        }
-        let rest = cell.part.rest;
-        let name = if rest {
-            // Where no part has a cell of its own, these are not more: they are all.
-            let all = view.block(block).is_some_and(|b| b.count == cell.count);
-            format!("{} {}", cell.count, if all { "parts" } else { "more" })
-        } else {
-            view.block(block).and_then(|b| b.kids.iter().find(|k| k.item == cell.part.item)).map(|k| k.name.clone()).unwrap_or_default()
-        };
-        let face = if look.strong { Face::Strong } else { Face::Plain };
-        let into = into && pen.width(&name.clone().into(), face, BODY, window) <= w - 16.0 - INTO;
-        let cut = pen.fit(&name, face, BODY, w - 16.0, window);
-        // Three letters and an ellipsis say nothing.
-        if cut.as_ref() != name && cut.chars().count() < 5 {
-            return;
-        }
-        // Its size is what it is drawn at, and is said when it is pointed at.
-        let says = look.said.as_ref().filter(|_| h >= 48.0).and_then(|_| look.say("", w - 16.0, pen, window));
-        let top = if h < 44.0 { ((h - BODY.line) / 2.0).floor() } else { 8.0 };
-        words(window, &mut |window| {
-            pen.text(&cut, face, r.x + 10.0, r.y + top, BODY, look.tint(if rest && !look.strong { SOFT } else { TEXT }), window, cx);
-            if let Some((said, ink)) = &says {
-                pen.text(said, Face::Plain, r.x + 10.0, r.y + 27.0, SMALL, *ink, window, cx);
-            }
-            body(window, cx);
-            if into {
-                surface::chevron(window, r.x + r.w - 14.0, r.y + top + BODY.line / 2.0, false, col(TEXT, look.ink));
-            }
         });
     }
 
@@ -564,17 +248,16 @@ impl MapView {
             let r = Rect { x: area.x + 16.0, y: area.y + area.h - 16.0 - MINI.1, w: MINI.0, h: MINI.1 };
             raise(window, &r, L1, 6.0, alpha);
             // One of the smaller packages is lit as the block they share.
-            let block = |lane: &crate::way::Lane| lane.part.and_then(|p| self.map.block_of(p)).map(|b| b.part);
+            let block = |lane: &crate::way::Lane| lane.part.and_then(|p| self.scene.as_ref()?.block_in(p.item, &self.map)).map(|b| b.part);
             let current = way.lanes.get(way.lane_of.get(head.round() as usize).copied().unwrap_or(0)).and_then(block);
-            for cell in self.mini.cells.iter().filter(|c| c.block.is_none()) {
-                let on = way.lanes.iter().any(|l| block(l) == Some(cell.part));
-                let c = cell.rect;
-                let c = Rect { x: r.x + c.x / MINI_SCALE, y: r.y + c.y / MINI_SCALE, w: (c.w / MINI_SCALE).max(1.0), h: (c.h / MINI_SCALE).max(1.0) };
-                round(window, &c, 1.5, col(if on { L4 } else { L2 }, alpha));
-                // Where the reader is has the ring it has everywhere, and no more.
-                if Some(cell.part) == current {
-                    surface::outline(window, &c, 1.5, 1.0, col(ACCENT, alpha));
-                }
+            const EDGE: f32 = 10.0;
+            let (kx, ky) = ((r.w - EDGE * 2.0) / r.w, (r.h - EDGE * 2.0) / r.h);
+            for &(part, c) in &self.mini {
+                let on = way.lanes.iter().any(|l| block(l) == Some(part));
+                let c = Rect { x: r.x + EDGE + c.x * kx, y: r.y + EDGE + c.y * ky, w: c.w * kx, h: (c.h * ky).max(1.0) };
+                // Where the reader is has the colour it has on the map.
+                let tint = if Some(part) == current { ACCENT } else if on { L4 } else { L2 };
+                round(window, &c, 1.0, col(tint, alpha));
             }
             hot.push((r, Hot::Look(Part::default())));
         }
@@ -824,15 +507,12 @@ impl MapView {
         let foot = Rect { y: area.y + area.h - FOOT_H, h: FOOT_H, ..*area };
         let y = foot.y + 4.0;
         let mut buttons: Vec<(&str, Hot)> = Vec::new();
-        if let (Some(part), Some(scene)) = (self.selected.filter(|_| self.guide.tab == Tab::Map), &self.scene) {
+        if let (Some(part), Some(scene)) = (self.picked(), &self.scene) {
             let kind = &scene.items[part.item].kind;
-            if part.rest || scene.openable(part.item) {
-                buttons.push(("Look inside", Hot::Open));
-            }
             if self.selected_function().is_some() {
                 buttons.push(("Paths from here", Hot::Paths));
             }
-            if !part.rest && matches!(kind, Kind::File | Kind::Sym(_)) && !self.code_open() {
+            if matches!(kind, Kind::File | Kind::Sym(_)) && !self.code_open() {
                 buttons.push(("Read the code", Hot::Show(Side::Code)));
             }
             // Last, clear of the others: it is the one that uses tokens.
@@ -897,8 +577,8 @@ impl MapView {
                     Side::Code => {
                         let none = if self.playing() {
                             "The code of this step is not in the index."
-                        } else if self.selected.is_some() {
-                            "Look inside to choose a file or a function to read."
+                        } else if self.picked().is_some() {
+                            "Pick a file or a function to read it here."
                         } else {
                             "Pick a route to read its code."
                         };

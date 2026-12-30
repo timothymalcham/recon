@@ -107,6 +107,28 @@ fn rust_follows_modules_declared_types_and_return_types() {
 }
 
 #[test]
+fn what_a_module_in_a_file_brings_in_is_seen_from_there() {
+    let r = build(
+        "inline",
+        &[
+            ("Cargo.toml", "[package]\nname = \"t\"\nversion = \"0.1.0\"\n"),
+            ("src/main.rs", "mod part;\nmod other;\npub fn top() {}\nfn main() { part::own(); }\n"),
+            ("src/other.rs", "pub fn far() {}\npub fn further() {}\n"),
+            (
+                "src/part.rs",
+                "pub fn own() {}\n\nmod tests {\n    use super::*;\n    use super::own as mine;\n    use super::super::other::far;\n\n    fn check() { own(); far(); }\n    fn renamed() { mine(); }\n}\n",
+            ),
+        ],
+    );
+    // `super` in `mod tests` is the file, which is no use of what the file is in.
+    assert!(!r.file_dep("src/part.rs", "src/main.rs"));
+    assert!(r.file_dep("src/part.rs", "src/other.rs"));
+    assert_eq!(r.edge("check", "", "own"), Some(RESOLVED));
+    assert_eq!(r.edge("check", "", "far"), Some(RESOLVED));
+    assert_eq!(r.edge("renamed", "", "own"), Some(RESOLVED));
+}
+
+#[test]
 fn a_place_is_found_by_line_path_name_or_directory() {
     let r = build(
         "place",

@@ -5,6 +5,7 @@
 
 mod about;
 mod canvas;
+mod cards;
 mod changed;
 mod chat;
 mod drawer;
@@ -19,13 +20,14 @@ mod saved;
 mod scene;
 mod script;
 mod notes;
+mod order;
 mod session;
 mod settings;
 mod surface;
 mod syntax;
 mod theme;
 mod timeline;
-mod treemap;
+mod tree;
 mod view;
 mod way;
 

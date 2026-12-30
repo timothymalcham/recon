@@ -26,7 +26,7 @@ pub fn is_light() -> bool {
 pub struct Tint(usize);
 
 /// The dark value and the light one.
-const PALETTE: [(u32, u32); 19] = [
+const PALETTE: [(u32, u32); 21] = [
     (0x0a0b0c, 0xbfc5ce),
     (0x141518, 0xd3d8df),
     (0x1f2125, 0xe3e7ec),
@@ -46,6 +46,8 @@ const PALETTE: [(u32, u32); 19] = [
     (0x5c616b, 0x7d848f),
     (0x000000, 0x141923),
     (0xf0a24e, 0xe06a00),
+    (0x1a1c1f, 0xdce1e7),
+    (0x0a0b0c, 0x15171b),
 ];
 
 /// The surfaces, lowest first: the ground, the panels, what stands on a
@@ -75,12 +77,13 @@ pub const WIRE: Tint = Tint(16);
 pub const SHADOW: Tint = Tint(17);
 /// The same as [`WRITES`] where it is a dot or a wire and not words.
 pub const WRITES_MARK: Tint = Tint(18);
+/// Every other row of a list, so that the eye keeps to one across a card.
+pub const BAND: Tint = Tint(19);
+/// What is written on the accent.
+pub const ON_ACCENT: Tint = Tint(20);
 
 /// How far back something steps while something else is picked out.
 pub const BACK: f32 = 0.4;
-/// And how far back its words do, which are still to be read.
-pub const BACK_INK: f32 = 0.7;
-
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
     TOPS[level.0.clamp(1, 4) - 1]
@@ -137,24 +140,18 @@ mod tests {
         }
     }
 
-    /// One colour with so much of it over another.
-    fn over(top: u32, under: u32, alpha: f32) -> u32 {
-        [16, 8, 0].iter().fold(0, |all, s| {
-            let part = |c: u32| ((c >> s) & 0xff) as f32;
-            all | ((part(top) * alpha + part(under) * (1.0 - alpha)).round() as u32) << s
-        })
+    #[test]
+    fn a_banded_row_is_told_from_the_card_and_from_what_is_raised_off_it() {
+        for look in 0..2 {
+            let [card, band, over] = [L1, BAND, L2].map(|t| light(both(t)[look]));
+            assert!(card < band && band < over);
+        }
     }
 
     #[test]
-    fn what_has_stepped_back_can_still_be_read() {
+    fn a_name_can_be_read_on_the_accent() {
         for look in 0..2 {
-            let of = |tint: Tint| both(tint)[look];
-            let block = over(of(L1), of(L0), BACK);
-            let part = over(of(L2), block, BACK);
-            for under in [block, part] {
-                let ratio = contrast(over(of(TEXT), under, BACK_INK), under);
-                assert!(ratio >= 4.5, "{ratio:.2} on {under:06x}");
-            }
+            assert!(contrast(both(ON_ACCENT)[look], both(ACCENT)[look]) >= 4.5);
         }
     }
 
@@ -172,7 +169,7 @@ mod tests {
     fn text_can_be_read_on_every_surface_it_is_written_on() {
         for look in 0..2 {
             for text in [TEXT, SOFT, ACCENT_TEXT, WRITES] {
-                for level in [L0, L1, L2, L3, WRITES_LINE] {
+                for level in [L0, L1, BAND, L2, L3, WRITES_LINE] {
                     // Nothing about writing is written on the ground.
                     if (text, level) == (WRITES, L0) {
                         continue;

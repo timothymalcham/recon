@@ -69,7 +69,13 @@ impl Visitor for RustV {
             "use_declaration" => {
                 let flags = if has_child(n, "visibility_modifier") { I_REEXPORT } else { 0 };
                 if let Some(arg) = n.child_by_field_name("argument") {
+                    let before = cx.out.imports.len();
                     parse_use(cx, arg, "", flags);
+                    let inline = inline_mods(cx, n);
+                    if !inline.is_empty() {
+                        let own = cx.out.imports.split_off(before);
+                        cx.out.imports.extend(own.into_iter().filter_map(|i| seen_from_file(i, &inline)));
+                    }
                 }
                 return false;
             }
@@ -434,6 +440,45 @@ fn join(prefix: &str, rest: &str) -> String {
     } else {
         format!("{prefix}::{rest}")
     }
+}
+
+/// The modules written out in this file that a node is in, outermost first.
+fn inline_mods(cx: &Ctx, n: Node) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = n.parent();
+    while let Some(p) = at {
+        if p.kind() == "mod_item" {
+            out.push(cx.field_text(p, "name").to_string());
+        }
+        at = p.parent();
+    }
+    out.reverse();
+    out
+}
+
+/// An import inside a module of the file, as it would be written at the top
+/// of the file, which is where imports are read from: the `super` of
+/// `mod tests` is the file itself, and not what the file is in. None if it
+/// brings in only what the file has already.
+fn seen_from_file(mut import: Import, inline: &[String]) -> Option<Import> {
+    let mut segs: Vec<&str> = import.module.split("::").filter(|s| !s.is_empty()).collect();
+    if segs.first() == Some(&"self") {
+        segs.remove(0);
+    } else if segs.first() != Some(&"super") {
+        return Some(import);
+    }
+    let up = segs.iter().take_while(|s| **s == "super").count();
+    let path: Vec<&str> = if up > inline.len() {
+        segs[inline.len()..].to_vec()
+    } else {
+        let kept = inline[..inline.len() - up].iter().map(String::as_str);
+        std::iter::once("self").chain(kept).chain(segs[up..].iter().copied()).collect()
+    };
+    if path == ["self"] && (import.name == "*" || import.name == import.alias) {
+        return None;
+    }
+    import.module = path.join("::");
+    Some(import)
 }
 
 fn parse_use(cx: &mut Ctx, n: Node, prefix: &str, flags: u8) {
