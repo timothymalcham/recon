@@ -446,3 +446,26 @@ fn a_table_says_which_entry_points_come_to_it() {
     assert_eq!(query::tables_said(&flow.tables, 3), "reads User");
     assert!(!flow.boundaries.is_empty());
 }
+
+#[test]
+fn a_name_is_found_by_any_part_of_it_and_the_nearest_comes_first() {
+    let many: String = (0..80).map(|n| format!("class UserThing{n}:\n    pass\n\n")).collect();
+    let repo = build(
+        "named",
+        &[
+            ("app/things.py", many.as_str()),
+            ("app/users.py", "def get_user_by_id():\n    pass\n\ndef user():\n    pass\n\ndef superuser():\n    pass\n\ndef user_count():\n    pass\n\nclass Store:\n    def open_user(self):\n        pass\n"),
+            ("tests/test_users.py", "def user():\n    pass\n"),
+        ],
+    );
+    let (found, all) = query::called(&repo.store, "User", false, 4).unwrap();
+    // However many types are called that too, and with test code last.
+    assert_eq!((found.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), all), (vec!["user", "user_count", "open_user", "superuser"], 6));
+    assert_eq!((found[0].path.as_str(), found[2].full()), ("app/users.py", "Store::open_user".to_string()));
+    let (types, all) = query::called(&repo.store, "store", true, 5).unwrap();
+    assert_eq!((types.len(), all, types[0].full()), (1, 1, "Store".to_string()));
+    // Every word, in any order, and `_` is only itself.
+    assert_eq!(query::called(&repo.store, "id get", false, 5).unwrap().1, 1);
+    assert_eq!(query::called(&repo.store, "r_c", false, 5).unwrap().1, 1);
+    assert_eq!(query::called(&repo.store, "%", false, 5).unwrap().1, 0);
+}

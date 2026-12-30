@@ -27,6 +27,10 @@ const PART: (f32, f32) = (64.0, 30.0);
 pub const HEAD: f32 = 38.0;
 /// A name longer than this may be cut.
 const LONG: f32 = 160.0;
+/// And in a block that would show little of what is in it, one longer than this.
+const CUT: f32 = 80.0;
+/// What says how many more there are is at least this wide beside the others.
+const REST: f32 = 86.0;
 /// A block is divided into this many at most: more are not read, only looked at.
 const MOST: usize = 30;
 
@@ -183,8 +187,22 @@ pub fn plan(view: &View, w: f32, h: f32) -> Plan {
 }
 
 /// The parts of a block: the larger ones by size, and one cell for all the
-/// rest, which is never most of it.
+/// rest, which is never most of it. Where whole names would leave most of
+/// the block out, long ones are cut.
 fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
+    let (mut cells, left) = divided(block, area, LONG);
+    if left * 2 > block.size {
+        let (cut, less) = divided(block, area, CUT);
+        if less < left {
+            cells = cut;
+        }
+    }
+    out.append(&mut cells);
+}
+
+/// The parts of a block with this much room for a name at the most, and how
+/// much of it is in none of them.
+fn divided(block: &crate::scene::Block, area: Rect, longest: f32) -> (Vec<Cell>, u64) {
     let cell = |part, r: Rect, size, count| Cell { part, block: Some(block.part), rect: snapped(Rect { x: r.x + 2.0, y: r.y + 2.0, w: r.w - 4.0, h: r.h - 4.0 }), size, count, open: false };
     let total = block.count.max(block.kids.len());
     let mut shown: Vec<usize> = (0..block.kids.len().min(MOST)).collect();
@@ -198,9 +216,11 @@ fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
         if count > 0 && left > 0 {
             if shown.is_empty() {
                 over = Some(area);
-            } else if area.w * share >= PART.0 && area.w > area.h {
-                kids.w -= area.w * share;
-                over = Some(Rect { x: area.x + kids.w, w: area.w * share, ..area });
+            } else if area.w > area.h && (area.w * share >= REST || area.h < PART.1 * 2.0 + 8.0) {
+                // Beside the others, as it has to be where only one row fits.
+                let w = (area.w * share).max(REST);
+                kids.w = (kids.w - w).max(1.0);
+                over = Some(Rect { x: area.x + kids.w, w, ..area });
             } else {
                 let h = (area.h * share).max(PART.1);
                 kids.h -= h;
@@ -210,11 +230,12 @@ fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
         let sizes: Vec<f32> = shown.iter().map(|&k| block.kids[k].size as f32).collect();
         let rects = squarify(&sizes, &kids);
         // The smallest of those without room for theirs goes in with the rest.
-        let short = |(&k, r): (&usize, &Rect)| r.w - 4.0 < PART.0.max(wide(&block.kids[k].name)) || r.h - 4.0 < PART.1 || r.w * r.h < ROOM;
+        let short = |(&k, r): (&usize, &Rect)| r.w - 4.0 < PART.0.max(wide(&block.kids[k].name).min(longest)) || r.h - 4.0 < PART.1 || r.w * r.h < ROOM;
         if let Some(n) = shown.iter().zip(&rects).rposition(short) {
             shown.remove(n);
             continue;
         }
+        let mut out = Vec::new();
         // Where nothing has room, a box that says only how many there are is
         // a box too many: the block is drawn whole.
         if let Some(r) = over.filter(|_| !shown.is_empty() || count == 1 && !block.part.rest) {
@@ -225,7 +246,7 @@ fn parts(block: &crate::scene::Block, area: Rect, out: &mut Vec<Cell>) {
             }
         }
         out.extend(shown.iter().map(|&k| &block.kids[k]).zip(rects).map(|(kid, r)| cell(Part::of(kid.item), r, kid.size, 0)));
-        return;
+        return (out, left);
     }
 }
 
@@ -318,5 +339,25 @@ mod tests {
         let inside = plan.at(rest.rect.x + 2.0, rest.rect.y + 2.0).unwrap();
         assert_eq!(inside.part, Part::rest(1));
         assert_eq!(plan.at(2.0, 2.0), None);
+    }
+
+    #[test]
+    fn a_low_block_shows_what_fits_in_one_row() {
+        let mut out = Vec::new();
+        parts(&block(1, &[250; 50]), Rect { x: 0.0, y: 0.0, w: 270.0, h: 40.0 }, &mut out);
+        assert!(out.iter().any(|c| !c.part.rest) && out.iter().any(|c| c.part.rest), "{out:?}");
+        assert!(out.iter().all(|c| c.rect.x + c.rect.w <= 270.0 && c.rect.y + c.rect.h <= 40.0));
+    }
+
+    #[test]
+    fn a_long_name_does_not_leave_a_block_empty() {
+        let mut long = block(1, &[1200, 500, 400, 300, 200, 100]);
+        for kid in &mut long.kids {
+            kid.name = format!("features.repository.with-a-long-name-{}.ts", kid.item);
+        }
+        let mut out = Vec::new();
+        parts(&long, Rect { x: 0.0, y: 0.0, w: 230.0, h: 150.0 }, &mut out);
+        assert!(out.iter().filter(|c| !c.part.rest).count() >= 2, "{out:?}");
+        assert!(out.iter().any(|c| c.part == Part::of(long.kids[0].item)));
     }
 }

@@ -12,7 +12,7 @@ use recon_core::index::Stage;
 
 use crate::canvas::{BAR_H, DOORS_H, DoorCard, FOOT_H, Hot, How, Lit, MINI, MINI_SCALE, MOTION, MapView, SetHit, Side};
 use crate::geom::{Rect, ease};
-use crate::guide::{Small, Tab};
+use crate::guide::{Small, SmallCell, Tab};
 use crate::pen::{BODY, Face, SMALL, TITLE};
 use crate::scene::{Kind, Part, View, commas, compact, lines};
 use crate::settings::Choice;
@@ -76,7 +76,7 @@ impl Look {
 /// for where there is less room.
 fn used_said(by: &str, short: &str, me: Option<&str>, n: u64) -> Vec<String> {
     let times = if n == 1 { "once".to_string() } else { format!("{} times", commas(n)) };
-    let brief = format!("{short} {}\u{d7}", commas(n));
+    let brief = times.clone();
     me.map(|me| format!("{by} {me} {times}")).into_iter().chain([format!("{short} {times}"), brief]).collect()
 }
 
@@ -197,9 +197,10 @@ impl MapView {
     fn small(&self) -> Small {
         let cells = self.mini.cells.iter().filter(|c| c.block.is_none()).map(|c| {
             let on = self.page_lit.get(&c.part);
-            (c.rect, if on.is_some() { L4 } else { L2 }, self.guide.tab == Tab::Tables && on.is_some_and(|n| n.0 > 0))
+            let name = self.map.block(c.part).map(|b| b.name.clone().into()).unwrap_or_default();
+            SmallCell { rect: c.rect, name, on: on.is_some(), writes: self.guide.tab == Tab::Tables && on.is_some_and(|n| n.0 > 0) }
         });
-        Small { size: (MINI.0 * MINI_SCALE, MINI.1 * MINI_SCALE), cells: cells.collect() }
+        Small { cells: cells.collect() }
     }
 
     // ---- the map -----------------------------------------------------------------
@@ -450,7 +451,7 @@ impl MapView {
         let name = if rest {
             // Where no part has a cell of its own, these are not more: they are all.
             let all = view.block(block).is_some_and(|b| b.count == cell.count);
-            if w < 80.0 { format!("+{}", cell.count) } else { format!("{} {}", cell.count, if all { "parts" } else { "more" }) }
+            format!("{} {}", cell.count, if all { "parts" } else { "more" })
         } else {
             view.block(block).and_then(|b| b.kids.iter().find(|k| k.item == cell.part.item)).map(|k| k.name.clone()).unwrap_or_default()
         };

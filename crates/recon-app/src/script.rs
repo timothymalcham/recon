@@ -479,7 +479,7 @@ pub fn dump(view: &MapView) {
                 .filter(|c| c.block == Some(b.part))
                 .map(|c| match b.kids.iter().find(|k| !c.part.rest && k.item == c.part.item) {
                     Some(k) => format!("{} {}", k.name, crate::scene::compact(c.size)),
-                    None => format!("+{} {}", c.count, crate::scene::compact(c.size)),
+                    None => format!("{} more {}", c.count, crate::scene::compact(c.size)),
                 })
                 .collect();
             let on = if view.selected == Some(b.part) { "*" } else { "" };

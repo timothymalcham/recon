@@ -59,6 +59,54 @@ pub fn search(store: &Store, query: &str, limit: usize) -> Result<Vec<Hit>> {
     Ok(hits)
 }
 
+/// Something in the code that is called what was looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Called {
+    pub id: i64,
+    pub name: String,
+    /// The type it belongs to, if it does.
+    pub owner: String,
+    pub path: String,
+    pub line: u32,
+}
+
+impl Called {
+    /// Its name with that of what it belongs to.
+    pub fn full(&self) -> String {
+        if self.owner.is_empty() { self.name.clone() } else { format!("{}::{}", self.owner, self.name) }
+    }
+}
+
+/// The functions, or with `types` the types, whose names hold every word of
+/// `wanted`, and how many there are in all. What is called just that comes
+/// first, then what starts with it, and test code last.
+pub fn called(store: &Store, wanted: &str, types: bool, most: usize) -> Result<(Vec<Called>, usize)> {
+    let words: Vec<String> = wanted.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let like = |w: &str| w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let kinds = if types { "4, 5, 6, 8, 9, 10" } else { "2, 3" };
+    let holds: Vec<String> = (0..words.len()).map(|n| format!("AND s.name LIKE ?{} ESCAPE '\\'", n + 3)).collect();
+    let mut stmt = store.conn.prepare_cached(&format!(
+        "SELECT s.id, s.name, COALESCE(CASE WHEN p.kind IN (4, 5, 6, 7, 8, 9, 10) THEN p.name END, ''), f.path, s.start_line, COUNT(*) OVER ()
+         FROM symbols s JOIN files f ON f.id = s.file_id LEFT JOIN symbols p ON p.id = s.parent_id
+         WHERE s.kind IN ({kinds}) {}
+         ORDER BY (f.flags | s.flags | COALESCE(p.flags, 0)) & 2, s.name LIKE ?1 ESCAPE '\\' DESC, s.name LIKE ?1 || '%' ESCAPE '\\' DESC, LENGTH(s.name), s.name, f.path, s.start_line
+         LIMIT ?2",
+        holds.join(" ")
+    ))?;
+    let mut given: Vec<rusqlite::types::Value> = vec![like(&words[0]).into(), (most as i64).into()];
+    given.extend(words.iter().map(|w| format!("%{}%", like(w)).into()));
+    let mut all = 0;
+    let rows = stmt.query_map(rusqlite::params_from_iter(given), |r| {
+        all = r.get::<_, i64>(5)? as usize;
+        Ok(Called { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)?, path: r.get(3)?, line: r.get(4)? })
+    })?;
+    let found = rows.collect::<rusqlite::Result<_>>()?;
+    Ok((found, all))
+}
+
 /// A file's symbols as an indented outline. Doc comments are dropped first, then
 /// private items, when the outline would exceed `budget` tokens.
 pub fn outline(store: &Store, path: &str, budget: usize) -> Result<String> {

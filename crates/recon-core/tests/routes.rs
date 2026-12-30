@@ -141,7 +141,7 @@ urlpatterns = [path("only-in-tests/", views.index)]
             "/admin/ -> (site/urls.py)",
             "/blog/ -> index",
             "/blog/<int:pk>/ -> PostDetail",
-            "/blog/archive/(?P<year>[0-9]{4})/ -> archive",
+            "/blog/archive/{year}/ -> archive",
             "/blog/new/ -> create",
         ]
     );

@@ -806,8 +806,17 @@ fn looks_minified(src: &[u8]) -> bool {
 
 pub fn is_test_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
-    lower.split('/').any(|seg| {
-        matches!(seg, "test" | "tests" | "__tests__" | "testing" | "e2e" | "benches" | "fixtures")
+    let segs: Vec<&str> = lower.split('/').collect();
+    // `flows.e2e.ts`, `api.e2e-spec.ts`, `flags.integration-test.ts`.
+    let marked = |file: &str| {
+        let parts: Vec<&str> = file.split('.').collect();
+        parts.len() > 2 && parts[1..parts.len() - 1].iter().any(|p| matches!(*p, "e2e" | "cy") || p.ends_with("-test") || p.ends_with("-spec") || p.ends_with("-e2e"))
+    };
+    // The folder an app keeps its browser tests in is called after what runs
+    // them; the package of that name is the thing itself.
+    let runner = |n: usize| matches!(segs[n], "playwright" | "cypress") && n + 1 < segs.len() && (n == 0 || segs[n - 1] != "packages");
+    marked(segs[segs.len() - 1]) || (0..segs.len()).any(runner) || segs.iter().any(|&seg| {
+        matches!(seg, "test" | "tests" | "__tests__" | "__mocks__" | "__fixtures__" | "testing" | "e2e" | "benches" | "fixtures")
             || seg.starts_with("test_")
             || seg.contains(".test.")
             || seg.contains(".spec.")
@@ -866,6 +875,12 @@ mod tests {
             "web/parts/tests.ts",
             "conftest.py",
             "app/conftest.py",
+            "apps/web/playwright/login.e2e.ts",
+            "apps/web/playwright/lib/users.ts",
+            "cypress/support/commands.ts",
+            "src/bookings.e2e-spec.ts",
+            "features/flags/features.repository.integration-test.ts",
+            "lib/__mocks__/prisma.ts",
         ] {
             assert!(is_test_path(path), "{path} is test code");
         }
@@ -879,6 +894,10 @@ mod tests {
             "src/latest.ts",
             "tooling/workflows/run_tests.rs",
             "vitest.config.mts",
+            "packages/playwright/src/index.ts",
+            "src/platform/playwright.ts",
+            "src/latest-test.ts",
+            "src/a.b.ts",
         ] {
             assert!(!is_test_path(path), "{path} is not test code");
         }

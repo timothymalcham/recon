@@ -503,6 +503,7 @@ impl MapView {
                 }
             }
             Hit::Stop => self.stop_answer(),
+            Hit::Fold(msg) => self.chat.fold(msg),
             Hit::Fresh => {
                 if let Some(ai) = &self.ai {
                     ai.forget();

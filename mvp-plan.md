@@ -879,7 +879,18 @@ A third look found eleven more, put right in the same way:
 - **Every page is as wide as the window.** The tables are one list with their numbers beside the names. What changed has buttons that say what they do, and no small map when nothing of it is on the map.
 - **Only what is written is orange.** "Uses files on disk" is not to be taken for a table called files, one line is "1 line", and a comment that is a note to whoever edits the file does not describe it.
 
-Not done: at the smallest window size a block with a long name can still have it cut, and a thin one says how many parts it has and not which.
+A fourth look found ten more:
+
+- **Search finds files, folders and types**, not only routes, tables and functions, by any part of a name. Functions were being crowded out by everything else that matched, so "user" in the FastAPI template found 1. It finds 82. Each is listed with the type it belongs to and its path, with how many there are where not all are shown.
+- **More of what is test code is known to be:** a `playwright` or `cypress` folder, `.e2e.`, `.integration-test.`, `__mocks__`, and the test modules inside Rust files. The index is rebuilt once for this.
+- **A table's page names the functions** that write, read and use it, beside the routes. The small map is as wide as its card and names the parts that are lit.
+- **The list of tables shows the number it is in order of.**
+- **A Django pattern is written as other routes are:** `/{lang}/{version}/search/`, with routes that begin with the same value together. What is said of each route starts in the same place all down the page.
+- **A block is not left empty by one long name**: where whole names would leave most of it out, they are cut.
+- **The Ask panel is a conversation, not a log.** Tours, walkthroughs and explanations fold to their titles once something follows them. The lists at the top no longer announce themselves below. An answer says how many tokens it took and what was looked at, and what can be done with it is on buttons.
+- **"More" and "times" are always written out.**
+
+Not done: at the smallest window size a block with a long name can still have it cut, and a thin one says how many parts it has and not which. Helpers for tests that are not in a test folder, such as cal.com's `testUtils.ts`, still count as code. The number of tokens under an answer includes those the model had cached, as the session's limit does; the split is under "What was sent".
 
 ## Left out on purpose
 

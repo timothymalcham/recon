@@ -608,6 +608,81 @@ fn view_name<'a>(cx: &Ctx<'a>, n: Node, depth: u8) -> &'a str {
     }
 }
 
+/// A URL given as a regular expression, written as other routes are: what
+/// stands for a value by its name, and the rest as it is in the URL.
+fn spelled(pattern: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut at = 0;
+    let value = |name: &str, out: &mut String| {
+        // Two things in a row that have no name are one value.
+        if name != "value" || !out.ends_with("{value}") {
+            out.push_str(&format!("{{{name}}}"));
+        }
+    };
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => {
+                at += 1;
+                match chars.get(at) {
+                    Some('d' | 'w' | 's' | 'D' | 'W' | 'S') => value("value", &mut out),
+                    Some('A' | 'Z' | 'b' | 'B') | None => {}
+                    Some(c) => out.push(*c),
+                }
+            }
+            '[' => {
+                at += 1;
+                // A bracket that comes first is one of the characters.
+                at += usize::from(chars.get(at) == Some(&'^'));
+                at += usize::from(chars.get(at) == Some(&']'));
+                while at < chars.len() && chars[at] != ']' {
+                    at += if chars[at] == '\\' { 2 } else { 1 };
+                }
+                value("value", &mut out);
+            }
+            '(' => {
+                let start = at + 1;
+                let (mut depth, mut set) = (1, false);
+                at += 1;
+                while at < chars.len() {
+                    match chars[at] {
+                        '\\' => at += 1,
+                        '[' => set = true,
+                        ']' => set = false,
+                        '(' if !set => depth += 1,
+                        ')' if !set => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    at += 1;
+                }
+                let inner: String = chars[start.min(chars.len())..at.min(chars.len())].iter().collect();
+                let plain = inner.strip_prefix("?:").unwrap_or(&inner);
+                if let Some((name, _)) = inner.strip_prefix("?P<").and_then(|rest| rest.split_once('>')) {
+                    value(name, &mut out);
+                } else if plain.contains('|') && plain.chars().all(|c| c.is_alphanumeric() || matches!(c, '|' | '_' | '-')) {
+                    value(plain, &mut out);
+                } else if !plain.starts_with('?') {
+                    value("value", &mut out);
+                }
+            }
+            '.' if matches!(chars.get(at + 1), Some('*' | '+')) => value("value", &mut out),
+            '^' | '$' | '*' | '+' | '?' => {}
+            '{' => {
+                // So many of what is before it.
+                while at < chars.len() && chars[at] != '}' {
+                    at += 1;
+                }
+            }
+            c => out.push(c),
+        }
+        at += 1;
+    }
+    out
+}
+
 /// Routes declared by a call: Django's `path("x/", view)` and `include`,
 /// `app.include_router(router, prefix="/x")`, `app.add_url_rule("/x", view_func=f)`.
 fn route_call(cx: &mut Ctx, n: Node, f: Node, django: bool) {
@@ -617,7 +692,8 @@ fn route_call(cx: &mut Ctx, n: Node, f: Node, django: bool) {
             let Some(path) = by_place.first().and_then(|a| str_lit(cx, *a)) else { return };
             let Some(view) = by_place.get(1).copied().or_else(|| by_name.iter().find(|(k, _)| *k == "view").map(|(_, v)| *v)) else { return };
             // A regular expression's anchors are not part of the path.
-            let path = path.trim_start_matches('^').trim_end_matches('$').to_string();
+            let path = path.trim_start_matches('^').trim_end_matches('$');
+            let path = if cx.text(f) == "path" { path.to_string() } else { spelled(path) };
             let included = (view.kind() == "call" && cx.field_text(view, "function") == "include").then(|| arguments(cx, view).0).and_then(|a| a.first().copied());
             match included {
                 Some(what) => {
@@ -692,4 +768,29 @@ fn docstring(cx: &Ctx, body: Node) -> String {
     let raw = raw.trim_matches(|c| c == '"' || c == '\'');
     let para = raw.trim().split("\n\n").next().unwrap_or("");
     collapse(para, DOC_CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spelled;
+
+    #[test]
+    fn a_url_given_as_a_pattern_is_written_as_others_are() {
+        for (pattern, url) in [
+            (r"archive/(?P<year>[0-9]{4})/", "archive/{year}/"),
+            (r"(?P<lang>[a-z-]+)/(?P<version>[\w.-]+)/search/", "{lang}/{version}/search/"),
+            (r"(?P<series>(?:\d{1,2}\.[0-2]|\d{4}))/roadmap/", "{series}/roadmap/"),
+            (r"(.*)/index/", "{value}/index/"),
+            (r"([0-9a-z_.-]+)/(tarball|wheel)/", "{value}/{tarball|wheel}/"),
+            (r"[a-z-]+/[\w.-]+/internals/team/", "{value}/{value}/internals/team/"),
+            (r"models/(?P<app>[^.]+)\.(?P<model>[^/]+)/?", "models/{app}.{model}/"),
+            (r"feed\.xml", "feed.xml"),
+            ("about/", "about/"),
+            ("", ""),
+            // One that is not finished does no harm.
+            (r"a/(?P<b", "a/"),
+        ] {
+            assert_eq!(spelled(pattern), url, "{pattern}");
+        }
+    }
 }

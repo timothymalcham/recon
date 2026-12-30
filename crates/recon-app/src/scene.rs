@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use recon_core::atlas::{Atlas, FileView, NodeKind};
-use recon_core::model::{F_EXPORTED, Prov, SymKind};
+use recon_core::model::{F_EXPORTED, F_TEST, Prov, SymKind};
 use recon_core::project::PackageKind;
 
 /// How many blocks a view has at most, and how many parts one block is given.
@@ -329,6 +329,8 @@ impl Scene {
             *seen += 1;
             let key = if *seen == 1 { qualified } else { format!("{qualified}~{seen}") };
             let lines = (sym.end_line.saturating_sub(sym.line) + 1) as u64;
+            // Rust keeps the tests of a file in it, in a module of their own.
+            let test = path.ends_with(".rs") && (sym.flags & F_TEST != 0 || self.items[parent].code == 0);
             let item = self.items.len();
             self.items.push(Item {
                 key,
@@ -337,7 +339,7 @@ impl Scene {
                 children: Vec::new(),
                 title: sym.name.clone(),
                 loc: lines,
-                code: lines,
+                code: if test { 0 } else { lines },
                 files: 0,
                 test_files: 0,
                 file: self.items[file_item].file,
@@ -353,6 +355,11 @@ impl Scene {
         let links = view.links.iter().filter(|l| l.prov < Prov::Heuristic as u8).map(|l| (l.from, l.to, l.count)).collect();
         let base = view.syms.first().map(|s| s.id).unwrap_or(0);
         self.file_syms.insert(file_item, FileSyms { base, item_of, links });
+    }
+
+    /// A file with code in it and its own tests beside that.
+    pub fn tests_inside(&self, i: usize) -> bool {
+        self.items[i].kind == Kind::File && self.items[i].code > 0 && self.items[i].children.iter().any(|&c| self.items[c].code == 0)
     }
 
     // ---- what a view of one part shows ---------------------------------------------

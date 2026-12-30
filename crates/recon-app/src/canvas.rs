@@ -22,7 +22,7 @@ use crate::drawer::{Drawer, DrawerHit, MAX_LINES, Shown};
 use crate::engine::{Engine, Event};
 use crate::flow::Play;
 use crate::geom::{Rect, Tween};
-use crate::guide::{Act, Door, Guide, MAX_FLOWS, Tab, endings, sentence, touches};
+use crate::guide::{Act, Door, FOUND, FOUND_FUNCTIONS, Guide, MAX_FLOWS, Matches, Tab, endings, sentence, touches};
 use crate::pen::Pen;
 use crate::saved::{self, Saved};
 use crate::scene::{Kind, Near, Part, Scene, View, commas, compact, lines};
@@ -1374,6 +1374,7 @@ impl MapView {
             Some((Lit::Domain, _)) => self.guide.domain.and_then(|d| self.guide.domains.get(d)).map(|d| (d.about.replace('`', ""), false)).into_iter().collect(),
             None => {
                 let without = match self.shown.tests {
+                    0 if scene.tests_inside(self.looking.item) => ", without its tests".into(),
                     0 => String::new(),
                     n => format!(", without {}", count(n as usize, "test file", "test files")),
                 };
@@ -1481,36 +1482,33 @@ impl MapView {
             return;
         }
         let wanted = self.guide.find.text.trim().to_string();
-        let found: Vec<query::Hit> = if wanted.chars().count() < 2 {
-            Vec::new()
-        } else {
-            let mut hits: Vec<query::Hit> = self
-                .reader()
-                .and_then(|r| query::search(r, &wanted, 60).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|h| matches!(h.kind, recon_core::model::SymKind::Function | recon_core::model::SymKind::Method))
-                .collect();
-            // The index ranks by words; what was typed is most often the
-            // start of a name, so names that begin with it, then names that
-            // hold it, come first. The sort keeps the index's order otherwise.
-            let low = wanted.to_lowercase();
-            hits.sort_by_key(|h| {
-                let name = h.name.to_lowercase();
-                if name == low {
-                    0
-                } else if name.starts_with(&low) {
-                    1
-                } else if name.contains(&low) {
-                    2
-                } else {
-                    3
-                }
-            });
-            hits.truncate(14);
-            hits
-        };
+        let found = if wanted.chars().count() < 2 { Matches::default() } else { self.found_for(&wanted) };
         self.guide.set_found(found);
+    }
+
+    /// The files, types and functions called that.
+    fn found_for(&mut self, wanted: &str) -> Matches {
+        let low = wanted.to_lowercase();
+        let mut files: Vec<((bool, u8, usize), &str, &str)> = Vec::new();
+        for it in self.scene.iter().flat_map(|s| &s.items).filter(|i| matches!(i.kind, Kind::File | Kind::Dir | Kind::Package(_)) && !i.key.is_empty()) {
+            let name = it.title.to_lowercase();
+            let how = if name == low || name.split_once('.').is_some_and(|(stem, _)| stem == low) {
+                0
+            } else if name.starts_with(&low) {
+                1
+            } else if name.contains(&low) {
+                2
+            } else if low.contains('/') && it.key.to_lowercase().contains(&low) {
+                3
+            } else {
+                continue;
+            };
+            files.push(((it.code == 0, how, name.len()), &it.key, &it.title));
+        }
+        files.sort_unstable();
+        let files = (files.iter().take(FOUND).map(|f| (f.1.to_string(), f.2.to_string())).collect(), files.len());
+        let mut named = |types: bool, most: usize| self.reader().and_then(|r| query::called(r, wanted, types, most).ok()).unwrap_or_default();
+        Matches { files, types: named(true, FOUND), functions: named(false, FOUND_FUNCTIONS) }
     }
 
     /// Types into that box, as a script does.
@@ -2104,9 +2102,23 @@ impl MapView {
             Act::OnMap => self.on_map(),
             Act::ClearFind => self.guide.clear_find(),
             Act::Pick(n) => {
-                if let Some(hit) = self.guide.found.get(n) {
+                if let Some(hit) = self.guide.found.functions.0.get(n) {
                     let (sym, name, path, line) = (hit.id, hit.name.clone(), hit.path.clone(), hit.line);
                     self.start_from(sym, &name, &path, line);
+                }
+            }
+            Act::FoundFile(n) => {
+                if let Some((path, _)) = self.guide.found.files.0.get(n).cloned() {
+                    self.guide.clear_find();
+                    self.show_part(&path, false);
+                }
+            }
+            Act::FoundType(n) => {
+                if let Some(hit) = self.guide.found.types.0.get(n).cloned() {
+                    self.guide.clear_find();
+                    self.close_flow();
+                    self.show_map();
+                    self.go_line(&hit.path, hit.line, String::new(), false);
                 }
             }
             Act::Entry(i) => {

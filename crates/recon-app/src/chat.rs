@@ -7,7 +7,7 @@
 use std::ops::Range;
 use std::time::Instant;
 
-use gpui::{App, Hsla, SharedString, Window};
+use gpui::{App, SharedString, Window};
 use recon_ai::broker::{self, Cite};
 use recon_ai::{Event, Sent, Usage};
 use recon_core::query::Place;
@@ -15,7 +15,7 @@ use recon_core::query::Place;
 use crate::geom::Rect;
 use crate::guide::{Act, Guide};
 use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{button, clipped, fill, raise, ring, round, scrollbar, strokes};
+use crate::surface::{BUTTON_H, button, chevron, clipped, fill, raise, ring, round, scrollbar, strokes};
 use crate::theme::*;
 
 const PAD: f32 = 16.0;
@@ -23,7 +23,9 @@ const PAD: f32 = 16.0;
 const LINE: f32 = 20.0;
 /// The box to type in, with nothing or one line in it, and what is under it.
 const BOX_H: f32 = 44.0;
-const FOOT_H: f32 = 36.0;
+const FOOT_H: f32 = 48.0;
+/// A message folded to its title.
+const FOLDED: f32 = 32.0;
 /// Characters a second at which an answer is written out, at the least.
 const PACE: f32 = 90.0;
 
@@ -42,6 +44,8 @@ pub enum Hit {
     Input,
     Send,
     Stop,
+    /// Unfold a card, a tour or a walkthrough, or fold it up again.
+    Fold(usize),
     /// Start the conversation over.
     Fresh,
 }
@@ -78,6 +82,8 @@ pub struct Msg {
     pub sent: Option<Sent>,
     /// Places the model pointed at.
     pub places: Vec<Place>,
+    /// Unfolded, or folded up, by the reader.
+    open: Option<bool>,
     /// How many characters have been written out so far.
     reveal: f32,
     laid: Option<Laid>,
@@ -119,6 +125,22 @@ pub struct Input {
     /// Text an input method is still composing.
     pub marked: Option<Range<usize>>,
 }
+
+impl Msg {
+    fn done(&self) -> bool {
+        matches!(self.state, State::Done | State::Stopped)
+    }
+
+    /// What was asked for is a list at the top of the panel, which says itself
+    /// how it is coming on. It is no part of the conversation unless it failed.
+    fn aside(&self) -> bool {
+        matches!(self.title.as_ref(), START | DOMAINS) && (self.placed || matches!(self.state, State::Waiting | State::Writing))
+    }
+}
+
+/// What the lists at the top of the panel are called.
+const START: &str = "Start here";
+const DOMAINS: &str = "Domains";
 
 impl Input {
     pub fn replace(&mut self, range: Option<Range<usize>>, new: &str) {
@@ -283,10 +305,12 @@ impl Chat {
             from_cache: false,
             sent: None,
             places: Vec::new(),
+            open: None,
             reveal: 0.0,
             laid: None,
         });
-        self.follow = true;
+        // A list at the top is watched there.
+        self.follow = !matches!(title, START | DOMAINS);
         ask
     }
 
@@ -370,6 +394,33 @@ impl Chat {
             }
         }
         out
+    }
+
+    /// Whether a message is folded to its title. What was written about one
+    /// thing, unlike an answer, is read once: it folds when something comes
+    /// after it, and is found folded the next time.
+    fn folded(&self, n: usize) -> bool {
+        let m = &self.msgs[n];
+        let last = self.msgs.iter().rposition(|m| !m.aside()) == Some(n);
+        !m.title.is_empty() && m.who == Who::Recon && m.done() && !m.open.unwrap_or(last && n >= self.restored)
+    }
+
+    pub fn fold(&mut self, n: usize) {
+        if n < self.msgs.len() {
+            let folded = self.folded(n);
+            self.msgs[n].open = Some(folded);
+            self.follow = false;
+        }
+    }
+
+    /// Nothing has been said yet.
+    fn quiet(&self) -> bool {
+        self.msgs.iter().all(Msg::aside)
+    }
+
+    /// The last message a list at the top came in, if what was sent for it is known.
+    fn sent_for(&self, title: &str) -> Option<usize> {
+        self.msgs.iter().rposition(|m| m.title.as_ref() == title && m.sent.is_some())
     }
 
     /// Says something in the column without asking anything.
@@ -545,11 +596,20 @@ impl Chat {
         let intro = self.intro_height(pen, guide, room, window);
         let mut tops: Vec<f32> = Vec::with_capacity(self.msgs.len());
         let mut y = intro;
-        for m in &self.msgs {
+        let folded: Vec<bool> = (0..self.msgs.len()).map(|n| self.folded(n)).collect();
+        for (n, (m, up)) in self.msgs.iter().zip(&folded).enumerate() {
             tops.push(y);
+            if m.aside() {
+                continue;
+            }
+            if *up {
+                // Those folded are a list, with room between it and what follows.
+                y += FOLDED + if folded.get(n + 1).is_some_and(|next| !next) { 16.0 } else { 6.0 };
+                continue;
+            }
             let under = match (m.who, m.state) {
                 (Who::You, _) => 14.0 + 12.0,
-                (_, State::Done | State::Stopped) => 40.0 + 16.0,
+                (_, State::Done | State::Stopped) => if can(m).0 || can(m).1 { 26.0 + BUTTON_H + 22.0 } else { 26.0 + 14.0 },
                 (_, State::Failed) => 16.0,
                 _ => 34.0,
             };
@@ -558,7 +618,7 @@ impl Chat {
         self.height = y + 6.0;
         let most = (self.height - body.h).max(0.0);
         // A conversation is read from its end, and what is over it from the top.
-        if self.follow && !self.msgs.is_empty() {
+        if self.follow && !self.quiet() {
             self.scroll = most;
         }
         self.scroll = self.scroll.clamp(0.0, most);
@@ -571,8 +631,23 @@ impl Chat {
             for (n, m) in self.msgs.iter().enumerate() {
                 let Some(laid) = &m.laid else { continue };
                 let top = body.y + tops[n] - scroll;
-                if top > body.y + body.h || top + laid.height + 60.0 < body.y {
+                if m.aside() || top > body.y + body.h || top + laid.height + 100.0 < body.y {
                     continue;
+                }
+                if !m.title.is_empty() && m.done() {
+                    // Its title is what folds and unfolds it.
+                    let r = if folded[n] { Rect { x, y: top, w: room, h: FOLDED } } else { Rect { x, y: top - 4.0, w: room, h: 24.0 } };
+                    let over = hover == Some(Hit::Fold(n));
+                    if folded[n] {
+                        raise(window, &r, if over { L3 } else { L2 }, 6.0, 1.0);
+                        let title = pen.fit(&m.title, Face::Plain, BODY, room - 24.0 - 16.0, window);
+                        pen.text(&title, Face::Plain, x + 12.0, top + 7.0, BODY, col(TEXT, 1.0), window, cx);
+                    }
+                    chevron(window, x + room - if folded[n] { 14.0 } else { 6.0 }, r.y + r.h / 2.0, !folded[n], col(if over { TEXT } else { SOFT }, 1.0));
+                    hits.push((r, Hit::Fold(n)));
+                    if folded[n] {
+                        continue;
+                    }
                 }
                 let (mut x, mut top) = (x, top);
                 if m.who == Who::You {
@@ -610,40 +685,26 @@ impl Chat {
                     continue;
                 }
                 // Under the text: what is happening, or what it cost and, on the next line, what can be done with it.
-                let mut at = (x, top + laid.height + 4.0);
-                let mut word = |text: String, hit: Option<Hit>, at: &mut (f32, f32), window: &mut Window, cx: &mut App| {
-                    let w = link(pen, &text, hit, *at, &hover, &mut hits, window, cx);
-                    at.0 += w + 14.0;
-                };
-                match m.state {
-                    State::Waiting | State::Writing => {
-                        let doing = match (m.state, m.steps.last()) {
-                            (State::Writing, _) => "Writing\u{2026}".to_string(),
-                            (_, Some(step)) => format!("Looked up {step}"),
-                            (_, None) => "Thinking\u{2026}".to_string(),
-                        };
-                        word(pen.fit(&doing, Face::Plain, SMALL, room, window).to_string(), None, &mut at, window, cx);
-                    }
-                    State::Failed => {}
+                let y = top + laid.height + 4.0;
+                let said = match m.state {
+                    State::Writing => "Writing\u{2026}".to_string(),
+                    State::Waiting => match m.steps.last() {
+                        Some(step) => format!("Looking at {}\u{2026}", looked_at(std::slice::from_ref(step))),
+                        None => "Thinking\u{2026}".to_string(),
+                    },
+                    State::Failed => continue,
                     State::Done | State::Stopped => {
-                        let cost = if m.from_cache {
-                            "Kept from before, nothing sent".to_string()
-                        } else {
-                            let looked = match m.steps.len() {
-                                0 => String::new(),
-                                1 => ", 1 lookup".to_string(),
-                                n => format!(", {n} lookups"),
-                            };
-                            format!("{} tokens new, {} cached, {} written{looked}", count(m.usage.fresh()), count(m.usage.cached), count(m.usage.output))
-                        };
-                        word(if m.state == State::Stopped { format!("Stopped. {cost}") } else { cost }, None, &mut at, window, cx);
-                        at = (x, at.1 + 18.0);
-                        if !m.places.is_empty() || !broker::cites(&m.text).is_empty() {
-                            word("Show on the map".into(), Some(Hit::Map(n)), &mut at, window, cx);
-                        }
-                        if m.sent.is_some() {
-                            word("What was sent".into(), Some(Hit::Sent(n)), &mut at, window, cx);
-                        }
+                        let cost = if m.from_cache { "Kept from before, no tokens used".to_string() } else { format!("{} tokens", count(m.usage.total())) };
+                        let looked = if m.steps.is_empty() { String::new() } else { format!(". Looked at {}", looked_at(&m.steps)) };
+                        format!("{}{cost}{looked}", if m.state == State::Stopped { "Stopped. " } else { "" })
+                    }
+                };
+                pen.text(&pen.fit(&said, Face::Plain, SMALL, room, window), Face::Plain, x, y, SMALL, col(SOFT, 1.0), window, cx);
+                if m.done() {
+                    let (mut x, y) = (x, y + 22.0);
+                    let (map, sent) = can(m);
+                    for (_, label, hit) in [(map, "Show on the map", Hit::Map(n)), (sent, "What was sent", Hit::Sent(n))].into_iter().filter(|b| b.0) {
+                        x += press(pen, label, hit, (x, y), &hover, &mut hits, window, cx) + 8.0;
                     }
                 }
             }
@@ -683,7 +744,7 @@ impl Chat {
         pen.text(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, send.x + 12.0, send.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
         hits.push((send, act));
 
-        let y = box_rect.y + box_h + 10.0;
+        let y = box_rect.y + box_h + 16.0;
         let spent = if self.total.requests == 0 {
             "Nothing sent yet".to_string()
         } else {
@@ -691,10 +752,10 @@ impl Chat {
             format!("{}{cap} tokens this session", count(self.total.total()))
         };
         pen.text_to(&spent.into(), Face::Plain, box_rect.x + box_rect.w, y, SMALL, col(if over_cap { TEXT } else { SOFT }, 1.0), window, cx);
-        if self.msgs.is_empty() || busy {
+        if self.quiet() || busy {
             pen.text(&"Codex".into(), Face::Plain, box_rect.x, y, SMALL, col(SOFT, 1.0), window, cx);
         } else {
-            link(pen, "New conversation", Some(Hit::Fresh), (box_rect.x, y), &hover, &mut hits, window, cx);
+            press(pen, "New conversation", Hit::Fresh, (box_rect.x, y - 8.0), &hover, &mut hits, window, cx);
         }
         self.hits = hits;
     }
@@ -707,11 +768,11 @@ impl Chat {
     /// before anything has been asked, questions to ask.
     fn intro_rows(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> Vec<Row> {
         let mut rows = Vec::new();
-        let head = |label: &str, again: Option<Act>| Row { h: 26.0, look: Kind::Head(again), lines: vec![label.to_string().into()], hit: None };
+        let head = |label: &str, again: Option<Act>| Row { h: if again.is_some() { 38.0 } else { 26.0 }, look: Kind::Head(again, self.sent_for(label).filter(|_| again.is_some())), lines: vec![label.to_string().into()], hit: None };
         let gap = || Row { h: 24.0, look: Kind::Gap, lines: Vec::new(), hit: None };
         let mut words = |text: &str, room: f32, most: usize| -> Vec<SharedString> { pen.wrap(&text.replace('`', ""), Face::Plain, BODY, room, window).into_iter().take(most).collect() };
 
-        rows.push(head("Start here", guide.start.is_some().then_some(Act::SuggestStart).filter(|_| !guide.asking_start)));
+        rows.push(head(START, guide.start.is_some().then_some(Act::SuggestStart).filter(|_| !guide.asking_start)));
         match &guide.start {
             _ if guide.asking_start => rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Reading the map\u{2026}".into()], hit: None }),
             None => rows.push(Row { h: 42.0, look: Kind::Button, lines: vec!["Suggest where to start".into()], hit: Some(Hit::Act(Act::SuggestStart)) }),
@@ -726,7 +787,7 @@ impl Chat {
             }
         }
         rows.push(gap());
-        rows.push(head("Domains", (!guide.domains.is_empty()).then_some(Act::SuggestDomains).filter(|_| !guide.asking_domains)));
+        rows.push(head(DOMAINS, (!guide.domains.is_empty()).then_some(Act::SuggestDomains).filter(|_| !guide.asking_domains)));
         if guide.asking_domains {
             rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Sorting the map\u{2026}".into()], hit: None });
         } else if guide.domains.is_empty() {
@@ -746,7 +807,7 @@ impl Chat {
             }
         }
         rows.push(gap());
-        if self.msgs.is_empty() && !self.suggestions.is_empty() {
+        if self.quiet() && !self.suggestions.is_empty() {
             rows.push(head("Ask", None));
             for (n, s) in self.suggestions.iter().enumerate() {
                 let lines = words(s, room - 20.0, 3);
@@ -766,11 +827,15 @@ impl Chat {
             y += row.h;
             match &row.look {
                 Kind::Gap => {}
-                Kind::Head(again) => {
-                    pen.text(&row.lines[0], Face::Plain, x, r.y, SMALL, col(SOFT, 1.0), window, cx);
-                    if let Some(act) = again {
-                        let w = pen.width(&"Suggest again".into(), Face::Plain, SMALL, window);
-                        link(pen, "Suggest again", Some(Hit::Act(*act)), (x + room - w, r.y), hover, hits, window, cx);
+                Kind::Head(again, sent) => {
+                    let mid = if again.is_some() { 7.0 } else { 0.0 };
+                    pen.text(&row.lines[0], Face::Plain, x, r.y + mid, SMALL, col(SOFT, 1.0), window, cx);
+                    let mut right = x + room;
+                    for (label, hit) in [("Suggest again", again.map(Hit::Act)), ("What was sent", sent.map(Hit::Sent))] {
+                        let Some(hit) = hit else { continue };
+                        right -= pen.width(&label.into(), Face::Plain, BODY, window) + 24.0;
+                        press(pen, label, hit, (right, r.y), hover, hits, window, cx);
+                        right -= 8.0;
                     }
                 }
                 Kind::Text => {
@@ -860,8 +925,8 @@ struct Row {
 
 enum Kind {
     Gap,
-    /// A heading, with what asks for its list again.
-    Head(Option<Act>),
+    /// A heading, with what asks for its list again and the message it came in.
+    Head(Option<Act>, Option<usize>),
     Text,
     Button,
     /// A name and what is said of it, and whether it is the one chosen.
@@ -869,17 +934,38 @@ enum Kind {
     Part,
 }
 
-/// Small words, which can be clicked if there is something for them to do.
+/// A button, as wide as what is on it. Returns how wide that is.
 #[allow(clippy::too_many_arguments)]
-fn link(pen: &Pen, text: &str, hit: Option<Hit>, at: (f32, f32), hover: &Option<Hit>, hits: &mut Vec<(Rect, Hit)>, window: &mut Window, cx: &mut App) -> f32 {
-    let label: SharedString = text.to_string().into();
-    let color: Hsla = col(if hit.is_some() { TEXT } else { SOFT }, 1.0);
-    let w = pen.text(&label, Face::Plain, at.0, at.1, SMALL, color, window, cx);
-    if let Some(hit) = hit {
-        fill(window, &Rect { x: at.0, y: at.1 + 15.0, w, h: 1.0 }, col(if hover.as_ref() == Some(&hit) { ACCENT } else { WIRE }, 1.0));
-        hits.push((Rect { x: at.0 - 3.0, y: at.1 - 3.0, w: w + 6.0, h: 22.0 }, hit));
+fn press(pen: &Pen, label: &str, hit: Hit, at: (f32, f32), hover: &Option<Hit>, hits: &mut Vec<(Rect, Hit)>, window: &mut Window, cx: &mut App) -> f32 {
+    let label: SharedString = label.to_string().into();
+    let r = Rect { x: at.0, y: at.1, w: pen.width(&label, Face::Plain, BODY, window) + 24.0, h: BUTTON_H };
+    button(window, &r, hover.as_ref() == Some(&hit), 1.0);
+    pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+    hits.push((r, hit));
+    r.w
+}
+
+/// What can be done with an answer: show its places on the map, and what was sent for it.
+fn can(m: &Msg) -> (bool, bool) {
+    (!m.places.is_empty() || !broker::cites(&m.text).is_empty(), m.sent.is_some())
+}
+
+/// What the model looked at, by name: each step is what it did and to what.
+fn looked_at(steps: &[SharedString]) -> String {
+    const NAMED: usize = 2;
+    let mut names: Vec<&str> = Vec::new();
+    for name in steps.iter().filter_map(|s| s.split_once(' ')).flat_map(|(_, of)| of.split(", ")).map(|n| n.rsplit('/').next().unwrap_or(n).trim()) {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
     }
-    w
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    match (names.is_empty(), more) {
+        (true, _) => "the code".into(),
+        (_, 0) => names.join(" and "),
+        _ => format!("{} and {more} more", names.join(", ")),
+    }
 }
 
 /// Where the typed text breaks into lines: at each line break, and at
@@ -975,8 +1061,6 @@ fn listed(m: &Msg) -> &str {
         return &m.text;
     }
     match m.title.as_ref() {
-        "Start here" => "Suggested where to start. The list is at the top of this panel.",
-        "Domains" => "Grouped the map into domains. They are at the top of this panel.",
         "Timeline" => "Read the history. It is in the timeline.",
         _ => &m.text,
     }
@@ -992,16 +1076,9 @@ fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
         frags.push(Frag { x: 0.0, y, w: 0.0, text, tone: Tone::Faint, cite: None, at: 0, chars: 0 });
     };
     if !m.title.is_empty() {
-        faint(&m.title, y, &mut frags, window);
+        let title = pen.fit(&m.title, Face::Plain, SMALL, width - 24.0, window);
+        faint(&title, y, &mut frags, window);
         y += 19.0;
-    }
-    // What was looked up stays above the answer, quietly.
-    if m.who == Who::Recon && !m.steps.is_empty() && m.state != State::Failed {
-        for step in &m.steps {
-            faint(&format!("\u{2192} {step}"), y, &mut frags, window);
-            y += 17.0;
-        }
-        y += 5.0;
     }
     let width_of = |text: &str, tone: Tone, window: &mut Window| -> f32 {
         let (face, size) = match tone {
@@ -1201,5 +1278,46 @@ mod tests {
         assert_eq!(chat.cites_of(1), vec!["src/main.rs:3"]);
         chat.cap = Some(900);
         assert!(chat.over_cap());
+    }
+
+    #[test]
+    fn what_was_written_about_one_thing_folds_once_something_follows() {
+        let mut chat = Chat::default();
+        let done = |chat: &mut Chat, ask: u64| {
+            chat.on_event(Event::Done { ask, text: "It is so.".into(), sent: Sent::default(), from_cache: false, stopped: false });
+        };
+        let tour = chat.requested("Tour");
+        assert!(!chat.folded(0));
+        done(&mut chat, tour);
+        assert!(!chat.folded(0));
+        // The lists at the top are no part of it, and do not count as following.
+        let start = chat.requested(START);
+        assert!(chat.msgs[1].aside() && !chat.folded(0));
+        done(&mut chat, start);
+        assert!(!chat.msgs[1].aside(), "what could not be read is shown");
+        chat.placed(start);
+        assert!(chat.msgs[1].aside());
+        let answer = chat.asked("Why?");
+        done(&mut chat, answer);
+        assert!(chat.folded(0) && !chat.folded(3));
+        chat.fold(0);
+        assert!(!chat.folded(0));
+        chat.fold(0);
+        assert!(chat.folded(0));
+        // Found folded the next time, the last of them too.
+        let mut next = Chat::default();
+        let tour = chat.requested("Walkthrough");
+        done(&mut chat, tour);
+        next.restore(&chat.kept());
+        assert!(next.folded(next.msgs.len() - 1));
+    }
+
+    #[test]
+    fn what_was_looked_at_is_said_by_name() {
+        let steps = |of: &[&str]| of.iter().map(|s| SharedString::from(s.to_string())).collect::<Vec<_>>();
+        assert_eq!(looked_at(&steps(&["trace main"])), "main");
+        assert_eq!(looked_at(&steps(&["trace main", "read main, src/query.rs:3-9"])), "main and query.rs:3-9");
+        assert_eq!(looked_at(&steps(&["search a, b", "outline src/c.rs, d.rs"])), "a, b and 2 more");
+        assert_eq!(looked_at(&steps(&["map"])), "the code");
     }
 }
