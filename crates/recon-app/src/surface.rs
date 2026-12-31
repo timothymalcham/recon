@@ -44,8 +44,8 @@ pub fn pick(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
     edged(window, r, radius, col(ACCENT, alpha), col(PRIMARY_TOP, alpha), col(PRIMARY_LOW, alpha));
 }
 
-/// The surface of what is open on the way to what is picked, which has only a
-/// little of the accent and an edge all round.
+/// The surface of what is open on the way to what is picked, which has less
+/// of the accent and an edge all round.
 pub fn passed(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
     if alpha > 0.004 {
         let corners: Corners<Pixels> = px(radius.min(r.h / 2.0)).into();
