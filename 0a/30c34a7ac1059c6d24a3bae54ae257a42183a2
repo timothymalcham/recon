@@ -1,0 +1,32 @@
+crates/recon-app/src/tree.rs
+  s_e7a4702cda1920::t_5f498aba5deb4f 26-32,279-312,405-406,423-437,473,475-477,483-485,487,603-622
+  s_e7a4702cda1920::t_4170c7a97b5ec1 623
+crates/recon-app/src/surface.rs
+  s_e7a4702cda1920::t_5f498aba5deb4f 116-117,128
+crates/recon-app/src/chat.rs
+  s_e7a4702cda1920::t_5f498aba5deb4f 1145
+mvp-plan.md
+  s_e7a4702cda1920::t_5f498aba5deb4f 898-899,908
+  s_e7a4702cda1920::t_bb8a76ed7aa38f 909
+crates/recon-app/src/cards.rs
+  s_e7a4702cda1920::t_5f498aba5deb4f 94-102,319,322-326,332-333,343-359,379,427-431,433-440,449,456,462-470,475-495
+  s_e7a4702cda1920::t_4441819b7651d3 496
+crates/recon-app/src/canvas.rs
+  s_e7a4702cda1920::t_5f498aba5deb4f 719,722-723,725
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0a30c34a7ac1059c6d24a3bae54ae257a42183a2",
+  "prompts": {},
+  "sessions": {
+    "s_e7a4702cda1920": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9a510f03-8395-4825-ad0e-f85a6ee51dbf",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
