@@ -1,0 +1,23 @@
+crates/recon-app/src/theme.rs
+  s_56f6d0e466a12a::t_829dfaccf16262 52-54
+mvp-plan.md
+  s_56f6d0e466a12a::t_829dfaccf16262 814
+crates/recon-app/src/surface.rs
+  s_56f6d0e466a12a::t_829dfaccf16262 47-48
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b18e1a384cbffc1593f0d41d0710e17fed858b2c",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
