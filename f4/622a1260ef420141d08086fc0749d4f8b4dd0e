@@ -1,0 +1,19 @@
+crates/recon-app/src/canvas.rs
+  s_e7a4702cda1920::t_5cf821eb5cc208 749-750
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f4622a1260ef420141d08086fc0749d4f8b4dd0e",
+  "prompts": {},
+  "sessions": {
+    "s_e7a4702cda1920": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9a510f03-8395-4825-ad0e-f85a6ee51dbf",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
