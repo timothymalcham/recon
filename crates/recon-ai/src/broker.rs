@@ -51,7 +51,8 @@ pub const HEADER_TOKENS: usize = 300;
 /// is where this sits. A full question leaves a thread at 5,000 to 9,000,
 /// so in practice a thread is kept only after a light one.
 pub const THREAD_TOKENS: i64 = 4_000;
-/// How much of the answer just given a fresh thread is told, in characters.
+/// How much of the answer just given a fresh thread is told, in characters,
+/// and how much of what was said of the thing before anything was asked.
 const LAST_ANSWER_CHARS: usize = 1_600;
 
 fn kind_of(kind: NodeKind) -> &'static str {
@@ -128,6 +129,50 @@ pub fn header(lines: &[String]) -> String {
         out.push_str(line);
         out.push('\n');
     }
+    out
+}
+
+/// What a question is about. Each thing on the map has a conversation of its
+/// own, and so has the repository as a whole.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Topic {
+    /// Tells one conversation from another. Empty for the whole repository.
+    pub key: String,
+    /// The thing as the model is to know it: `` `run` (src/main.rs:77) ``.
+    pub name: String,
+    /// What the developer has already been told of it, and is asking on from.
+    pub told: String,
+}
+
+impl Topic {
+    /// The top of the first question of a thread, and of the first after more was told.
+    fn intro(&self) -> String {
+        let told = clip(self.told.trim(), LAST_ANSWER_CHARS);
+        match (self.name.is_empty(), told.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => format!("The developer has been told this about the repository:\n{told}\n"),
+            (false, true) => format!("The question is about {}.\n", self.name),
+            (false, false) => format!("The question is about {}. The developer has been told this about it:\n{told}\n", self.name),
+        }
+    }
+}
+
+/// The message a question goes in. `known` says that the thread has been told
+/// what the question is about, and `turns` is what was asked before of the same thing,
+/// for a thread that has not been told that either.
+pub fn message(topic: &Topic, known: bool, turns: &[Turn], looking_at: &[String], question: &str) -> String {
+    let mut out = String::new();
+    let looking = match header(looking_at) {
+        lines if lines.is_empty() => lines,
+        lines => format!("The developer is looking at:\n{lines}"),
+    };
+    for part in [if known { String::new() } else { topic.intro() }, recap(turns), looking] {
+        if !part.is_empty() {
+            out.push_str(&part);
+            out.push('\n');
+        }
+    }
+    out.push_str(question.trim());
     out
 }
 
@@ -280,6 +325,20 @@ mod tests {
         assert_eq!(recap(&[]), "");
         let long = vec![Turn { question: "Q".into(), answer: "word ".repeat(2_000) }];
         assert!(recap(&long).chars().count() < LAST_ANSWER_CHARS + 60);
+    }
+
+    #[test]
+    fn a_question_says_what_it_is_about_and_what_was_said_of_it() {
+        let topic = Topic { key: "a.rs#run".into(), name: "`run` (a.rs:7)".into(), told: "It picks a mode.".into() };
+        let first = message(&topic, false, &[], &["Code open: run".into()], " Why? ");
+        assert_eq!(first, "The question is about `run` (a.rs:7). The developer has been told this about it:\nIt picks a mode.\n\nThe developer is looking at:\nCode open: run\n\nWhy?");
+        // A thread under way knows both already.
+        assert_eq!(message(&topic, true, &[], &[], "And then?"), "And then?");
+        // A fresh one is told what was asked before, too.
+        let turns = [Turn { question: "Why?".into(), answer: "For speed.".into() }];
+        let next = message(&topic, false, &turns, &[], "And then?");
+        assert!(next.contains("It picks a mode.") && next.contains("Q: Why?\nA: For speed."), "{next}");
+        assert_eq!(message(&Topic::default(), false, &[], &[], "What is this?"), "What is this?");
     }
 
     #[test]

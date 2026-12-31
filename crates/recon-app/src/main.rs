@@ -16,6 +16,7 @@ mod geom;
 mod guide;
 mod lanes;
 mod pen;
+mod prose;
 mod saved;
 mod scene;
 mod script;

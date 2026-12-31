@@ -9,9 +9,9 @@ use recon_ai::{Ask, Event as AiEvent, Kind as AskKind, Session};
 use recon_core::query::{self, Place};
 
 use crate::canvas::{MapView, Side, flow_of, short};
-use crate::chat::Hit;
+use crate::chat::{About, Hit, Subject};
 use crate::drawer::Shown;
-use crate::scene::Kind;
+use crate::scene::{Kind, Part, commas, compact, lines};
 use crate::surface::bounds;
 
 /// Breaks text into lines of at most `width` characters, at spaces, keeping
@@ -87,17 +87,134 @@ impl MapView {
         }
     }
 
-    /// True if the session's token limit is used up, having said so in the chat.
+    /// True if the session's token limit is used up, having shown where it says so.
     pub(crate) fn spent(&mut self) -> bool {
         if !self.chat.over_cap() {
             return false;
         }
+        // The box to type in says so, with the way to change it beside it.
         self.show_side(Side::Ask);
-        self.chat.say("This session has used the tokens it was allowed. Raise the limit in Settings and start again to ask more.");
         true
     }
 
-    /// Asks the model a question. False if it was not sent.
+    // ---- what is being talked about --------------------------------------------------
+
+    /// The repository as a whole, as something to talk about.
+    fn whole_project(&self) -> Subject {
+        let place = self.scene.as_ref().map(|scene| {
+            let all = &scene.items[0];
+            format!("{} files, {}", commas(all.files as u64), lines(compact(all.loc)))
+        });
+        Subject { name: self.repo_name.to_string(), place: place.unwrap_or_default(), ..Subject::default() }
+    }
+
+    /// Something on the map, as something to talk about.
+    pub(crate) fn subject_of(&self, item: usize) -> Option<Subject> {
+        let scene = self.scene.as_ref()?;
+        let it = scene.items.get(item).filter(|it| !it.key.is_empty())?;
+        // The package it is in, but for one that is the thing itself or the file it is in.
+        let area = scene.area_of(item, &self.map).filter(|(part, _)| part.item != item && Some(part.item) != scene.file_of(item)).map(|a| a.1);
+        let file = it.key.split('#').next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+        let (about, name, place) = match it.kind {
+            Kind::Root => return None,
+            Kind::Sym(kind) => {
+                use recon_core::model::SymKind::*;
+                let about = match kind {
+                    Function | Method | Macro => About::Function,
+                    Const | Variable => About::Value,
+                    Module => About::Group,
+                    _ => About::Type,
+                };
+                // With what it belongs to, and without what tells two of a name apart.
+                let name = it.key.split_once('#').map_or(it.title.as_str(), |k| k.1).split('~').next().unwrap_or("").to_string();
+                let of = area.map(|a| format!(" in {a}")).unwrap_or_default();
+                (about, name, format!("{file}{of}, line {}", it.line))
+            }
+            Kind::File => {
+                let of = area.map(|a| format!("{a}, ")).unwrap_or_default();
+                (About::File, it.title.clone(), format!("{of}{}", lines(commas(it.loc))))
+            }
+            _ => (About::Group, it.title.clone(), format!("{}, {}", if it.files == 1 { "1 file".into() } else { format!("{} files", commas(it.files as u64)) }, lines(compact(it.loc)))),
+        };
+        Some(Subject { key: it.key.clone(), name, place, line: it.line, about })
+    }
+
+    /// Has the panel talk about something, with what was said of it before.
+    pub(crate) fn talk_about(&mut self, subject: Subject) {
+        let key = subject.key.clone();
+        self.chat.turn_to(subject);
+        if let Some(said) = self.notes.cards.get(&key).cloned() {
+            self.chat.recalled(&key, &said);
+        }
+    }
+
+    /// Has it talk about what the reader has in front of them: what is
+    /// selected on the map or, with nothing selected or with a path being
+    /// followed, the repository.
+    pub(crate) fn face(&mut self) {
+        let item = self.picked().filter(|_| !self.playing()).map(|p| p.item);
+        let subject = item.and_then(|item| self.subject_of(item)).unwrap_or_else(|| self.whole_project());
+        self.talk_about(subject);
+    }
+
+    /// Something else has been selected. A page with nothing on it goes with
+    /// the selection; one that says something stays until it is sent away.
+    pub(crate) fn follow_pick(&mut self) {
+        if self.ask_open() && self.chat.blank() && self.picked().is_some() {
+            self.face();
+        }
+    }
+
+    /// Goes back to something that was talked about before and, on the map, to where it is.
+    fn talk_again(&mut self, key: &str) {
+        let found = self.item_called(key).filter(|_| !key.is_empty());
+        let subject = match found.and_then(|item| self.subject_of(item)) {
+            Some(subject) => subject,
+            None if key.is_empty() => self.whole_project(),
+            None => match self.chat.known(key) {
+                Some(known) => Subject { about: About::Gone, ..known.clone() },
+                None => return,
+            },
+        };
+        self.talk_about(subject);
+        if let Some(item) = found.filter(|_| !self.playing() && self.guide.tab == crate::guide::Tab::Map) {
+            self.go(item);
+        }
+    }
+
+    /// Shows what came of a request, or why nothing did, where it is said.
+    fn show_answer(&mut self, ask: u64) {
+        let about = self.chat.about(ask);
+        self.show_side(Side::Ask);
+        if let Some(subject) = about.and_then(|key| self.chat.known(&key).cloned()) {
+            self.talk_about(subject);
+        }
+    }
+
+    /// The map has been read again: what is being talked about may have moved or grown.
+    pub(crate) fn refresh_subject(&mut self) {
+        let whole = self.whole_project();
+        self.chat.know(&whole);
+        let key = self.chat.subject.key.clone();
+        if !key.is_empty() {
+            let now = self.item_called(&key).and_then(|item| self.subject_of(item));
+            let now = now.unwrap_or_else(|| Subject { about: About::Gone, ..self.chat.subject.clone() });
+            self.chat.know(&now);
+        }
+    }
+
+    /// Puts up the list of what was asked about before, each as it is now, or takes it down.
+    pub fn list_before(&mut self) {
+        let up = !self.chat.listing;
+        for key in self.chat.keys().into_iter().filter(|_| up) {
+            if let Some(subject) = self.item_called(&key).and_then(|item| self.subject_of(item)) {
+                self.chat.know(&subject);
+            }
+        }
+        self.chat.list(up);
+    }
+
+    /// Asks the model a question about what is being talked about. False if it was not sent.
     pub fn ask(&mut self, question: &str) -> bool {
         let question = question.trim();
         if question.is_empty() || self.chat.busy() || self.scene.is_none() {
@@ -109,8 +226,9 @@ impl MapView {
             return false;
         }
         let looking_at = self.looking_at();
+        let topic = self.chat.topic(self.notes.start.as_ref().map_or("", |s| s.about.as_str()));
         let id = self.chat.asked(question);
-        self.send(Ask { id, kind: AskKind::Chat { question: question.to_string(), looking_at }, effort: None, allowance: self.chat.left(), kept_only: false });
+        self.send(Ask { id, kind: AskKind::Chat { topic, question: question.to_string(), looking_at }, effort: None, allowance: self.chat.left(), kept_only: false });
         true
     }
 
@@ -144,7 +262,8 @@ impl MapView {
             let writing = reach.ways.iter().filter(|w| w.access & recon_core::model::WRITES != 0).count();
             out.push(format!("Database table open: {}, touched by {} functions. {} entry points reach it, {writing} of them a write.", table.name, table.users, reach.ways.len()));
         }
-        if let (Some(part), Some(scene)) = (self.picked(), &self.scene) {
+        // A question about one thing says itself what it is about.
+        if let (Some(part), Some(scene)) = (self.picked().filter(|_| self.chat.subject.key.is_empty()), &self.scene) {
             let it = &scene.items[part.item];
             match it.kind {
                 Kind::Sym(kind) => out.push(format!("Selected on the map: {} {} ({}:{})", kind.label(), it.title, it.key.split('#').next().unwrap_or(""), it.line)),
@@ -160,10 +279,9 @@ impl MapView {
         out
     }
 
-    /// Questions to start from, offered while nothing has been asked.
+    /// Questions about the whole repository, offered while none has been asked.
     pub(crate) fn suggestions(&self) -> Vec<SharedString> {
-        let repo = &self.repo_name;
-        let mut out: Vec<SharedString> = vec![format!("What are the main parts of {repo} and how do they fit together?").into()];
+        let mut out: Vec<SharedString> = vec!["How do the main parts fit together?".into()];
         use recon_core::project::EntryKind;
         let entries = &self.guide.entries;
         if let Some(e) = entries.iter().find(|e| !matches!(e.kind, EntryKind::Library | EntryKind::Route)) {
@@ -171,7 +289,7 @@ impl MapView {
         } else if let Some(e) = entries.iter().find(|e| e.kind == EntryKind::Route && e.sym.is_some()) {
             out.push(format!("What happens on a request to {}?", e.name).into());
         }
-        out.push(format!("Where does {repo} touch files, the network or a database?").into());
+        out.push("Where does it touch files, the network or a database?".into());
         out
     }
 
@@ -190,8 +308,8 @@ impl MapView {
                 AiEvent::Start { ask, found } => {
                     if self.start_ask == Some(*ask) {
                         if found.leads.is_empty() {
-                            // What came back is in the chat, which is where to look.
-                            self.show_side(Side::Ask);
+                            // What came back is in the panel, which is where to look.
+                            self.show_answer(*ask);
                         } else {
                             self.chat.placed(*ask);
                             self.save_chat();
@@ -206,7 +324,7 @@ impl MapView {
                 AiEvent::Domains { ask, found } => {
                     if self.domains_ask == Some(*ask) {
                         if found.is_empty() {
-                            self.show_side(Side::Ask);
+                            self.show_answer(*ask);
                         } else {
                             self.chat.placed(*ask);
                             self.save_chat();
@@ -241,7 +359,7 @@ impl MapView {
                                 self.save_notes();
                                 self.timeline.wrote(kept);
                             }
-                            _ => self.timeline_failed("Nothing in the model's reply could be tied to a commit. What it said is in the chat.".to_string()),
+                            _ => self.timeline_failed("Nothing in the model's reply could be tied to a commit. What it said is in the Ask panel, under the whole project.".to_string()),
                         }
                     }
                     continue;
@@ -251,10 +369,11 @@ impl MapView {
                         continue;
                     }
                     // What was kept about this item is about code that has changed since.
-                    if let Some((key, _)) = self.card_asks.remove(ask)
-                        && self.notes.cards.remove(&key).is_some()
-                    {
-                        self.save_notes();
+                    if let Some((key, _)) = self.card_asks.remove(ask) {
+                        self.chat.checked(&key, false);
+                        if self.notes.cards.remove(&key).is_some() {
+                            self.save_notes();
+                        }
                     }
                     continue;
                 }
@@ -265,11 +384,18 @@ impl MapView {
                     }
                     if let Some((key, asked)) = self.card_asks.remove(ask) {
                         if !*stopped && !text.trim().is_empty() && self.notes.cards.get(&key) != Some(text) {
-                            self.notes.cards.insert(key, text.clone());
+                            self.notes.cards.insert(key.clone(), text.clone());
                             self.save_notes();
                         }
-                        // Looked up without being asked for: the chat was never told of it.
+                        // Looked up without being asked for: it is shown only
+                        // where it is what is being talked about.
                         if !asked {
+                            if self.chat.subject.key == key {
+                                self.chat.recalled(&key, text);
+                            }
+                            if self.chat.card(&key).is_some_and(|m| m.text == *text) {
+                                self.chat.checked(&key, true);
+                            }
                             continue;
                         }
                     }
@@ -284,11 +410,11 @@ impl MapView {
                         // A later part of a walkthrough that is already kept goes on from its end.
                         let more = self.walks.get(&key).and_then(|(kept, _)| kept.last()).is_some_and(|s| first > s.to);
                         if steps.is_empty() {
-                            // What came back is in the chat, which is where to look.
+                            // What came back is in the panel, which is where to look.
                             if here {
                                 self.drawer.walk_failed();
                             }
-                            self.show_side(Side::Ask);
+                            self.show_answer(*ask);
                         } else if more {
                             if here && self.drawer.walking() {
                                 self.drawer.extend_walk(&steps, last, self.now);
@@ -322,25 +448,25 @@ impl MapView {
                     }
                     match self.told(*ask, None) {
                         Some(false) => continue,
-                        // Why it failed is in the chat, which is where to look.
-                        Some(true) => self.show_side(Side::Ask),
+                        // Why it failed is in the panel, which is where to look.
+                        Some(true) => self.show_answer(*ask),
                         None => {}
                     }
                     if self.start_ask == Some(*ask) || self.domains_ask == Some(*ask) {
                         self.ask_ended(*ask);
-                        self.show_side(Side::Ask);
+                        self.show_answer(*ask);
                     }
                     if let Some(at) = self.walking.iter().position(|w| w.0 == *ask) {
                         let (_, key, _) = self.walking.remove(at);
                         if self.drawer.walk_key().is_some_and(|(k, _)| k == key) {
                             self.drawer.walk_failed();
                         }
-                        self.show_side(Side::Ask);
+                        self.show_answer(*ask);
                     }
                     if let Some(at) = self.tours.iter().position(|t| t.0 == *ask) {
                         self.tours.remove(at);
-                        // The narration is shown on the map; why there is none is said in the chat.
-                        self.show_side(Side::Ask);
+                        // The narration is shown on the map; why there is none is said in the panel.
+                        self.show_answer(*ask);
                     }
                 }
                 _ => {}
@@ -369,16 +495,26 @@ impl MapView {
         self.picked().is_some()
     }
 
-    /// Asks what the selected item is for.
+    /// Talks about the selected item, and asks what it is for unless that has been said.
     pub fn explain(&mut self) {
-        let Some((place, key)) = self.picked().and_then(|part| self.place_of(part)) else { return };
+        let Some(subject) = self.picked().and_then(|part| self.subject_of(part.item)) else { return };
         self.now = Instant::now();
         self.show_side(Side::Ask);
+        self.talk_about(subject);
+        if !self.chat.explained(&self.chat.subject.key) {
+            self.explain_it();
+        }
+    }
+
+    /// Asks what the thing being talked about is for.
+    fn explain_it(&mut self) {
+        self.now = Instant::now();
+        let key = self.chat.subject.key.clone();
+        let Some((place, key)) = self.item_called(&key).and_then(|item| self.place_of(Part::of(item))) else { return };
         if self.spent() {
             return;
         }
-        let title = if place.line > 0 { format!("{}, {}:{}", place.name, place.path, place.line) } else { place.path.clone() };
-        let id = self.chat.requested(&title);
+        let id = self.chat.explaining();
         self.card_asks.insert(id, (key, true));
         self.send(Ask { id, kind: AskKind::Card { place }, effort: None, allowance: self.chat.left(), kept_only: false });
     }
@@ -403,7 +539,7 @@ impl MapView {
         if self.spent() {
             return;
         }
-        let id = self.chat.requested(&format!("Tour  \u{b7}  {}  \u{2192}  {}", self.flow_title, self.flow_touch));
+        let id = self.chat.requested("", &format!("Tour of {} to {}", self.flow_title, self.flow_touch));
         self.tours.push((id, self.flow_id.clone(), flow.hops.len()));
         self.send(Ask { id, kind: AskKind::Tour { flow }, effort: None, allowance: self.chat.left(), kept_only: false });
     }
@@ -428,8 +564,8 @@ impl MapView {
         if self.spent() {
             return;
         }
-        let title = if place.line > 0 { format!("{}:{}", place.path, place.line) } else { place.path.clone() };
-        let id = self.chat.requested(&format!("Walkthrough  \u{b7}  {}  \u{b7}  {title}", place.name));
+        let about = self.known_as(&place);
+        let id = self.chat.requested(&about, &format!("Walkthrough of {}", place.name));
         self.walking.push((id, key, range));
         self.drawer.walk_asked();
         self.send(Ask { id, kind: AskKind::Walk { place, from: 0 }, effort: None, allowance: self.chat.left(), kept_only: false });
@@ -450,6 +586,19 @@ impl MapView {
         Some(place)
     }
 
+    /// The key of a place on the map, made known as something to talk about.
+    /// The whole repository's if the map does not have it.
+    fn known_as(&mut self, place: &Place) -> String {
+        let file = self.scene.as_ref().and_then(|s| s.file_item(&place.path));
+        let item = match (file, place.sym) {
+            (Some(file), Some(sym)) if self.load_file(file) => self.scene.as_ref().and_then(|s| s.sym_item(file, sym)).or(Some(file)),
+            _ => file,
+        };
+        let Some(subject) = item.and_then(|item| self.subject_of(item)) else { return String::new() };
+        self.chat.know(&subject);
+        subject.key
+    }
+
     /// Moves a walkthrough on a step. Past its last step it goes on to the
     /// rest of a function too long to take in one part, and after that, on
     /// a path, to the function at the next stop.
@@ -463,7 +612,8 @@ impl MapView {
             if self.spent() {
                 return;
             }
-            let id = self.chat.requested(&format!("Walkthrough  \u{b7}  {}  \u{b7}  from line {}", place.name, range.0));
+            let about = self.known_as(&place);
+            let id = self.chat.requested(&about, &format!("Walkthrough of {} from line {}", place.name, range.0));
             self.walking.push((id, key, range));
             self.drawer.walk_more_asked();
             self.send(Ask { id, kind: AskKind::Walk { place, from: range.0 }, effort: None, allowance: self.chat.left(), kept_only: false });
@@ -490,10 +640,20 @@ impl MapView {
             Hit::Sent(msg) => self.inspect(msg),
             Hit::Map(msg) => self.map_answer(msg),
             Hit::Suggest(n) => {
-                if let Some(question) = self.chat.suggestions.get(n).cloned() {
+                if let Some(question) = self.chat.tips().get(n).cloned() {
                     self.ask(&question);
                 }
             }
+            Hit::Explain => self.explain_it(),
+            Hit::Again(msg) if !self.chat.busy() && !self.chat.over_cap() => {
+                if let Some(question) = self.chat.take_back(msg) {
+                    self.ask(&question);
+                }
+            }
+            Hit::Again(_) | Hit::List => {}
+            Hit::Turn(key) => self.talk_again(&key),
+            Hit::Switch => self.face(),
+            Hit::Settings => self.toggle_settings(),
             Hit::Act(act) => self.act(act),
             Hit::Input => self.chat.typing = true,
             Hit::Send => {
@@ -504,12 +664,13 @@ impl MapView {
             }
             Hit::Stop => self.stop_answer(),
             Hit::Fold(msg) => self.chat.fold(msg),
-            Hit::Fresh => {
-                if let Some(ai) = &self.ai {
-                    ai.forget();
+            Hit::Clear => {
+                if self.chat.clear() {
+                    if let Some(ai) = &self.ai {
+                        ai.forget();
+                    }
+                    self.save_chat();
                 }
-                self.chat.clear();
-                self.save_chat();
             }
         }
     }
@@ -519,16 +680,22 @@ impl MapView {
         if self.chat.over_cap() {
             return "The session's token limit is used up".into();
         }
-        let step = self.play.as_ref().filter(|p| !p.leaving).map(|p| p.step);
+        let subject = &self.chat.subject;
+        // A path is followed in the repository's conversation.
+        let step = self.play.as_ref().filter(|p| !p.leaving && subject.key.is_empty() && self.pointed.is_none()).map(|p| p.step);
         if let (Some(step), Some(flow)) = (step, flow_of(&self.pointed, &self.guide))
             && let Some(hop) = flow.hops.get(step)
         {
             return format!("Ask about step {}, {}", step + 1, short(&hop.name));
         }
-        match (self.picked(), &self.scene) {
-            (Some(part), Some(scene)) => format!("Ask about {}", scene.items[part.item].title),
-            _ => "Ask about this code".into(),
-        }
+        format!("Ask {}about {}", if self.chat.asked_here() { "more " } else { "" }, subject.name)
+    }
+
+    /// What is selected on the map, if that is not what is being talked about.
+    pub(crate) fn selected_beside(&self) -> Option<String> {
+        let item = self.picked().filter(|_| !self.playing())?.item;
+        let subject = self.subject_of(item).filter(|s| s.key != self.chat.subject.key)?;
+        Some(subject.name)
     }
 
     /// Follows a citation: opens the code it names with the line marked and,

@@ -133,7 +133,7 @@ pub fn ask(root: &Path, db: &Path, questions: &[String], looking_at: &[String], 
             println!("=== question {}: {question}", n + 1);
         }
         let looking_at = if n == 0 { looking_at.to_vec() } else { Vec::new() };
-        run(&session, n as u64 + 1, Kind::Chat { question: question.clone(), looking_at }, common)?;
+        run(&session, n as u64 + 1, Kind::Chat { topic: Default::default(), question: question.clone(), looking_at }, common)?;
     }
     Ok(())
 }

@@ -158,8 +158,10 @@ impl Script {
                     self.wait_until = pause(200);
                 }
                 "select" => {
-                    let part = part(view);
-                    if part.is_some() { view.select(part) }
+                    match view.item_called(arg) {
+                        Some(item) => view.select(Some(Part::of(item))),
+                        None => eprintln!("script: nothing called {arg:?} to select"),
+                    }
                     self.wait_until = pause(450);
                 }
                 "tab" => {
@@ -233,7 +235,23 @@ impl Script {
                     self.wait_until = pause(300);
                 }
                 "stopanswer" => view.stop_answer(),
-                "fresh" => view.chat_hit(crate::chat::Hit::Fresh),
+                "fresh" => {
+                    view.chat_hit(crate::chat::Hit::Clear);
+                    view.chat_hit(crate::chat::Hit::Clear);
+                }
+                "before" => {
+                    view.list_before();
+                    self.wait_until = pause(200);
+                }
+                "turn" => {
+                    // `turn:` goes to the whole repository and `turn:<key>` to something asked about before.
+                    view.chat_hit(crate::chat::Hit::Turn(arg.to_string()));
+                    self.wait_until = pause(MOTION.as_millis() as u64 + 400);
+                }
+                "switch" => {
+                    view.chat_hit(crate::chat::Hit::Switch);
+                    self.wait_until = pause(200);
+                }
                 "explain" => {
                     view.explain();
                     self.wait_until = pause(200);
@@ -355,7 +373,7 @@ impl Script {
                     self.wait_until = pause(600);
                 }
                 "inspect" | "onmap" | "cite" => {
-                    let last = view.chat.msgs.iter().rposition(|m| m.who == crate::chat::Who::Recon);
+                    let last = view.chat.msgs.iter().rposition(|m| m.what != crate::chat::What::Question && m.about == view.chat.subject.key);
                     match (verb, last) {
                         ("inspect", Some(msg)) => view.inspect(msg),
                         ("onmap", Some(msg)) => view.map_answer(msg),

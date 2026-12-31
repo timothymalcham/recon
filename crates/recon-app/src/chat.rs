@@ -1,35 +1,51 @@
-//! The chat in the panel on the right: where to start, the domains, then
-//! questions, the model's answers as they are written, what each one cost,
-//! and the box to type in. An answer's citations are links to the map, and
-//! nothing here talks to the model itself: the window passes events in and
+//! The Ask panel. It talks about one thing at a time: something on the map,
+//! or the repository as a whole. At the top is what that is, then what it is
+//! for, then what has been asked about it and answered, each question under
+//! the last. What was said of other things is kept, each under its own name.
+//!
+//! Nothing here talks to the model itself: the window passes events in and
 //! takes requests out.
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{App, SharedString, Window};
-use recon_ai::broker::{self, Cite};
-use recon_ai::{Event, Sent, Usage};
+use recon_ai::{Event, Sent, Usage, broker};
 use recon_core::query::Place;
 
-use crate::geom::Rect;
+use crate::geom::{self, Rect};
 use crate::guide::{Act, Guide};
-use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{BUTTON_H, button, chevron, clipped, fill, raise, ring, round, scrollbar, strokes};
+use crate::pen::{BODY, Face, Pen, SMALL, TITLE};
+use crate::prose::{self, LINE, Laid};
+use crate::surface::{BUTTON_H, Curve, button, chevron, clipped, curves, dot, fill, raise, ring, round, rule, scrollbar, shadow, strokes};
 use crate::theme::*;
 
-const PAD: f32 = 16.0;
-/// The height of a line of an answer.
-const LINE: f32 = 20.0;
-/// The box to type in, with nothing or one line in it, and what is under it.
+/// Beside what is read.
+const PAD: f32 = 20.0;
+/// What is being talked about, over the part that scrolls.
+const TITLE_H: f32 = 70.0;
+/// The box to type in, with nothing or one line in it.
 const BOX_H: f32 = 44.0;
-const FOOT_H: f32 = 48.0;
-/// A message folded to its title.
-const FOLDED: f32 = 32.0;
+/// Over that box and under it, and beside it.
+const FOOT: (f32, f32) = (13.0, 16.0);
+const FOOT_X: f32 = 16.0;
+/// The line over the box when something else is selected on the map.
+const NOTICE_H: f32 = BUTTON_H + 10.0;
+/// The line under an answer that says what it cost.
+const UNDER_H: f32 = 28.0;
+/// Something shown elsewhere, folded to its title.
+const FOLDED: f32 = 34.0;
+/// Between the end of one answer and the next question.
+const GAP: f32 = 20.0;
+/// The list of what was asked about before.
+const MENU_W: f32 = 320.0;
+const MENU_ROW: f32 = 34.0;
+const MENU_FOOT: f32 = 46.0;
 /// Characters a second at which an answer is written out, at the least.
 const PACE: f32 = 90.0;
 
-/// What a click in the column asks for.
+/// What a click in the panel asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     /// A place an answer cites.
@@ -38,16 +54,28 @@ pub enum Hit {
     Sent(usize),
     /// Play the places a message points at, or cites, on the map.
     Map(usize),
+    /// Ask one of the questions that are offered.
     Suggest(usize),
     /// Something that moves the canvas: go to a place to start at, or a domain.
     Act(Act),
+    /// Ask what the thing being talked about is for.
+    Explain,
+    /// Ask again what could not be answered.
+    Again(usize),
+    /// Talk about something that was asked about before, by its key.
+    Turn(String),
+    /// Talk about what is selected on the map.
+    Switch,
     Input,
     Send,
     Stop,
-    /// Unfold a card, a tour or a walkthrough, or fold it up again.
+    /// Unfold a tour or a walkthrough, or fold it up again.
     Fold(usize),
-    /// Start the conversation over.
-    Fresh,
+    /// Forget everything that was asked and answered.
+    Clear,
+    Settings,
+    /// The list of what was asked before, where there is nothing to press.
+    List,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,15 +89,82 @@ pub enum State {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Who {
-    You,
-    Recon,
+pub enum What {
+    Question,
+    Answer,
+    /// What the thing being talked about is for.
+    Card,
+    /// Where to start, or the domains: shown at the top of the repository's page.
+    List,
+    /// Shown elsewhere: a tour, a walkthrough, the timeline, what a change comes to.
+    Report,
+}
+
+/// What kind of thing is being talked about.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum About {
+    #[default]
+    Project,
+    /// A package or a directory.
+    Group,
+    File,
+    Type,
+    Function,
+    /// A constant and the like.
+    Value,
+    /// It is no longer in the code.
+    Gone,
+}
+
+/// What a conversation is about.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Subject {
+    /// Its key on the map. Empty for the whole repository.
+    pub key: String,
+    pub name: String,
+    /// Where it is, in a few words.
+    pub place: String,
+    /// A symbol's first line.
+    pub line: u32,
+    pub about: About,
+}
+
+impl Subject {
+    /// The file it is, or is in.
+    pub fn file(&self) -> Option<&str> {
+        match self.key.split_once('#') {
+            Some((path, _)) => Some(path),
+            None => (self.about == About::File).then_some(self.key.as_str()),
+        }
+    }
+
+    /// Questions to go on from, once it is known what it is for.
+    fn tips(&self) -> &'static [&'static str] {
+        match self.about {
+            About::Function => &["Which lines matter most?", "Why is it written this way?", "What would break if it changed?"],
+            About::Type => &["What are its main parts?", "Where is it made and used?", "What would break if it changed?"],
+            About::Value => &["What uses it?", "What would break if it changed?"],
+            About::Group | About::File => &["What are its main parts?", "What uses it most?", "What should be read first?"],
+            About::Project | About::Gone => &[],
+        }
+    }
+
+    /// Where it is, in a word or two, for a list.
+    fn near(&self) -> &str {
+        if self.key.is_empty() {
+            return "the whole project";
+        }
+        let end = [" in ", ", "].iter().filter_map(|s| self.place.find(s)).min();
+        &self.place[..end.unwrap_or(self.place.len())]
+    }
 }
 
 pub struct Msg {
     pub ask: u64,
-    pub who: Who,
-    /// What a card or a tour is about. Empty for an answer.
+    pub what: What,
+    /// The key of what it is about.
+    pub about: String,
+    /// What a list or a report is called.
     pub title: SharedString,
     pub text: String,
     pub state: State,
@@ -79,42 +174,16 @@ pub struct Msg {
     pub from_cache: bool,
     /// A list for the app, which could be read and is drawn where it belongs.
     pub placed: bool,
+    /// What the thing is for, from before its code changed.
+    pub stale: bool,
     pub sent: Option<Sent>,
     /// Places the model pointed at.
     pub places: Vec<Place>,
-    /// Unfolded, or folded up, by the reader.
-    open: Option<bool>,
+    /// Unfolded by the reader.
+    open: bool,
     /// How many characters have been written out so far.
     reveal: f32,
     laid: Option<Laid>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Tone {
-    Text,
-    Strong,
-    Code,
-    Cite,
-    Faint,
-}
-
-struct Frag {
-    x: f32,
-    y: f32,
-    w: f32,
-    text: SharedString,
-    tone: Tone,
-    cite: Option<(String, u32)>,
-    /// Characters of the message before this piece, and in it.
-    at: usize,
-    chars: usize,
-}
-
-struct Laid {
-    width: f32,
-    len: usize,
-    frags: Vec<Frag>,
-    height: f32,
 }
 
 /// The text being typed. Offsets are bytes and always on a character boundary.
@@ -127,20 +196,42 @@ pub struct Input {
 }
 
 impl Msg {
-    fn done(&self) -> bool {
-        matches!(self.state, State::Done | State::Stopped)
+    pub fn pending(&self) -> bool {
+        matches!(self.state, State::Waiting | State::Writing)
     }
 
-    /// What was asked for is a list at the top of the panel, which says itself
+    /// What was asked for is a list at the top of the page, which says itself
     /// how it is coming on. It is no part of the conversation unless it failed.
     fn aside(&self) -> bool {
-        matches!(self.title.as_ref(), START | DOMAINS) && (self.placed || matches!(self.state, State::Waiting | State::Writing))
+        self.what == What::List && (self.placed || self.pending())
+    }
+
+    /// Only its title shows. What it says is shown elsewhere, so it is
+    /// unfolded only when asked for, or when nothing came of it.
+    fn folded(&self) -> bool {
+        self.what == What::Report && self.state != State::Failed && !self.open
+    }
+
+    /// There is something to show for it on the map.
+    fn on_map(&self) -> bool {
+        self.what == What::Answer && (!self.places.is_empty() || !broker::cites(&self.text).is_empty())
+    }
+
+    /// What is under it, and how much room that takes.
+    fn under(&self) -> f32 {
+        match self.state {
+            _ if self.what == What::Question => 0.0,
+            State::Waiting => 22.0,
+            State::Writing => 26.0,
+            State::Done | State::Stopped => 2.0 + UNDER_H,
+            State::Failed => 0.0,
+        }
     }
 }
 
-/// What the lists at the top of the panel are called.
-const START: &str = "Start here";
-const DOMAINS: &str = "Domains";
+/// What the lists at the top of the repository's page are called.
+pub const START: &str = "Start here";
+pub const DOMAINS: &str = "Domains";
 
 impl Input {
     pub fn replace(&mut self, range: Option<Range<usize>>, new: &str) {
@@ -201,46 +292,74 @@ impl Input {
 
 pub struct Chat {
     pub msgs: Vec<Msg>,
+    /// What is being talked about, and everything that has been.
+    pub subject: Subject,
+    known: Vec<Subject>,
     pub input: Input,
     /// The box to type in has the keyboard.
     pub typing: bool,
     /// What that box says while it is empty.
     pub hint: String,
+    /// What is selected on the map, if that is something else.
+    pub selected: Option<String>,
     scroll: f32,
-    /// Keep the newest line in view as it is written.
+    /// How far down each of the others was left.
+    scrolls: HashMap<String, f32>,
+    /// Keep the last question in view, with as much of its answer as there is room for.
     follow: bool,
+    /// Still on the way there.
+    gliding: bool,
+    /// Since the last frame.
+    dt: f32,
     height: f32,
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     /// Where the typing box was drawn, for the input method's candidate window.
     pub input_rect: Rect,
+    /// The list of what was asked about before is up.
+    pub listing: bool,
+    list_rect: Rect,
+    list_scroll: f32,
+    /// "Clear all" has been pressed once.
+    sure: bool,
     pub total: Usage,
     /// A limit on the session's tokens, if the user set one.
     pub cap: Option<i64>,
     pub model: SharedString,
+    /// Questions to ask about the whole repository.
     pub suggestions: Vec<SharedString>,
     next_ask: u64,
     last_tick: Instant,
-    /// How many of the messages, from the first, are from an earlier launch.
+    /// How many of the messages are from an earlier launch.
     restored: usize,
 }
 
-/// How many messages of a conversation are kept between launches.
-const KEPT: usize = 60;
+/// How many messages are kept between launches, for all there is together.
+const KEPT: usize = 160;
 
 impl Default for Chat {
     fn default() -> Self {
         Chat {
             msgs: Vec::new(),
+            subject: Subject::default(),
+            known: Vec::new(),
             input: Input::default(),
             typing: false,
             hint: String::new(),
+            selected: None,
             scroll: 0.0,
-            follow: true,
+            scrolls: HashMap::new(),
+            follow: false,
+            gliding: false,
+            dt: 0.0,
             height: 0.0,
             hits: Vec::new(),
             hover: None,
             input_rect: Rect::default(),
+            listing: false,
+            list_rect: Rect::default(),
+            list_scroll: 0.0,
+            sure: false,
             total: Usage::default(),
             cap: None,
             model: "".into(),
@@ -265,12 +384,12 @@ fn count(n: i64) -> String {
 
 impl Chat {
     pub fn busy(&self) -> bool {
-        self.msgs.iter().any(|m| matches!(m.state, State::Waiting | State::Writing))
+        self.msgs.iter().any(Msg::pending)
     }
 
-    /// Nothing is being waited for or written out.
+    /// Nothing is being waited for, written out or moved.
     pub fn settled(&self) -> bool {
-        !self.busy() && self.msgs.iter().all(|m| m.who == Who::You || (m.reveal as usize) >= m.text.chars().count())
+        !self.busy() && !self.animating()
     }
 
     /// What the session may still spend, if it has a limit.
@@ -285,59 +404,234 @@ impl Chat {
 
     pub fn animating(&self) -> bool {
         // Waiting for the model moves nothing: frames are asked for only while there is text to write out.
-        self.msgs.iter().any(|m| m.who == Who::Recon && (m.reveal as usize) < m.text.chars().count())
+        self.gliding || self.msgs.iter().any(|m| m.what != What::Question && (m.reveal as usize) < m.text.chars().count())
     }
 
-    fn push(&mut self, who: Who, title: &str, text: String, state: State) -> u64 {
+    // ---- what is being talked about --------------------------------------------------
+
+    /// Takes note of something that can be talked about, or of what is known of it now.
+    pub fn know(&mut self, subject: &Subject) {
+        if self.subject.key == subject.key {
+            self.subject = subject.clone();
+        }
+        match self.known.iter_mut().find(|s| s.key == subject.key) {
+            Some(known) => *known = subject.clone(),
+            None => self.known.push(subject.clone()),
+        }
+    }
+
+    /// The keys of everything that can be gone back to.
+    pub fn keys(&self) -> Vec<String> {
+        self.known.iter().map(|s| s.key.clone()).filter(|k| !k.is_empty()).collect()
+    }
+
+    pub fn known(&self, key: &str) -> Option<&Subject> {
+        self.known.iter().find(|s| s.key == key)
+    }
+
+    /// Turns to something else. What was being talked about is left as it is.
+    pub fn turn_to(&mut self, subject: Subject) {
+        self.know(&subject);
+        (self.listing, self.sure) = (false, false);
+        if subject.key == self.subject.key {
+            return;
+        }
+        self.scrolls.insert(std::mem::take(&mut self.subject.key), self.scroll);
+        self.scroll = self.scrolls.get(&subject.key).copied().unwrap_or(0.0);
+        (self.follow, self.gliding) = (false, false);
+        self.hits.clear();
+        self.hover = None;
+        self.subject = subject;
+    }
+
+    fn here(&self) -> impl Iterator<Item = (usize, &Msg)> {
+        self.msgs.iter().enumerate().filter(|(_, m)| m.about == self.subject.key)
+    }
+
+    /// Nothing has been said about the thing being talked about, so there is
+    /// nothing to lose sight of by turning to another.
+    pub fn blank(&self) -> bool {
+        !self.subject.key.is_empty() && self.here().next().is_none() && self.input.text.is_empty()
+    }
+
+    /// A question has been asked about the thing being talked about.
+    pub fn asked_here(&self) -> bool {
+        self.here().any(|(_, m)| m.what == What::Question)
+    }
+
+    /// What was said that something is for.
+    pub fn card(&self, key: &str) -> Option<&Msg> {
+        self.msgs.iter().rev().find(|m| m.what == What::Card && m.about == key)
+    }
+
+    /// Whether it has been said what something is for, or is being said, so
+    /// that there is no need to ask.
+    pub fn explained(&self, key: &str) -> bool {
+        self.card(key).is_some_and(|m| m.pending() || (m.state == State::Done && !m.stale))
+    }
+
+    /// Everything that has been asked about, the last first, but for the
+    /// whole repository, which is always there and comes before the rest.
+    fn before(&self) -> Vec<(&Subject, String)> {
+        let mut keys: Vec<&str> = vec![""];
+        for key in self.msgs.iter().rev().map(|m| m.about.as_str()) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys.into_iter()
+            .filter_map(|key| self.known(key))
+            .map(|s| {
+                let near = s.near().to_string();
+                (s, match self.msgs.iter().filter(|m| m.about == s.key && m.what == What::Question).count() {
+                    0 => near,
+                    1 => format!("{near}, 1 question"),
+                    n => format!("{near}, {n} questions"),
+                })
+            })
+            .collect()
+    }
+
+    /// There is more to go back to than what is open.
+    pub fn has_before(&self) -> bool {
+        self.total.requests > 0 || !self.msgs.is_empty()
+    }
+
+    pub fn list(&mut self, up: bool) {
+        (self.listing, self.sure, self.list_scroll) = (up, false, 0.0);
+    }
+
+    pub fn on_list(&self, x: f32, y: f32) -> bool {
+        self.listing && self.list_rect.contains(x, y)
+    }
+
+    // ---- what is said ----------------------------------------------------------------
+
+    fn push(&mut self, about: &str, what: What, title: &str, text: String, state: State) -> u64 {
         let ask = self.next_ask;
-        if who == Who::Recon {
+        if what != What::Question {
             self.next_ask += 1;
         }
         self.msgs.push(Msg {
             ask,
-            who,
-            placed: false,
+            what,
+            about: about.to_string(),
             title: title.to_string().into(),
             text,
             state,
             steps: Vec::new(),
             usage: Usage::default(),
             from_cache: false,
+            placed: false,
+            stale: false,
             sent: None,
             places: Vec::new(),
-            open: None,
+            open: false,
             reveal: 0.0,
             laid: None,
         });
-        // A list at the top is watched there.
-        self.follow = !matches!(title, START | DOMAINS);
         ask
     }
 
-    /// Adds a question and the answer that is waited for. Returns the
-    /// number every event about the answer will carry.
+    /// Adds a question about the thing being talked about, and the answer
+    /// that is waited for. Returns the number every event about the answer
+    /// will carry.
     pub fn asked(&mut self, question: &str) -> u64 {
-        self.push(Who::You, "", question.to_string(), State::Done);
-        self.push(Who::Recon, "", String::new(), State::Waiting)
+        let about = self.subject.key.clone();
+        self.push(&about, What::Question, "", question.to_string(), State::Done);
+        self.follow = true;
+        self.push(&about, What::Answer, "", String::new(), State::Waiting)
     }
 
-    /// Adds a card or a tour that is waited for.
-    pub fn requested(&mut self, title: &str) -> u64 {
-        self.push(Who::Recon, title, String::new(), State::Waiting)
+    /// Adds what the thing being talked about is for, which is waited for, in
+    /// place of what was said of it before.
+    pub fn explaining(&mut self) -> u64 {
+        let about = self.subject.key.clone();
+        self.msgs.retain(|m| m.what != What::Card || m.about != about);
+        self.scroll = 0.0;
+        self.push(&about, What::Card, "", String::new(), State::Waiting)
     }
 
-    /// The conversation as it is kept between launches: what was asked and
-    /// what was answered, with what each answer cost. What was sent for
-    /// each is not kept; it can be long, and it was shown at the time.
+    /// Adds a list, or something that is shown elsewhere, that is waited for.
+    pub fn requested(&mut self, about: &str, title: &str) -> u64 {
+        let list = matches!(title, START | DOMAINS);
+        if list {
+            self.msgs.retain(|m| m.title.as_ref() != title);
+        }
+        if about == self.subject.key {
+            self.follow = !list;
+        }
+        self.push(about, if list { What::List } else { What::Report }, title, String::new(), State::Waiting)
+    }
+
+    /// Puts in what something is for as it was said before, if it is not there.
+    pub fn recalled(&mut self, key: &str, text: &str) {
+        if self.card(key).is_none() {
+            self.push(key, What::Card, "", text.to_string(), State::Done);
+            let msg = self.msgs.last_mut().expect("just pushed");
+            (msg.from_cache, msg.reveal) = (true, f32::MAX);
+        }
+    }
+
+    /// What was said that something is for is known to be good for the code as
+    /// it is now, or not to be.
+    pub fn checked(&mut self, key: &str, good: bool) {
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.what == What::Card && m.about == key && m.state == State::Done) {
+            m.stale = !good;
+        }
+    }
+
+    /// Takes away a message that came to nothing, with the question it was
+    /// to answer. Returns that question.
+    pub fn take_back(&mut self, n: usize) -> Option<String> {
+        if n >= self.msgs.len() || self.msgs[n].pending() {
+            return None;
+        }
+        self.msgs.remove(n);
+        let q = n.checked_sub(1).filter(|&q| self.msgs[q].what == What::Question)?;
+        Some(self.msgs.remove(q).text)
+    }
+
+    pub fn fold(&mut self, n: usize) {
+        if let Some(m) = self.msgs.get_mut(n) {
+            m.open = !m.open;
+            self.follow = false;
+        }
+    }
+
+    /// Forgets everything and turns to the whole repository. The first press
+    /// only asks whether that is meant. True if it was.
+    pub fn clear(&mut self) -> bool {
+        if !std::mem::replace(&mut self.sure, true) {
+            return false;
+        }
+        let whole = self.known("").cloned().unwrap_or_default();
+        self.msgs.clear();
+        self.scrolls.clear();
+        self.turn_to(whole.clone());
+        self.known = vec![whole];
+        self.scroll = 0.0;
+        self.restored = 0;
+        true
+    }
+
+    // ---- between launches ------------------------------------------------------------
+
+    /// What is kept between launches: what was asked and what was answered,
+    /// what each was about and what it cost. What was sent for each is not
+    /// kept; it can be long, and it was shown at the time.
     pub fn kept(&self) -> serde_json::Value {
         let settled: Vec<&Msg> = self.msgs.iter().filter(|m| matches!(m.state, State::Done | State::Stopped) && !m.text.trim().is_empty()).collect();
-        let msgs: Vec<serde_json::Value> = settled[settled.len().saturating_sub(KEPT)..]
+        let settled = &settled[settled.len().saturating_sub(KEPT)..];
+        let msgs: Vec<serde_json::Value> = settled
             .iter()
             .map(|m| {
                 serde_json::json!({
-                    "you": m.who == Who::You,
+                    "what": match m.what { What::Question => "question", What::Answer => "answer", What::Card => "card", What::List => "list", What::Report => "report" },
+                    "about": m.about,
                     "title": m.title.to_string(),
                     "placed": m.placed,
+                    "stale": m.stale,
                     "text": m.text,
                     "stopped": m.state == State::Stopped,
                     "steps": m.steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -346,101 +640,117 @@ impl Chat {
                 })
             })
             .collect();
-        serde_json::json!({ "version": 1, "messages": msgs })
+        let subjects: Vec<serde_json::Value> =
+            self.known.iter().filter(|s| settled.iter().any(|m| m.about == s.key)).map(|s| serde_json::json!({ "key": s.key, "name": s.name, "place": s.place, "line": s.line })).collect();
+        serde_json::json!({ "version": 2, "subjects": subjects, "messages": msgs })
     }
 
-    /// Puts back a conversation kept by [`Chat::kept`]. Returns how many
-    /// messages came back.
-    pub fn restore(&mut self, v: &serde_json::Value) -> usize {
-        if v["version"] != 1 {
-            return 0;
+    /// Puts back what was kept by [`Chat::kept`]. Returns how many messages
+    /// came back. The first version kept one conversation about everything;
+    /// `cards` is what each thing on the map was said to be for, by its key,
+    /// which tells what the explanations in it were about.
+    pub fn restore(&mut self, v: &serde_json::Value, cards: &std::collections::BTreeMap<String, String>) -> usize {
+        let Some(msgs) = v["messages"].as_array().filter(|_| v["version"] == 1 || v["version"] == 2) else { return 0 };
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+        for s in v["subjects"].as_array().into_iter().flatten() {
+            self.know(&Subject { key: text(&s["key"]), name: text(&s["name"]), place: text(&s["place"]), line: s["line"].as_u64().unwrap_or(0) as u32, about: About::Gone });
         }
-        let Some(msgs) = v["messages"].as_array() else { return 0 };
+        // In the first version, what was asked right after something was
+        // explained was about that.
+        let mut about = String::new();
         for m in msgs {
-            let text = m["text"].as_str().unwrap_or("").to_string();
-            if text.trim().is_empty() {
+            let (said, title) = (text(&m["text"]), text(&m["title"]));
+            if said.trim().is_empty() {
                 continue;
             }
-            let who = if m["you"].as_bool().unwrap_or(false) { Who::You } else { Who::Recon };
+            let what = match m["what"].as_str() {
+                Some("question") => What::Question,
+                Some("answer") => What::Answer,
+                Some("card") => What::Card,
+                Some("list") => What::List,
+                Some(_) => What::Report,
+                None if m["you"] == true => What::Question,
+                None if title.is_empty() => What::Answer,
+                None if matches!(title.as_str(), START | DOMAINS) => What::List,
+                None => match explained(&title, &said, cards) {
+                    Some(subject) => {
+                        about = subject.key.clone();
+                        self.know(&subject);
+                        What::Card
+                    }
+                    None => What::Report,
+                },
+            };
+            if v["version"] == 1 && matches!(what, What::List | What::Report) {
+                about.clear();
+            } else if v["version"] == 2 {
+                about = text(&m["about"]);
+            }
+            // Explained twice, it is what was said last that counts.
+            if what == What::Card {
+                self.msgs.retain(|m| m.what != What::Card || m.about != about);
+            }
             let state = if m["stopped"].as_bool().unwrap_or(false) { State::Stopped } else { State::Done };
-            self.push(who, m["title"].as_str().unwrap_or(""), text, state);
+            let about = about.clone();
+            self.push(&about, what, &title, said, state);
             let msg = self.msgs.last_mut().expect("just pushed");
             msg.steps = m["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).map(|s| s.to_string().into()).collect()).unwrap_or_default();
             let n = |i: usize| m["usage"][i].as_i64().unwrap_or(0);
             msg.usage = Usage { input: n(0), cached: n(1), output: n(2), requests: n(3) as u32 };
             msg.from_cache = m["from_cache"].as_bool().unwrap_or(false);
             // Written out already, the last time.
-            msg.reveal = msg.text.chars().count() as f32;
+            msg.reveal = f32::MAX;
             msg.placed = m["placed"].as_bool().unwrap_or(false);
+            // What is no longer kept with the map was dropped for being out of date.
+            msg.stale = m["stale"].as_bool().unwrap_or(what == What::Card && cards.get(&about) != Some(&msg.text));
         }
         self.restored = self.msgs.len();
         self.restored
     }
 
-    /// The questions asked and their answers, oldest first: what a new
-    /// thread's recap is made from.
-    pub fn turns(&self) -> Vec<recon_ai::Turn> {
-        let mut out = Vec::new();
-        let mut question: Option<&str> = None;
+    /// The questions asked and their answers, oldest first, by the key of
+    /// what they were about: what a new thread's recap is made from.
+    pub fn turns(&self) -> HashMap<String, Vec<recon_ai::Turn>> {
+        let mut out: HashMap<String, Vec<recon_ai::Turn>> = HashMap::new();
+        let mut asked: HashMap<&str, &str> = HashMap::new();
         for m in &self.msgs {
-            match m.who {
-                Who::You => question = Some(&m.text),
-                Who::Recon if m.title.is_empty() && matches!(m.state, State::Done | State::Stopped) => {
-                    if let Some(q) = question.take() {
-                        out.push(recon_ai::Turn { question: q.to_string(), answer: m.text.clone() });
+            match m.what {
+                What::Question => _ = asked.insert(&m.about, &m.text),
+                What::Answer if matches!(m.state, State::Done | State::Stopped) => {
+                    if let Some(q) = asked.remove(m.about.as_str()) {
+                        out.entry(m.about.clone()).or_default().push(recon_ai::Turn { question: q.to_string(), answer: m.text.clone() });
                     }
                 }
-                Who::Recon => {}
+                _ => {}
             }
         }
         out
     }
 
-    /// Whether a message is folded to its title. What was written about one
-    /// thing, unlike an answer, is read once: it folds when something comes
-    /// after it, and is found folded the next time.
-    fn folded(&self, n: usize) -> bool {
-        let m = &self.msgs[n];
-        let last = self.msgs.iter().rposition(|m| !m.aside()) == Some(n);
-        !m.title.is_empty() && m.who == Who::Recon && m.done() && !m.open.unwrap_or(last && n >= self.restored)
+    /// What a question asked now is about, as the model is told it. `start`
+    /// is what has been said of the repository as a whole.
+    pub fn topic(&self, start: &str) -> recon_ai::Topic {
+        let s = &self.subject;
+        let name = match (s.key.as_str(), s.key.split_once('#')) {
+            ("", _) => String::new(),
+            (_, Some((path, _))) => format!("`{}` ({path}:{})", s.name, s.line),
+            (path, None) => format!("`{path}`"),
+        };
+        let told = if s.key.is_empty() { start } else { self.card(&s.key).filter(|m| m.state == State::Done).map_or("", |m| &m.text) };
+        recon_ai::Topic { key: s.key.clone(), name, told: told.to_string() }
     }
 
-    pub fn fold(&mut self, n: usize) {
-        if n < self.msgs.len() {
-            let folded = self.folded(n);
-            self.msgs[n].open = Some(folded);
-            self.follow = false;
-        }
-    }
-
-    /// Nothing has been said yet.
-    fn quiet(&self) -> bool {
-        self.msgs.iter().all(Msg::aside)
-    }
-
-    /// The last message a list at the top came in, if what was sent for it is known.
-    fn sent_for(&self, title: &str) -> Option<usize> {
-        self.msgs.iter().rposition(|m| m.title.as_ref() == title && m.sent.is_some())
-    }
-
-    /// Says something in the column without asking anything.
-    pub fn say(&mut self, text: &str) {
-        self.push(Who::Recon, "", text.to_string(), State::Failed);
-        self.next_ask -= 1;
-    }
-
-    pub fn clear(&mut self) {
-        self.restored = 0;
-        self.msgs.clear();
-        self.scroll = 0.0;
-        self.follow = true;
-    }
+    // ---- what the model sends --------------------------------------------------------
 
     fn msg(&mut self, ask: u64) -> Option<&mut Msg> {
-        self.msgs.iter_mut().rev().find(|m| m.ask == ask && m.who == Who::Recon)
+        self.msgs.iter_mut().rev().find(|m| m.ask == ask && m.what != What::Question)
     }
 
-    /// Takes one event from the session. Returns the message it finished, if any.
+    /// The key of what a request was about.
+    pub fn about(&self, ask: u64) -> Option<String> {
+        self.msgs.iter().rev().find(|m| m.ask == ask && m.what != What::Question).map(|m| m.about.clone())
+    }
+
     /// Says that a reply was read as the list it was to be.
     pub fn placed(&mut self, ask: u64) {
         if let Some(m) = self.msg(ask) {
@@ -448,6 +758,7 @@ impl Chat {
         }
     }
 
+    /// Takes one event from the session. Returns the message it finished, if any.
     pub fn on_event(&mut self, event: Event) -> Option<usize> {
         match event {
             Event::Ready { model, .. } => self.model = model.into(),
@@ -467,7 +778,6 @@ impl Chat {
             Event::Looked { ask, call } => {
                 if let Some(m) = self.msg(ask) {
                     m.steps.push(format!("{} {}", call.name, call.items.join(", ")).into());
-                    m.laid = None;
                 }
             }
             Event::Show { ask, places } => {
@@ -482,7 +792,7 @@ impl Chat {
                 }
             }
             Event::Done { ask, text, sent, from_cache, stopped } => {
-                let at = self.msgs.iter().rposition(|m| m.ask == ask && m.who == Who::Recon)?;
+                let at = self.msgs.iter().rposition(|m| m.ask == ask && m.what != What::Question)?;
                 let m = &mut self.msgs[at];
                 if m.text != text {
                     m.text = text;
@@ -518,11 +828,8 @@ impl Chat {
     /// Moves the writing-out along.
     pub fn tick(&mut self, now: Instant) {
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.1);
-        self.last_tick = now;
-        for m in &mut self.msgs {
-            if m.who != Who::Recon {
-                continue;
-            }
+        (self.last_tick, self.dt) = (now, dt);
+        for m in self.msgs.iter_mut().filter(|m| m.what != What::Question) {
             let all = m.text.chars().count() as f32;
             if m.reveal < all {
                 // Faster the further behind, so a burst is caught up within about a third of a second.
@@ -532,15 +839,24 @@ impl Chat {
         }
     }
 
-    pub fn scroll_by(&mut self, rect: &Rect, dy: f32) {
+    // ---- the pointer -----------------------------------------------------------------
+
+    pub fn scroll_by(&mut self, rect: &Rect, x: f32, y: f32, dy: f32) {
+        if self.on_list(x, y) {
+            // How far it goes is known where it is drawn.
+            self.list_scroll = (self.list_scroll - dy).max(0.0);
+            return;
+        }
         let most = (self.height - self.body(rect).h).max(0.0);
         self.scroll = (self.scroll - dy).clamp(0.0, most);
-        self.follow = self.scroll >= most - 2.0;
+        // From here on it stays where the reader puts it.
+        (self.follow, self.gliding) = (false, false);
     }
 
-    /// The part of the panel over the box to type in.
+    /// The part of the panel between what is being talked about and the box to type in.
     fn body(&self, rect: &Rect) -> Rect {
-        Rect { h: (rect.h - self.input_rect.h.max(BOX_H) - FOOT_H - 12.0).max(0.0), ..*rect }
+        let foot = FOOT.0 + self.input_rect.h.max(BOX_H) + FOOT.1 + if self.selected.is_some() { NOTICE_H } else { 0.0 };
+        Rect { y: rect.y + TITLE_H, h: (rect.h - TITLE_H - foot).max(0.0), ..*rect }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
@@ -567,160 +883,356 @@ impl Chat {
         }
     }
 
-    /// Draws the chat in `rect`.
-    pub fn paint(&mut self, pen: &Pen, guide: &Guide, rect: &Rect, window: &mut Window, cx: &mut App) {
-        self.hits.clear();
-        let (busy, over_cap) = (self.busy(), self.over_cap());
-        let room = rect.w - PAD * 2.0;
-        let x = rect.x + PAD;
+    // ---- drawing ---------------------------------------------------------------------
 
-        // The typing box is measured first: the messages get what is left.
-        let send_w = pen.width(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, BODY, window) + 24.0;
-        let typed = input_lines(&self.input.text, pen, rect.w - 32.0 - 14.0 - send_w - 18.0, window);
+    /// Draws the panel in `rect`.
+    pub fn paint(&mut self, pen: &Pen, guide: &Guide, rect: &Rect, window: &mut Window, cx: &mut App) {
+        let room = rect.w - PAD * 2.0;
+        // The typing box is measured first: what is read gets what is left.
+        let typed = input_lines(&self.input.text, pen, rect.w - FOOT_X * 2.0 - 14.0 - BUTTON_H - 18.0, window);
         let box_h = (typed.len().clamp(1, 6) as f32) * LINE + BOX_H - LINE;
-        let box_rect = Rect { x: rect.x + 16.0, y: rect.y + rect.h - box_h - FOOT_H, w: rect.w - 32.0, h: box_h };
-        self.input_rect = box_rect;
+        self.input_rect = Rect { x: rect.x + FOOT_X, y: rect.y + rect.h - box_h - FOOT.1, w: rect.w - FOOT_X * 2.0, h: box_h };
         let body = self.body(rect);
 
-        // Lay out what is not laid out, and find the height of it all.
-        for m in &mut self.msgs {
-            let width = if m.who == Who::You { room * 0.85 - 20.0 } else { room };
-            if m.laid.as_ref().is_none_or(|l| l.width != width || l.len != m.text.len()) {
-                m.laid = Some(lay(m, pen, width, window));
+        for m in self.msgs.iter_mut().filter(|m| m.about == self.subject.key) {
+            let (width, len) = (if m.what == What::Question { room - 28.0 } else { room }, m.text.len());
+            if m.laid.as_ref().is_none_or(|l| l.width != width || l.len != len) {
+                m.laid = Some(prose::lay(&m.text, m.state == State::Writing, m.what == What::Question, self.subject.file(), pen, width, window));
             }
         }
-        let hover = self.hover.clone();
-        let mut hits: Vec<(Rect, Hit)> = Vec::new();
-        // The height is only known once it is drawn, so a change in it shows
-        // in the next frame, except that following keeps to the end at once.
-        let intro = self.intro_height(pen, guide, room, window);
-        let mut tops: Vec<f32> = Vec::with_capacity(self.msgs.len());
-        let mut y = intro;
-        let folded: Vec<bool> = (0..self.msgs.len()).map(|n| self.folded(n)).collect();
-        for (n, (m, up)) in self.msgs.iter().zip(&folded).enumerate() {
-            tops.push(y);
-            if m.aside() {
-                continue;
-            }
-            if *up {
-                // Those folded are a list, with room between it and what follows.
-                y += FOLDED + if folded.get(n + 1).is_some_and(|next| !next) { 16.0 } else { 6.0 };
-                continue;
-            }
-            let under = match (m.who, m.state) {
-                (Who::You, _) => 14.0 + 12.0,
-                (_, State::Done | State::Stopped) => if can(m).0 || can(m).1 { 26.0 + BUTTON_H + 22.0 } else { 26.0 + 14.0 },
-                (_, State::Failed) => 16.0,
-                _ => 34.0,
-            };
-            y += m.laid.as_ref().map(|l| l.height).unwrap_or(0.0) + under;
-        }
-        self.height = y + 6.0;
+        let page = self.page(pen, guide, room, window);
+        self.height = page.last().map_or(0.0, |b| b.y + b.h) + PAD;
         let most = (self.height - body.h).max(0.0);
-        // A conversation is read from its end, and what is over it from the top.
-        if self.follow && !self.quiet() {
-            self.scroll = most;
+        let mut want = self.scroll.clamp(0.0, most);
+        if self.follow {
+            // The last thing asked never leaves by the top, however long the answer is.
+            let last = page.iter().rev().find(|b| matches!(b.piece, Piece::Asked(_) | Piece::Folded(_))).map_or(0.0, |b| (b.y - 4.0).max(0.0));
+            want = most.min(last);
         }
-        self.scroll = self.scroll.clamp(0.0, most);
-        let scroll = self.scroll;
+        if geom::moving(Duration::from_millis(1)).is_zero() || (want - self.scroll).abs() < 0.5 || !self.follow {
+            (self.scroll, self.gliding) = (want, false);
+        } else {
+            self.scroll += (want - self.scroll) * (1.0 - (-14.0 * self.dt).exp());
+            self.gliding = true;
+        }
 
+        let mut ink = Ink { pen, hover: self.hover.clone(), hits: Vec::new() };
+        let x = rect.x + PAD;
         clipped(window, &body, |window| {
-            if intro > scroll {
-                self.intro(pen, guide, x, body.y - scroll, room, Some((&hover, &mut hits)), window, cx);
-            }
-            for (n, m) in self.msgs.iter().enumerate() {
-                let Some(laid) = &m.laid else { continue };
-                let top = body.y + tops[n] - scroll;
-                if m.aside() || top > body.y + body.h || top + laid.height + 100.0 < body.y {
-                    continue;
-                }
-                if !m.title.is_empty() && m.done() {
-                    // Its title is what folds and unfolds it.
-                    let r = if folded[n] { Rect { x, y: top, w: room, h: FOLDED } } else { Rect { x, y: top - 4.0, w: room, h: 24.0 } };
-                    let over = hover == Some(Hit::Fold(n));
-                    if folded[n] {
-                        raise(window, &r, if over { L3 } else { L2 }, 6.0, 1.0);
-                        let title = pen.fit(&m.title, Face::Plain, BODY, room - 24.0 - 16.0, window);
-                        pen.text(&title, Face::Plain, x + 12.0, top + 7.0, BODY, col(TEXT, 1.0), window, cx);
-                    }
-                    chevron(window, x + room - if folded[n] { 14.0 } else { 6.0 }, r.y + r.h / 2.0, !folded[n], col(if over { TEXT } else { SOFT }, 1.0));
-                    hits.push((r, Hit::Fold(n)));
-                    if folded[n] {
-                        continue;
-                    }
-                }
-                let (mut x, mut top) = (x, top);
-                if m.who == Who::You {
-                    let wide = laid.frags.iter().map(|f| f.x + f.w).fold(0.0, f32::max) + 20.0;
-                    let r = Rect { x: x + room - wide, y: top, w: wide, h: laid.height + 14.0 };
-                    raise(window, &r, L3, 8.0, 1.0);
-                    (x, top) = (r.x + 10.0, top + 7.0);
-                }
-                let reveal = if m.who == Who::You { usize::MAX } else { m.reveal as usize };
-                for f in &laid.frags {
-                    if f.tone != Tone::Faint && f.at >= reveal {
-                        break;
-                    }
-                    let partial = f.tone != Tone::Faint && f.at + f.chars > reveal;
-                    let text: SharedString = if partial { f.text.chars().take(reveal - f.at).collect::<String>().into() } else { f.text.clone() };
-                    let (fx, fy) = (x + f.x, top + f.y);
-                    if fy > body.y + body.h || fy + LINE < body.y {
-                        continue;
-                    }
-                    let over = f.cite.as_ref().is_some_and(|c| matches!(&hover, Some(Hit::Cite { path, line }) if *path == c.0 && *line == c.1));
-                    let (face, tint) = match f.tone {
-                        Tone::Text => (Face::Plain, TEXT),
-                        Tone::Strong => (Face::Strong, TEXT),
-                        Tone::Code => (Face::Code, TEXT),
-                        Tone::Cite => (Face::Plain, if over { TEXT } else { SOFT }),
-                        Tone::Faint => (Face::Plain, SOFT),
-                    };
-                    pen.text(&text, face, fx, fy, if f.tone == Tone::Faint { SMALL } else { BODY }, col(tint, 1.0), window, cx);
-                    if let Some((path, line)) = &f.cite {
-                        fill(window, &Rect { x: fx, y: fy + LINE - 2.0, w: f.w, h: 1.0 }, col(if over { ACCENT } else { WIRE }, 1.0));
-                        hits.push((Rect { x: fx, y: fy, w: f.w, h: LINE }, Hit::Cite { path: path.clone(), line: *line }));
-                    }
-                }
-                if m.who == Who::You {
-                    continue;
-                }
-                // Under the text: what is happening, or what it cost and, on the next line, what can be done with it.
-                let y = top + laid.height + 4.0;
-                let said = match m.state {
-                    State::Writing => "Writing\u{2026}".to_string(),
-                    State::Waiting => match m.steps.last() {
-                        Some(step) => format!("Looking at {}\u{2026}", looked_at(std::slice::from_ref(step))),
-                        None => "Thinking\u{2026}".to_string(),
-                    },
-                    State::Failed => continue,
-                    State::Done | State::Stopped => {
-                        let cost = if m.from_cache { "Kept from before, no tokens used".to_string() } else { format!("{} tokens", count(m.usage.total())) };
-                        let looked = if m.steps.is_empty() { String::new() } else { format!(". Looked at {}", looked_at(&m.steps)) };
-                        format!("{}{cost}{looked}", if m.state == State::Stopped { "Stopped. " } else { "" })
-                    }
-                };
-                pen.text(&pen.fit(&said, Face::Plain, SMALL, room, window), Face::Plain, x, y, SMALL, col(SOFT, 1.0), window, cx);
-                if m.done() {
-                    let (mut x, y) = (x, y + 22.0);
-                    let (map, sent) = can(m);
-                    for (_, label, hit) in [(map, "Show on the map", Hit::Map(n)), (sent, "What was sent", Hit::Sent(n))].into_iter().filter(|b| b.0) {
-                        x += press(pen, label, hit, (x, y), &hover, &mut hits, window, cx) + 8.0;
-                    }
+            for block in &page {
+                let top = body.y + block.y - self.scroll;
+                if top <= body.y + body.h && top + block.h >= body.y {
+                    self.piece(&block.piece, &mut ink, &Rect { x, y: top, w: room, h: block.h }, &body, window, cx);
                 }
             }
-            scrollbar(window, &body, self.height, scroll);
+            scrollbar(window, &body, self.height, self.scroll);
         });
-        // Only what is inside the part that shows can be clicked.
-        hits.retain(|(r, _)| r.y + r.h > body.y && r.y < body.y + body.h);
+        // Only what is inside the part that shows can be pressed.
+        ink.hits.retain(|(r, _)| r.y + r.h > body.y && r.y < body.y + body.h);
 
-        // The box to type in.
-        raise(window, &box_rect, L2, 8.0, 1.0);
-        if self.typing {
-            ring(window, &box_rect, 8.0, 1.0);
+        // What is being talked about, over all of that.
+        let name = pen.fit(&self.subject.name, Face::Strong, TITLE, room, window);
+        pen.text(&name, Face::Strong, x, rect.y + 18.0, TITLE, col(TEXT, 1.0), window, cx);
+        let place = if self.subject.about == About::Gone { "No longer in the code" } else { &self.subject.place };
+        pen.text(&pen.fit(place, Face::Plain, SMALL, room, window), Face::Plain, x, rect.y + 40.0, SMALL, col(SOFT, 1.0), window, cx);
+
+        // A line where the page goes on out of sight, over it and always under it.
+        for y in [(self.scroll > 1.0).then_some(body.y - 1.0), Some(body.y + body.h)].into_iter().flatten() {
+            rule(window, rect.x + 1.0, y, rect.w - 1.0, col(top_of(L1), 1.0));
         }
-        let (tx, ty) = (box_rect.x + 14.0, box_rect.y + (BOX_H - LINE) / 2.0);
+        self.foot(&mut ink, &typed, body.y + body.h + FOOT.0, window, cx);
+        self.hits = ink.hits;
+    }
+
+    /// Everything on the page about the thing being talked about, from the top.
+    fn page(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> Vec<Block> {
+        let mut out: Vec<Block> = Vec::new();
+        let mut add = |gap: f32, h: f32, piece: Piece| {
+            let y = out.last().map_or(0.0, |b| b.y + b.h + gap);
+            out.push(Block { y, h, piece });
+        };
+        let mut words = |text: &str, room: f32| -> Vec<SharedString> { pen.wrap(&text.replace('`', ""), Face::Plain, BODY, room, window) };
+        let row = |name: &str, more: Vec<SharedString>, hit: Hit| Line { name: name.to_string().into(), strong: !more.is_empty(), more, on: false, inside: false, hit };
+        let inner = room - 28.0 - 20.0;
+        let height = |rows: &[Line]| rows.iter().map(Line::h).sum::<f32>() + ROWS * 2.0;
+
+        let project = self.subject.key.is_empty();
+        if project {
+            let again = |label: &str| self.msgs.iter().rposition(|m| m.title.as_ref() == label && m.placed);
+            if guide.asking_start {
+                add(24.0, 22.0, Piece::Head(START, None));
+                add(2.0, LINE, Piece::Soft("Reading the map\u{2026}".into()));
+            } else if let Some(start) = &guide.start {
+                add(24.0, 22.0, Piece::Head(START, Some(Act::SuggestStart)));
+                let about = words(&start.about, room);
+                add(2.0, about.len() as f32 * LINE, Piece::Words(about));
+                let rows: Vec<Line> = start.leads.iter().enumerate().map(|(i, lead)| Line { on: guide.lead == Some(i), ..row(&lead.spot.name, words(&lead.why, inner), Hit::Act(Act::Lead(i))) }).collect();
+                add(12.0, height(&rows), Piece::Rows(rows));
+                again(START).into_iter().for_each(|n| add(2.0, UNDER_H, Piece::Cost(n)));
+            }
+            if guide.asking_domains {
+                add(24.0, 22.0, Piece::Head(DOMAINS, None));
+                add(2.0, LINE, Piece::Soft("Sorting the map\u{2026}".into()));
+            } else if !guide.domains.is_empty() {
+                add(24.0, 22.0, Piece::Head(DOMAINS, Some(Act::SuggestDomains)));
+                let mut rows: Vec<Line> = Vec::new();
+                for (d, domain) in guide.domains.iter().enumerate() {
+                    let on = guide.domain == Some(d);
+                    rows.push(Line { on, ..row(&domain.name, if on { words(&domain.about, inner) } else { Vec::new() }, Hit::Act(Act::Domain(d))) });
+                    if on {
+                        rows.extend(domain.parts.iter().enumerate().map(|(p, part)| Line { inside: true, ..row(part, Vec::new(), Hit::Act(Act::Part(d, p))) }));
+                    }
+                }
+                add(6.0, height(&rows), Piece::Rows(rows));
+                again(DOMAINS).into_iter().for_each(|n| add(2.0, UNDER_H, Piece::Cost(n)));
+            }
+            let mut rows: Vec<Line> = Vec::new();
+            if guide.start.is_none() && !guide.asking_start {
+                rows.push(row("Suggest where to start", vec!["Three places to read first, and why".into()], Hit::Act(Act::SuggestStart)));
+            }
+            if guide.domains.is_empty() && !guide.asking_domains {
+                rows.push(row("Group it into domains", vec!["Which packages and files belong together".into()], Hit::Act(Act::SuggestDomains)));
+            }
+            if !rows.is_empty() {
+                add(24.0, height(&rows), Piece::Rows(rows));
+            }
+        } else {
+            match self.card(&self.subject.key).and_then(|c| self.msgs.iter().position(|m| std::ptr::eq(m, c))) {
+                Some(n) => {
+                    let m = &self.msgs[n];
+                    add(0.0, m.laid.as_ref().map_or(0.0, |l| l.height) + m.under(), Piece::Said(n));
+                    if (m.stale || matches!(m.state, State::Failed | State::Stopped)) && self.subject.about != About::Gone {
+                        add(10.0, BUTTON_H, Piece::Press("Explain it again".into(), Hit::Explain));
+                    }
+                }
+                None if self.subject.about != About::Gone => add(0.0, BUTTON_H, Piece::Press(format!("Explain {}", self.subject.name).into(), Hit::Explain)),
+                None => {}
+            }
+        }
+        // Questions to go on from, until one has been asked.
+        let ready = project || self.card(&self.subject.key).is_some_and(|m| m.state == State::Done);
+        let tips = self.tips();
+        if ready && !tips.is_empty() && !self.asked_here() {
+            add(if project { 24.0 } else { GAP }, 24.0, Piece::Soft(if project { "Or ask".into() } else { "Ask next".into() }));
+            let rows: Vec<Line> = tips.iter().enumerate().map(|(n, tip)| row(tip, Vec::new(), Hit::Suggest(n))).collect();
+            add(0.0, height(&rows), Piece::Rows(rows));
+        }
+        let mut before = None;
+        for (n, m) in self.here().filter(|(_, m)| m.what != What::Card && !m.aside()) {
+            let h = m.laid.as_ref().map_or(0.0, |l| l.height);
+            match m.what {
+                What::Question => add(GAP, h + 18.0, Piece::Asked(n)),
+                What::Report => {
+                    add(if before == Some(What::Report) { 6.0 } else { GAP }, FOLDED, Piece::Folded(n));
+                    if !m.folded() {
+                        add(12.0, h + m.under(), Piece::Said(n));
+                    }
+                }
+                // A list that did not come to anything: what to ask it with is still over it.
+                What::List => {
+                    add(24.0, 22.0, Piece::Head(if m.title.as_ref() == START { START } else { DOMAINS }, None));
+                    add(2.0, h + m.under(), Piece::Said(n));
+                }
+                _ => {
+                    add(if before == Some(What::Question) { 14.0 } else { GAP }, h + m.under(), Piece::Said(n));
+                    if m.state == State::Failed || (m.state == State::Stopped && m.text.trim().is_empty()) {
+                        add(10.0, BUTTON_H, Piece::Press("Ask again".into(), Hit::Again(n)));
+                    }
+                }
+            }
+            before = Some(m.what);
+        }
+        out
+    }
+
+    /// The questions that are offered.
+    pub fn tips(&self) -> Vec<SharedString> {
+        if self.subject.key.is_empty() { self.suggestions.clone() } else { self.subject.tips().iter().map(|t| SharedString::from(*t)).collect() }
+    }
+
+    fn piece(&self, piece: &Piece, ink: &mut Ink, r: &Rect, body: &Rect, window: &mut Window, cx: &mut App) {
+        let pen = ink.pen;
+        match piece {
+            Piece::Head(label, again) => {
+                pen.text(&(*label).into(), Face::Strong, r.x, r.y + 1.0, BODY, col(TEXT, 1.0), window, cx);
+                if let Some(act) = again {
+                    let w = pen.width(&"Suggest again".into(), Face::Plain, BODY, window) + 20.0;
+                    ink.flat("Suggest again", Hit::Act(*act), &Rect { x: r.x + r.w - w + 10.0, y: r.y - 3.0, w, h: 26.0 }, window, cx);
+                }
+            }
+            Piece::Soft(text) => _ = pen.text(text, Face::Plain, r.x, r.y, SMALL, col(SOFT, 1.0), window, cx),
+            Piece::Words(lines) => {
+                for (i, line) in lines.iter().enumerate() {
+                    pen.text(line, Face::Plain, r.x, r.y + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
+                }
+            }
+            Piece::Press(label, hit) => {
+                let label = pen.fit(label, Face::Plain, BODY, r.w - 24.0, window);
+                let at = Rect { w: pen.width(&label, Face::Plain, BODY, window) + 24.0, ..*r };
+                button(window, &at, ink.over(hit), 1.0);
+                pen.text(&label, Face::Plain, at.x + 12.0, at.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+                ink.hits.push((at, hit.clone()));
+            }
+            Piece::Rows(rows) => {
+                raise(window, r, L2, 8.0, 1.0);
+                let mut y = r.y + ROWS;
+                for row in rows {
+                    let at = Rect { x: r.x + 4.0, y, w: r.w - 8.0, h: row.h() };
+                    row.paint(ink, &at, window, cx);
+                    y += at.h;
+                }
+            }
+            Piece::Cost(n) => self.cost(*n, ink, r.x, r.y, r.w, window, cx),
+            Piece::Asked(n) => {
+                raise(window, r, L2, 8.0, 1.0);
+                if let Some(laid) = &self.msgs[*n].laid {
+                    laid.paint(pen, r.x + 14.0, r.y + 9.0, body, usize::MAX, None, &mut Vec::new(), window, cx);
+                }
+            }
+            Piece::Folded(n) => {
+                let m = &self.msgs[*n];
+                let hit = Hit::Fold(*n);
+                let over = ink.over(&hit) && !m.pending();
+                button(window, r, over, 1.0);
+                let mut right = r.x + r.w - 14.0;
+                if m.pending() {
+                    right -= pen.text_to(&"Writing\u{2026}".into(), Face::Plain, right, r.y + 9.0, SMALL, col(SOFT, 1.0), window, cx);
+                } else {
+                    chevron(window, right - 2.0, r.y + r.h / 2.0, !m.folded(), col(if over { TEXT } else { SOFT }, 1.0));
+                    ink.hits.push((*r, hit));
+                }
+                let title = pen.fit(&m.title, Face::Plain, BODY, right - r.x - 28.0, window);
+                pen.text(&title, Face::Plain, r.x + 14.0, r.y + 8.0, BODY, col(TEXT, 1.0), window, cx);
+            }
+            Piece::Said(n) => {
+                let m = &self.msgs[*n];
+                let Some(laid) = &m.laid else { return };
+                let over = match &ink.hover {
+                    Some(Hit::Cite { path, line }) => Some((path.as_str(), *line)),
+                    _ => None,
+                };
+                let mut links = Vec::new();
+                laid.paint(pen, r.x, r.y, body, m.reveal as usize, over, &mut links, window, cx);
+                ink.hits.extend(links.into_iter().map(|(r, (path, line))| (r, Hit::Cite { path, line })));
+                // Under it: what is happening, or what can be done with it and what it cost.
+                let y = r.y + laid.height;
+                let doing = match (m.state, m.steps.last()) {
+                    (State::Writing, _) => "Writing\u{2026}".to_string(),
+                    (State::Waiting, Some(step)) => format!("Looking at {}\u{2026}", looked_at(std::slice::from_ref(step))),
+                    (State::Waiting, None) => "Thinking\u{2026}".to_string(),
+                    (State::Done | State::Stopped, _) => return self.cost(*n, ink, r.x, y + 2.0, r.w, window, cx),
+                    (State::Failed, _) => return,
+                };
+                pen.text(&pen.fit(&doing, Face::Plain, SMALL, r.w, window), Face::Plain, r.x, y + if m.state == State::Writing { 8.0 } else { 2.0 }, SMALL, col(SOFT, 1.0), window, cx);
+            }
+        }
+    }
+
+    /// The line under an answer: showing it on the map, and what it cost,
+    /// which opens what was sent.
+    #[allow(clippy::too_many_arguments)]
+    fn cost(&self, n: usize, ink: &mut Ink, x: f32, y: f32, room: f32, window: &mut Window, cx: &mut App) {
+        let (pen, m) = (ink.pen, &self.msgs[n]);
+        let (mut x, right) = (x, x + room);
+        if m.on_map() {
+            let hit = Hit::Map(n);
+            let label: SharedString = "Show on the map".into();
+            let at = Rect { x: x - 8.0, y, w: pen.width(&label, Face::Plain, BODY, window) + 36.0, h: UNDER_H };
+            if ink.over(&hit) {
+                round(window, &at, 6.0, col(L2, 1.0));
+            }
+            let mid = y + UNDER_H / 2.0;
+            curves(window, &[Curve { from: (x + 2.0, mid - 4.0), turns: (x + 3.0, x + 9.0), to: (x + 10.0, mid + 4.0) }], 1.2, col(TEXT, 1.0));
+            dot(window, x + 2.0, mid - 4.0, 4.0, col(TEXT, 1.0));
+            dot(window, x + 10.0, mid + 4.0, 4.0, col(TEXT, 1.0));
+            pen.text(&label, Face::Plain, x + 20.0, y + 5.0, BODY, col(TEXT, 1.0), window, cx);
+            ink.hits.push((at, hit));
+            x = at.x + at.w + 12.0;
+        }
+        let cost = if m.from_cache || m.usage.requests == 0 { "Kept from before, no tokens used".to_string() } else { format!("{} tokens", count(m.usage.total())) };
+        let looked = if m.steps.is_empty() { String::new() } else { format!(", looked at {}", looked_at(&m.steps)) };
+        let state = if m.stale {
+            "This may be out of date. "
+        } else if m.state == State::Stopped {
+            "Stopped. "
+        } else {
+            ""
+        };
+        let said = pen.fit(&format!("{state}{cost}{looked}"), Face::Plain, SMALL, right - x - 16.0, window);
+        let hit = Hit::Sent(n);
+        let over = m.sent.is_some() && ink.over(&hit);
+        let tint = col(if over { TEXT } else { SOFT }, 1.0);
+        let w = pen.text(&said, Face::Plain, x, y + 6.0, SMALL, tint, window, cx);
+        if m.sent.is_some() {
+            chevron(window, x + w + 11.0, y + UNDER_H / 2.0, false, tint);
+            ink.hits.push((Rect { x: x - 6.0, y, w: w + 26.0, h: UNDER_H }, hit));
+        }
+    }
+
+    /// What is under the page: what else is selected, and the box to type in.
+    fn foot(&self, ink: &mut Ink, typed: &[Range<usize>], top: f32, window: &mut Window, cx: &mut App) {
+        let (pen, r) = (ink.pen, self.input_rect);
+        if let Some(name) = &self.selected {
+            let whole: SharedString = format!("Switch to {name}").into();
+            let after: SharedString = " is selected on the map".into();
+            let after_w = pen.width(&after, Face::Plain, BODY, window);
+            // The button has the name too only where that does not cut it short beside it.
+            let both = pen.width(&whole, Face::Plain, BODY, window) + pen.width(&name.clone().into(), Face::Strong, BODY, window) + after_w;
+            let label = if both > r.w - 60.0 { "Switch to it".into() } else { whole };
+            let w = pen.width(&label, Face::Plain, BODY, window) + 24.0;
+            let at = Rect { x: r.x + r.w - w, y: top - 1.0, w, h: BUTTON_H };
+            button(window, &at, ink.over(&Hit::Switch), 1.0);
+            pen.text(&label, Face::Plain, at.x + 12.0, at.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            ink.hits.push((at, Hit::Switch));
+            let x = r.x + PAD - FOOT_X;
+            let room = at.x - 12.0 - x;
+            // With little room it is the name that has to stay.
+            let after = if room - after_w > 60.0 { Some(after) } else { None };
+            let name = pen.fit(name, Face::Strong, BODY, room - after.as_ref().map_or(0.0, |_| after_w), window);
+            let w = pen.text(&name, Face::Strong, x, at.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            after.iter().for_each(|after| _ = pen.text(after, Face::Plain, x + w, at.y + 6.0, BODY, col(SOFT, 1.0), window, cx));
+        }
+
+        raise(window, &r, L2, 10.0, 1.0);
+        if self.typing {
+            ring(window, &r, 10.0, 1.0);
+        }
+        ink.hits.push((r, Hit::Input));
+        let (busy, over_cap, empty) = (self.busy(), self.over_cap(), self.input.text.trim().is_empty());
+        let mut right = r.x + r.w - 7.0;
+        let y = r.y + r.h - 7.0 - BUTTON_H;
+        if over_cap && !busy {
+            // Nothing more can be asked, but what is in the way can be changed.
+            let w = pen.width(&"Settings".into(), Face::Plain, BODY, window) + 24.0;
+            let at = Rect { x: right - w, y, w, h: BUTTON_H };
+            button(window, &at, ink.over(&Hit::Settings), 1.0);
+            pen.text(&"Settings".into(), Face::Plain, at.x + 12.0, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            ink.hits.push((at, Hit::Settings));
+            right = at.x;
+        } else {
+            let at = Rect { x: right - BUTTON_H, y, w: BUTTON_H, h: BUTTON_H };
+            let (mx, my) = (at.x + BUTTON_H / 2.0, at.y + BUTTON_H / 2.0);
+            let hit = if busy { Hit::Stop } else { Hit::Send };
+            let over = ink.over(&hit) && (busy || !empty);
+            if busy || empty {
+                button(window, &at, over, 1.0);
+            } else {
+                raise(window, &at, L4, 6.0, 1.0);
+                round(window, &at, 6.0, col(ACCENT, if over { 0.85 } else { 1.0 }));
+            }
+            if busy {
+                round(window, &Rect { x: mx - 4.5, y: my - 4.5, w: 9.0, h: 9.0 }, 1.5, col(TEXT, 1.0));
+            } else {
+                let tint = col(if empty { SOFT } else { ON_ACCENT }, 1.0);
+                strokes(window, 1.5, &[&[(mx, my + 5.0), (mx, my - 5.0)], &[(mx - 4.0, my - 1.0), (mx, my - 5.0), (mx + 4.0, my - 1.0)]], tint);
+            }
+            ink.hits.push((at, hit));
+            right = at.x;
+        }
+
+        let (tx, ty) = (r.x + 14.0, r.y + (BOX_H - LINE) / 2.0);
         if self.input.text.is_empty() {
-            let hint = pen.fit(&self.hint, Face::Plain, BODY, box_rect.w - send_w - 32.0, window);
+            let hint = pen.fit(&self.hint, Face::Plain, BODY, right - tx - 10.0, window);
             pen.text(&hint, Face::Plain, tx, ty, BODY, col(SOFT, 1.0), window, cx);
         }
         let first = typed.len().saturating_sub(6);
@@ -737,148 +1249,75 @@ impl Chat {
         if self.typing {
             fill(window, &Rect { x: caret.0, y: caret.1 + 1.0, w: 1.5, h: LINE - 3.0 }, col(ACCENT, 1.0));
         }
-        hits.push((box_rect, Hit::Input));
-        let send = Rect { x: box_rect.x + box_rect.w - 7.0 - send_w, y: box_rect.y + box_rect.h - 37.0, w: send_w, h: 30.0 };
-        let act = if busy { Hit::Stop } else { Hit::Send };
-        button(window, &send, hover.as_ref() == Some(&act), 1.0);
-        pen.text(&if busy { "Stop" } else { "Send" }.into(), Face::Plain, send.x + 12.0, send.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
-        hits.push((send, act));
-
-        let y = box_rect.y + box_h + 16.0;
-        let spent = if self.total.requests == 0 {
-            "Nothing sent yet".to_string()
-        } else {
-            let cap = self.cap.map(|c| format!(" of {}", count(c))).unwrap_or_default();
-            format!("{}{cap} tokens this session", count(self.total.total()))
-        };
-        pen.text_to(&spent.into(), Face::Plain, box_rect.x + box_rect.w, y, SMALL, col(if over_cap { TEXT } else { SOFT }, 1.0), window, cx);
-        if self.quiet() || busy {
-            pen.text(&"Codex".into(), Face::Plain, box_rect.x, y, SMALL, col(SOFT, 1.0), window, cx);
-        } else {
-            press(pen, "New conversation", Hit::Fresh, (box_rect.x, y - 8.0), &hover, &mut hits, window, cx);
-        }
-        self.hits = hits;
     }
 
-    fn intro_height(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> f32 {
-        self.intro_rows(pen, guide, room, window).iter().map(|r| r.h).sum::<f32>() + 14.0
+    /// Draws the list of what was asked about before, over the panel, under
+    /// the button that opens it.
+    pub fn paint_list(&mut self, pen: &Pen, panel: &Rect, top: f32, window: &mut Window, cx: &mut App) {
+        if !self.listing {
+            return;
+        }
+        let mut ink = Ink { pen, hover: self.hover.clone(), hits: Vec::new() };
+        let rows = self.before();
+        let all = rows.len() as f32 * MENU_ROW;
+        let shown = all.min((panel.h - top - 6.0 - MENU_FOOT - 16.0).max(MENU_ROW));
+        let w = MENU_W.min(panel.w - 24.0);
+        let r = Rect { x: panel.x + panel.w - 12.0 - w, y: panel.y + top, w, h: 6.0 + shown + MENU_FOOT };
+        let scroll = self.list_scroll.min(all - shown);
+        shadow(window, &r, 10.0, 1.0);
+        raise(window, &r, L3, 10.0, 1.0);
+        ink.hits.push((r, Hit::List));
+        let list = Rect { x: r.x, y: r.y + 6.0, w, h: shown };
+        clipped(window, &list, |window| {
+            for (i, (subject, near)) in rows.iter().enumerate() {
+                let at = Rect { x: r.x + 6.0, y: list.y + i as f32 * MENU_ROW - scroll, w: w - 12.0, h: MENU_ROW };
+                if at.y + at.h <= list.y || at.y >= list.y + list.h {
+                    continue;
+                }
+                let on = subject.key == self.subject.key;
+                let hit = Hit::Turn(subject.key.clone());
+                if on {
+                    raise(window, &at, L4, 6.0, 1.0);
+                } else if ink.over(&hit) {
+                    round(window, &at, 6.0, col(L4, 1.0));
+                }
+                let right = at.x + at.w - 10.0;
+                let near_w = pen.text_to(&pen.fit(near, Face::Plain, SMALL, at.w * 0.5, window), Face::Plain, right, at.y + 9.0, SMALL, col(SOFT, 1.0), window, cx);
+                let face = if on { Face::Strong } else { Face::Plain };
+                let name = pen.fit(&subject.name, face, BODY, right - near_w - 12.0 - at.x - 10.0, window);
+                pen.text(&name, face, at.x + 10.0, at.y + 8.0, BODY, col(TEXT, 1.0), window, cx);
+                ink.hits.push((at, hit));
+            }
+            scrollbar(window, &list, all, scroll);
+        });
+        // A row half out of sight is pressed only where it shows.
+        let inside = |y: f32| y.clamp(list.y, list.y + list.h);
+        for (at, _) in ink.hits.iter_mut().skip(1) {
+            let (from, to) = (inside(at.y), inside(at.y + at.h));
+            (at.y, at.h) = (from, to - from);
+        }
+
+        let y = list.y + list.h + 5.0;
+        rule(window, r.x + 6.0, y, w - 12.0, col(top_of(L3), 1.0));
+        let cap = self.cap.map(|c| format!(" of {}", count(c))).unwrap_or_default();
+        let spent = if self.total.requests == 0 { "Nothing sent this session".to_string() } else { format!("{}{cap} tokens this session", count(self.total.total())) };
+        pen.text(&spent.into(), Face::Plain, r.x + 16.0, y + 13.0, SMALL, col(SOFT, 1.0), window, cx);
+        if !self.msgs.is_empty() && !self.busy() {
+            // Nothing brings it back, so it takes two presses.
+            let label = if self.sure { "Clear for good" } else { "Clear all" };
+            let bw = pen.width(&label.into(), Face::Plain, BODY, window) + 20.0;
+            let at = Rect { x: r.x + w - 6.0 - bw, y: y + 6.0, w: bw, h: 30.0 };
+            if self.sure {
+                button(window, &at, true, 1.0);
+            }
+            ink.flat(label, Hit::Clear, &at, window, cx);
+        }
+        self.list_scroll = scroll;
+        self.list_rect = r;
+        self.hits.extend(ink.hits);
     }
 
-    /// What there is over the conversation: where to start, the domains and,
-    /// before anything has been asked, questions to ask.
-    fn intro_rows(&self, pen: &Pen, guide: &Guide, room: f32, window: &mut Window) -> Vec<Row> {
-        let mut rows = Vec::new();
-        let head = |label: &str, again: Option<Act>| Row { h: if again.is_some() { 38.0 } else { 26.0 }, look: Kind::Head(again, self.sent_for(label).filter(|_| again.is_some())), lines: vec![label.to_string().into()], hit: None };
-        let gap = || Row { h: 24.0, look: Kind::Gap, lines: Vec::new(), hit: None };
-        let mut words = |text: &str, room: f32, most: usize| -> Vec<SharedString> { pen.wrap(&text.replace('`', ""), Face::Plain, BODY, room, window).into_iter().take(most).collect() };
-
-        rows.push(head(START, guide.start.is_some().then_some(Act::SuggestStart).filter(|_| !guide.asking_start)));
-        match &guide.start {
-            _ if guide.asking_start => rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Reading the map\u{2026}".into()], hit: None }),
-            None => rows.push(Row { h: 42.0, look: Kind::Button, lines: vec!["Suggest where to start".into()], hit: Some(Hit::Act(Act::SuggestStart)) }),
-            Some(start) => {
-                let lines = words(&start.about, room, 6);
-                rows.push(Row { h: lines.len() as f32 * LINE + 8.0, look: Kind::Text, lines, hit: None });
-                for (i, lead) in start.leads.iter().enumerate() {
-                    let mut lines: Vec<SharedString> = vec![lead.spot.name.clone().into()];
-                    lines.extend(words(&lead.why, room - 20.0, 3));
-                    rows.push(Row { h: lines.len() as f32 * LINE + 16.0, look: Kind::Lead(guide.lead == Some(i)), lines, hit: Some(Hit::Act(Act::Lead(i))) });
-                }
-            }
-        }
-        rows.push(gap());
-        rows.push(head(DOMAINS, (!guide.domains.is_empty()).then_some(Act::SuggestDomains).filter(|_| !guide.asking_domains)));
-        if guide.asking_domains {
-            rows.push(Row { h: 24.0, look: Kind::Text, lines: vec!["Sorting the map\u{2026}".into()], hit: None });
-        } else if guide.domains.is_empty() {
-            rows.push(Row { h: 42.0, look: Kind::Button, lines: vec!["Group the map into domains".into()], hit: Some(Hit::Act(Act::SuggestDomains)) });
-        }
-        for (d, domain) in guide.domains.iter().enumerate().filter(|_| !guide.asking_domains) {
-            let on = guide.domain == Some(d);
-            let mut lines: Vec<SharedString> = vec![domain.name.clone().into()];
-            if on {
-                lines.extend(words(&domain.about, room - 20.0, 4));
-            }
-            rows.push(Row { h: lines.len() as f32 * LINE + if on { 16.0 } else { 12.0 }, look: Kind::Lead(on), lines, hit: Some(Hit::Act(Act::Domain(d))) });
-            if on {
-                for (p, part) in domain.parts.iter().enumerate() {
-                    rows.push(Row { h: 28.0, look: Kind::Part, lines: vec![part.clone().into()], hit: Some(Hit::Act(Act::Part(d, p))) });
-                }
-            }
-        }
-        rows.push(gap());
-        if self.quiet() && !self.suggestions.is_empty() {
-            rows.push(head("Ask", None));
-            for (n, s) in self.suggestions.iter().enumerate() {
-                let lines = words(s, room - 20.0, 3);
-                rows.push(Row { h: lines.len() as f32 * LINE + 22.0, look: Kind::Button, lines, hit: Some(Hit::Suggest(n)) });
-            }
-        }
-        rows
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn intro(&self, pen: &Pen, guide: &Guide, x: f32, top: f32, room: f32, over: Option<(&Option<Hit>, &mut Vec<(Rect, Hit)>)>, window: &mut Window, cx: &mut App) {
-        let Some((hover, hits)) = over else { return };
-        let mut y = top + 14.0;
-        for row in self.intro_rows(pen, guide, room, window) {
-            let r = Rect { x, y, w: room, h: row.h };
-            let over = row.hit.is_some() && *hover == row.hit;
-            y += row.h;
-            match &row.look {
-                Kind::Gap => {}
-                Kind::Head(again, sent) => {
-                    let mid = if again.is_some() { 7.0 } else { 0.0 };
-                    pen.text(&row.lines[0], Face::Plain, x, r.y + mid, SMALL, col(SOFT, 1.0), window, cx);
-                    let mut right = x + room;
-                    for (label, hit) in [("Suggest again", again.map(Hit::Act)), ("What was sent", sent.map(Hit::Sent))] {
-                        let Some(hit) = hit else { continue };
-                        right -= pen.width(&label.into(), Face::Plain, BODY, window) + 24.0;
-                        press(pen, label, hit, (right, r.y), hover, hits, window, cx);
-                        right -= 8.0;
-                    }
-                }
-                Kind::Text => {
-                    for (i, line) in row.lines.iter().enumerate() {
-                        pen.text(line, Face::Plain, x, r.y + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
-                    }
-                }
-                Kind::Button => {
-                    button(window, &Rect { h: r.h - 8.0, ..r }, over, 1.0);
-                    for (i, line) in row.lines.iter().enumerate() {
-                        pen.text(line, Face::Plain, x + 12.0, r.y + 8.0 + i as f32 * LINE, BODY, col(TEXT, 1.0), window, cx);
-                    }
-                }
-                Kind::Lead(on) => {
-                    let at = Rect { x: x - 10.0, w: room + 20.0, ..r };
-                    if *on {
-                        raise(window, &at, L3, 4.0, 1.0);
-                    } else if over {
-                        round(window, &at, 4.0, col(L2, 1.0));
-                    }
-                    for (i, line) in row.lines.iter().enumerate() {
-                        let (face, tint) = if i == 0 { (Face::Strong, TEXT) } else { (Face::Plain, SOFT) };
-                        let line = if i == 0 { pen.fit(line, face, BODY, room - 16.0, window) } else { line.clone() };
-                        pen.text(&line, face, x, r.y + 7.0 + i as f32 * LINE, BODY, col(tint, 1.0), window, cx);
-                    }
-                    let (mx, my) = (r.x + room - 4.0, r.y + 16.0);
-                    strokes(window, 1.3, &[&[(mx - 2.0, my - 3.5), (mx + 1.5, my), (mx - 2.0, my + 3.5)]], col(SOFT, 1.0));
-                }
-                Kind::Part => {
-                    if over {
-                        round(window, &Rect { x: x - 10.0, w: room + 20.0, ..r }, 4.0, col(L2, 1.0));
-                    }
-                    let line = pen.fit_end(&row.lines[0], Face::Plain, BODY, room - 12.0, window);
-                    pen.text(&line, Face::Plain, x + 12.0, r.y + 5.0, BODY, col(TEXT, 1.0), window, cx);
-                }
-            }
-            if let Some(hit) = row.hit {
-                hits.push((r, hit));
-            }
-        }
-    }
-
-    /// The column as text, for a script.
+    /// The panel as text, for a script.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![format!(
             "chat: typing={} busy={} | {} messages, {} from before | session {} in ({} cached) {} out over {} requests | model {}",
@@ -892,20 +1331,23 @@ impl Chat {
             self.total.requests,
             self.model
         )];
-        for m in &self.msgs {
-            let who = if m.who == Who::You { "you" } else { "recon" };
+        out.push(format!("  about: {:?} | {} | {:?}{}", self.subject.name, self.subject.place, self.subject.about, self.selected.as_ref().map(|s| format!(" | selected on the map: {s}")).unwrap_or_default()));
+        out.extend(self.before().iter().map(|(s, near)| format!("  before: {} | {near}", s.name)));
+        for (_, m) in self.here() {
             let text: String = m.text.chars().take(90).collect::<String>().replace('\n', " ");
+            let all = m.text.chars().count();
             out.push(format!(
-                "  {who} [{:?}] {}{} | {} steps, {} places, {} cites, {} of {} chars written{}",
+                "  {:?} [{:?}] {}{} | {} steps, {} places, {} cites, {} of {all} chars written{}{}",
+                m.what,
                 m.state,
                 if m.title.is_empty() { String::new() } else { format!("({}) ", m.title) },
                 text,
                 m.steps.len(),
                 m.places.len(),
                 broker::cites(&m.text).len(),
-                (m.reveal as usize).min(m.text.chars().count()),
-                m.text.chars().count(),
-                if m.from_cache { ", kept" } else { "" }
+                (m.reveal as usize).min(all),
+                if m.from_cache { ", kept" } else { "" },
+                if m.stale { ", out of date" } else { "" }
             ));
         }
         if !self.input.text.is_empty() {
@@ -915,39 +1357,115 @@ impl Chat {
     }
 }
 
-/// One thing over the conversation.
-struct Row {
+/// What a message of the first version explained, if that is what it did: its
+/// title was a path, or a name and `path:line`.
+fn explained(title: &str, said: &str, cards: &std::collections::BTreeMap<String, String>) -> Option<Subject> {
+    let (name, at) = title.rsplit_once(", ").unwrap_or(("", title));
+    let (path, line) = at.rsplit_once(':').and_then(|(path, line)| Some((path, line.parse::<u32>().ok()?))).unwrap_or((at, 0));
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let kept = cards.iter().find(|(_, card)| *card == said).map(|(key, _)| key.clone());
+    let key = match kept {
+        Some(key) => key,
+        // Everything else had a name with spaces in it, or no path.
+        None if path.contains(' ') || !path.contains(['/', '.']) => return None,
+        None if name.is_empty() || name == file => path.to_string(),
+        None => format!("{path}#{name}"),
+    };
+    let name = if name.is_empty() { file } else { name };
+    Some(Subject { key, name: name.to_string(), place: file.to_string(), line, about: About::Gone })
+}
+
+/// Something on the page, how far down it is and how high.
+struct Block {
+    y: f32,
     h: f32,
-    look: Kind,
-    lines: Vec<SharedString>,
-    hit: Option<Hit>,
+    piece: Piece,
 }
 
-enum Kind {
-    Gap,
-    /// A heading, with what asks for its list again and the message it came in.
-    Head(Option<Act>, Option<usize>),
-    Text,
-    Button,
-    /// A name and what is said of it, and whether it is the one chosen.
-    Lead(bool),
-    Part,
+enum Piece {
+    /// A heading, with what asks for its list again.
+    Head(&'static str, Option<Act>),
+    /// A few words that are only glanced at.
+    Soft(SharedString),
+    Words(Vec<SharedString>),
+    Press(SharedString, Hit),
+    /// A card of things to press.
+    Rows(Vec<Line>),
+    /// What the list a message brought cost.
+    Cost(usize),
+    /// A question.
+    Asked(usize),
+    /// What was said, and under it what can be done with it.
+    Said(usize),
+    /// The title of something shown elsewhere.
+    Folded(usize),
 }
 
-/// A button, as wide as what is on it. Returns how wide that is.
-#[allow(clippy::too_many_arguments)]
-fn press(pen: &Pen, label: &str, hit: Hit, at: (f32, f32), hover: &Option<Hit>, hits: &mut Vec<(Rect, Hit)>, window: &mut Window, cx: &mut App) -> f32 {
-    let label: SharedString = label.to_string().into();
-    let r = Rect { x: at.0, y: at.1, w: pen.width(&label, Face::Plain, BODY, window) + 24.0, h: BUTTON_H };
-    button(window, &r, hover.as_ref() == Some(&hit), 1.0);
-    pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
-    hits.push((r, hit));
-    r.w
+/// Over the first row of a card and under the last.
+const ROWS: f32 = 4.0;
+
+/// One thing to press on a card.
+struct Line {
+    name: SharedString,
+    strong: bool,
+    /// What is said of it.
+    more: Vec<SharedString>,
+    on: bool,
+    /// It is part of the one above.
+    inside: bool,
+    hit: Hit,
 }
 
-/// What can be done with an answer: show its places on the map, and what was sent for it.
-fn can(m: &Msg) -> (bool, bool) {
-    (!m.places.is_empty() || !broker::cites(&m.text).is_empty(), m.sent.is_some())
+impl Line {
+    fn h(&self) -> f32 {
+        if self.more.is_empty() { 32.0 } else { (self.more.len() + 1) as f32 * LINE + 14.0 }
+    }
+
+    fn paint(&self, ink: &mut Ink, r: &Rect, window: &mut Window, cx: &mut App) {
+        let pen = ink.pen;
+        let over = ink.over(&self.hit);
+        if self.on {
+            raise(window, r, L3, 6.0, 1.0);
+        } else if over {
+            round(window, r, 6.0, col(L3, 1.0));
+        }
+        let x = r.x + if self.inside { 24.0 } else { 10.0 };
+        let right = r.x + r.w - 14.0;
+        let face = if self.strong || self.on { Face::Strong } else { Face::Plain };
+        let y = r.y + if self.more.is_empty() { 6.0 } else { 7.0 };
+        let room = right - 12.0 - x;
+        // The end of a path is what tells it from the others.
+        let name = if self.inside { pen.fit_end(&self.name, face, BODY, room, window) } else { pen.fit(&self.name, face, BODY, room, window) };
+        pen.text(&name, face, x, y, BODY, col(if self.inside && !over { SOFT } else { TEXT }, 1.0), window, cx);
+        for (i, line) in self.more.iter().enumerate() {
+            pen.text(line, Face::Plain, x, y + (i + 1) as f32 * LINE, BODY, col(SOFT, 1.0), window, cx);
+        }
+        chevron(window, right, r.y + r.h / 2.0, self.on && matches!(self.hit, Hit::Act(Act::Domain(_))), col(if over { TEXT } else { SOFT }, 1.0));
+        ink.hits.push((*r, self.hit.clone()));
+    }
+}
+
+/// What is needed to draw something that can be pressed.
+struct Ink<'a> {
+    pen: &'a Pen,
+    hover: Option<Hit>,
+    hits: Vec<(Rect, Hit)>,
+}
+
+impl Ink<'_> {
+    fn over(&self, hit: &Hit) -> bool {
+        self.hover.as_ref() == Some(hit)
+    }
+
+    /// Something to press that lies flat until the pointer is on it.
+    fn flat(&mut self, label: &str, hit: Hit, r: &Rect, window: &mut Window, cx: &mut App) {
+        let over = self.over(&hit);
+        if over {
+            round(window, r, 6.0, col(if matches!(hit, Hit::Clear) { L4 } else { L2 }, 1.0));
+        }
+        self.pen.text(&label.to_string().into(), Face::Plain, r.x + 10.0, r.y + (r.h - BODY.line) / 2.0, BODY, col(if over { TEXT } else { SOFT }, 1.0), window, cx);
+        self.hits.push((*r, hit));
+    }
 }
 
 /// What the model looked at, by name: each step is what it did and to what.
@@ -999,246 +1517,22 @@ fn input_lines(text: &str, pen: &Pen, room: f32, window: &mut Window) -> Vec<Ran
     out
 }
 
-/// One run of an answer's text in one style.
-struct Span {
-    text: String,
-    tone: Tone,
-    cite: Option<(String, u32)>,
-}
-
-/// Splits a line of an answer into plain text, `code`, **strong** text and
-/// the places it cites.
-fn spans(line: &str) -> Vec<Span> {
-    let mut styled: Vec<(String, Tone)> = Vec::new();
-    let mut tone = Tone::Text;
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        let flip = match c {
-            '`' => Some(if tone == Tone::Code { Tone::Text } else { Tone::Code }),
-            '*' if tone != Tone::Code && chars.peek() == Some(&'*') => {
-                chars.next();
-                Some(if tone == Tone::Strong { Tone::Text } else { Tone::Strong })
-            }
-            _ => None,
-        };
-        match flip {
-            Some(next) => {
-                if !cur.is_empty() {
-                    styled.push((std::mem::take(&mut cur), tone));
-                }
-                tone = next;
-            }
-            None => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        styled.push((cur, tone));
-    }
-    let mut out = Vec::new();
-    for (text, tone) in styled {
-        let found: Vec<Cite> = broker::cites(&text);
-        let mut at = 0;
-        for c in found {
-            if c.start > at {
-                out.push(Span { text: text[at..c.start].to_string(), tone, cite: None });
-            }
-            out.push(Span { text: text[c.start..c.end].to_string(), tone: Tone::Cite, cite: Some((c.path, c.line)) });
-            at = c.end;
-        }
-        if at < text.len() {
-            out.push(Span { text: text[at..].to_string(), tone, cite: None });
-        }
-    }
-    out
-}
-
-/// What is shown of a message. A reply that is a list for the app to read is
-/// drawn where it belongs, so here it only says that it came: unless it could
-/// not be read, when what it says is all there is.
-fn listed(m: &Msg) -> &str {
-    if !m.placed {
-        return &m.text;
-    }
-    match m.title.as_ref() {
-        "Timeline" => "Read the history. It is in the timeline.",
-        _ => &m.text,
-    }
-}
-
-/// Lays a message out in a column `width` wide.
-fn lay(m: &Msg, pen: &Pen, width: f32, window: &mut Window) -> Laid {
-    let mut frags: Vec<Frag> = Vec::new();
-    let mut y = 0.0;
-    let mut at = 0usize;
-    let faint = |text: &str, y: f32, frags: &mut Vec<Frag>, window: &mut Window| {
-        let text = pen.fit(text, Face::Plain, SMALL, width, window);
-        frags.push(Frag { x: 0.0, y, w: 0.0, text, tone: Tone::Faint, cite: None, at: 0, chars: 0 });
-    };
-    if !m.title.is_empty() {
-        let title = pen.fit(&m.title, Face::Plain, SMALL, width - 24.0, window);
-        faint(&title, y, &mut frags, window);
-        y += 19.0;
-    }
-    let width_of = |text: &str, tone: Tone, window: &mut Window| -> f32 {
-        let (face, size) = match tone {
-            Tone::Code => (Face::Code, BODY),
-            Tone::Strong => (Face::Strong, BODY),
-            _ => (Face::Plain, BODY),
-        };
-        pen.width(&text.to_string().into(), face, size, window)
-    };
-    let mut blank = false;
-    let mut any = false;
-    let mut fenced = false;
-    let step = width_of("m", Tone::Code, window);
-    let shown = listed(m);
-    for raw in shown.lines() {
-        let line = raw.trim_end();
-        // A fence is not drawn. What it holds keeps its own line breaks and
-        // indentation, and a line too long for the column is cut short.
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            blank = true;
-            at += raw.chars().count() + 1;
-            continue;
-        }
-        // Line breaks count as characters, so the writing-out pauses at them.
-        if line.trim().is_empty() {
-            blank = true;
-            at += raw.chars().count() + 1;
-            continue;
-        }
-        if blank && any {
-            y += 9.0;
-        }
-        blank = false;
-        any = true;
-        let trimmed = line.trim_start();
-        if fenced {
-            let lead = line.chars().count() - trimmed.chars().count();
-            let x = (lead as f32 * step).min(width * 0.5);
-            let text = pen.fit(trimmed, Face::Code, BODY, width - x, window);
-            frags.push(Frag { x, y, w: 0.0, text, tone: Tone::Code, cite: None, at: at + lead, chars: trimmed.chars().count() });
-            y += LINE;
-            at += raw.chars().count() + 1;
-            continue;
-        }
-        // A table row is read across: its cells, with a mark between them.
-        // The row of dashes under a table's head is dropped.
-        let row = table_row(trimmed);
-        if row.as_ref().is_some_and(|cells| cells.is_empty()) {
-            any = true;
-            at += raw.chars().count() + 1;
-            continue;
-        }
-        let joined = row.map(|cells| cells.join("  \u{b7}  "));
-        let (indent, body, strong) = if let Some(cells) = &joined {
-            (0.0, cells.as_str(), false)
-        } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            frags.push(Frag { x: 2.0, y, w: 0.0, text: "\u{2022}".into(), tone: Tone::Text, cite: None, at, chars: 1 });
-            (14.0, rest, false)
-        } else if trimmed.starts_with('#') {
-            (0.0, trimmed.trim_start_matches('#').trim_start(), true)
-        } else {
-            (0.0, trimmed, false)
-        };
-        let lead = line.chars().count().saturating_sub(body.chars().count());
-        let mut col_at = at + lead;
-        let mut x = indent;
-        // The piece being built on this line: pieces in one style are drawn as one.
-        let mut open: Option<Frag> = None;
-        let close = |open: &mut Option<Frag>, frags: &mut Vec<Frag>| {
-            if let Some(f) = open.take() {
-                frags.push(f);
-            }
-        };
-        // Words, each with its style. A citation is one word; other text
-        // breaks after each space.
-        let mut words: Vec<(String, Tone, Option<(String, u32)>)> = Vec::new();
-        for span in spans(body) {
-            let tone = if strong && span.tone == Tone::Text { Tone::Strong } else { span.tone };
-            if span.cite.is_some() {
-                words.push((span.text, tone, span.cite));
-            } else {
-                words.extend(span.text.split_inclusive(' ').map(|w| (w.to_string(), tone, None)));
-            }
-        }
-        // Words with no space between them stay on one line: a bracket is
-        // not left behind by the citation it opens.
-        let mut start = 0;
-        while start < words.len() {
-            let mut end = start;
-            while end + 1 < words.len() && !words[end].0.ends_with(' ') {
-                end += 1;
-            }
-            let widths: Vec<f32> = words[start..=end].iter().map(|w| width_of(&w.0, w.1, window)).collect();
-            let last_solid = width_of(words[end].0.trim_end(), words[end].1, window);
-            let solid: f32 = widths[..widths.len() - 1].iter().sum::<f32>() + last_solid;
-            if x + solid > width && x > indent {
-                close(&mut open, &mut frags);
-                x = indent;
-                y += LINE;
-            }
-            for (i, (word, tone, cite)) in words[start..=end].iter().enumerate() {
-                let n = word.chars().count();
-                let w = widths[i];
-                let joins = cite.is_none() && open.as_ref().is_some_and(|f| f.tone == *tone && f.cite.is_none());
-                if joins {
-                    let f = open.as_mut().expect("checked");
-                    f.text = format!("{}{word}", f.text).into();
-                    f.w += w;
-                    f.chars += n;
-                } else {
-                    close(&mut open, &mut frags);
-                    let shown = if i + start == end { last_solid } else { w };
-                    open = Some(Frag { x, y, w: shown, text: word.clone().into(), tone: *tone, cite: cite.clone(), at: col_at, chars: n });
-                }
-                x += w;
-                col_at += n;
-            }
-            start = end + 1;
-        }
-        close(&mut open, &mut frags);
-        y += LINE;
-        at += raw.chars().count() + 1;
-    }
-    if !any && m.who == Who::Recon {
-        // Room for the line that says what is happening.
-        y += 2.0;
-    }
-    Laid { width, len: m.text.len(), frags, height: y }
-}
-
-/// The cells of a markdown table row; none for the row of dashes under the
-/// head. Not a row at all unless the line starts and ends with a bar.
-fn table_row(line: &str) -> Option<Vec<String>> {
-    let inner = line.strip_prefix('|')?.strip_suffix('|')?;
-    if inner.chars().all(|c| matches!(c, '-' | ':' | '|' | ' ')) {
-        return Some(Vec::new());
-    }
-    Some(inner.split('|').map(|cell| cell.trim().to_string()).filter(|cell| !cell.is_empty()).collect())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
-    #[test]
-    fn a_table_row_is_read_across() {
-        assert_eq!(table_row("| Sequential | `build` | An iterator |"), Some(vec!["Sequential".to_string(), "`build`".to_string(), "An iterator".to_string()]));
-        assert_eq!(table_row("|---|:--|---|"), Some(Vec::new()));
-        assert_eq!(table_row("a | b"), None);
-        assert_eq!(table_row("|x| is a closure argument"), None);
+    fn done(chat: &mut Chat, ask: u64, text: &str) {
+        chat.on_event(Event::Done { ask, text: text.into(), sent: Sent::default(), from_cache: false, stopped: false });
     }
 
-    #[test]
-    fn an_answer_is_split_into_styles_and_places() {
-        let got = spans("`run` (crates/core/main.rs:77) calls **search** twice");
-        let seen: Vec<(&str, bool, bool)> = got.iter().map(|s| (s.text.as_str(), s.tone == Tone::Code, s.cite.is_some())).collect();
-        assert_eq!(seen, vec![("run", true, false), (" (", false, false), ("crates/core/main.rs:77", false, true), (") calls ", false, false), ("search", false, false), (" twice", false, false)]);
-        assert!(got[4].tone == Tone::Strong);
-        assert_eq!(got[2].cite, Some(("crates/core/main.rs".to_string(), 77)));
+    fn function(name: &str) -> Subject {
+        Subject { key: format!("src/main.rs#{name}"), name: name.into(), place: "main.rs in app, line 46".into(), line: 46, about: About::Function }
+    }
+
+    fn whole() -> Subject {
+        Subject { name: "app".into(), place: "3 files".into(), ..Subject::default() }
     }
 
     #[test]
@@ -1281,35 +1575,139 @@ mod tests {
     }
 
     #[test]
-    fn what_was_written_about_one_thing_folds_once_something_follows() {
+    fn each_thing_has_a_conversation_of_its_own() {
         let mut chat = Chat::default();
-        let done = |chat: &mut Chat, ask: u64| {
-            chat.on_event(Event::Done { ask, text: "It is so.".into(), sent: Sent::default(), from_cache: false, stopped: false });
-        };
-        let tour = chat.requested("Tour");
-        assert!(!chat.folded(0));
-        done(&mut chat, tour);
-        assert!(!chat.folded(0));
-        // The lists at the top are no part of it, and do not count as following.
-        let start = chat.requested(START);
-        assert!(chat.msgs[1].aside() && !chat.folded(0));
-        done(&mut chat, start);
-        assert!(!chat.msgs[1].aside(), "what could not be read is shown");
+        chat.turn_to(whole());
+        chat.turn_to(function("run"));
+        assert!(chat.blank() && !chat.explained(&chat.subject.key));
+        let ask = chat.explaining();
+        assert!(chat.explained("src/main.rs#run"), "it is being said");
+        done(&mut chat, ask, "It picks a mode.");
+        let ask = chat.asked("Why?");
+        done(&mut chat, ask, "For speed.");
+        // What was said first is still there, and the model is told it.
+        assert_eq!(chat.here().map(|(_, m)| m.text.as_str()).collect::<Vec<_>>(), vec!["It picks a mode.", "Why?", "For speed."]);
+        let topic = chat.topic("");
+        assert_eq!((topic.name.as_str(), topic.told.as_str()), ("`run` (src/main.rs:46)", "It picks a mode."));
+
+        chat.turn_to(function("stop"));
+        assert!(chat.blank());
+        assert_eq!(chat.topic("").told, "");
+        chat.input.replace(None, "What is");
+        assert!(!chat.blank(), "a question half typed is not left behind");
+        chat.input.take();
+        chat.turn_to(whole());
+        let ask = chat.asked("How is it laid out?");
+        done(&mut chat, ask, "In two parts.");
+        assert_eq!(chat.topic("A search tool.").told, "A search tool.");
+        let turns = chat.turns();
+        assert_eq!((turns.len(), turns[""][0].question.as_str(), turns["src/main.rs#run"][0].answer.as_str()), (2, "How is it laid out?", "For speed."));
+        // The whole repository is first, and what nothing was said of is not listed.
+        let list: Vec<(&str, String)> = chat.before().into_iter().map(|(s, near)| (s.name.as_str(), near)).collect();
+        assert_eq!(list, vec![("app", "the whole project, 1 question".to_string()), ("run", "main.rs, 1 question".to_string())]);
+    }
+
+    #[test]
+    fn it_is_known_when_an_explanation_is_out_of_date() {
+        let mut chat = Chat::default();
+        let key = "src/main.rs#run";
+        chat.turn_to(function("run"));
+        chat.recalled(key, "It picks a mode.");
+        chat.recalled(key, "It picks a mode.");
+        assert_eq!(chat.msgs.len(), 1);
+        assert!(chat.explained(key));
+        chat.checked(key, false);
+        assert!(!chat.explained(key));
+        // Asked again, the new one takes its place and what was asked stays.
+        let ask = chat.asked("Why?");
+        done(&mut chat, ask, "For speed.");
+        let ask = chat.explaining();
+        done(&mut chat, ask, "It picks one of two modes.");
+        assert_eq!(chat.msgs.iter().filter(|m| m.what == What::Card).count(), 1);
+        assert_eq!((chat.card(key).unwrap().text.as_str(), chat.msgs.len(), chat.explained(key)), ("It picks one of two modes.", 3, true));
+    }
+
+    #[test]
+    fn what_is_shown_elsewhere_is_folded_to_its_title() {
+        let mut chat = Chat::default();
+        let tour = chat.requested("", "Tour");
+        assert!(chat.msgs[0].folded());
+        done(&mut chat, tour, "1: It starts.");
+        assert!(chat.msgs[0].folded());
+        chat.fold(0);
+        assert!(!chat.msgs[0].folded());
+        // The lists at the top are no part of it, unless they could not be read.
+        let start = chat.requested("", START);
+        assert!(chat.msgs[1].aside());
+        done(&mut chat, start, "?");
+        assert!(!chat.msgs[1].aside());
         chat.placed(start);
         assert!(chat.msgs[1].aside());
-        let answer = chat.asked("Why?");
-        done(&mut chat, answer);
-        assert!(chat.folded(0) && !chat.folded(3));
-        chat.fold(0);
-        assert!(!chat.folded(0));
-        chat.fold(0);
-        assert!(chat.folded(0));
-        // Found folded the next time, the last of them too.
+        chat.requested("", START);
+        assert_eq!(chat.msgs.iter().filter(|m| m.what == What::List).count(), 1);
+        // What went wrong is not hidden.
+        let walk = chat.requested("", "Walkthrough");
+        chat.on_event(Event::Failed { ask: walk, why: "No.".into() });
+        assert!(!chat.msgs.last().unwrap().folded());
+    }
+
+    #[test]
+    fn a_question_that_failed_is_taken_back() {
+        let mut chat = Chat::default();
+        let ask = chat.asked("Why?");
+        assert_eq!(chat.take_back(1), None);
+        chat.on_event(Event::Failed { ask, why: "No.".into() });
+        assert_eq!(chat.take_back(1), Some("Why?".into()));
+        assert!(chat.msgs.is_empty());
+        chat.asked("Then?");
+        assert!(!chat.clear(), "the first press only asks");
+        assert!(chat.clear() && chat.msgs.is_empty());
+    }
+
+    #[test]
+    fn what_is_kept_comes_back_under_what_it_was_about() {
+        let mut chat = Chat::default();
+        chat.turn_to(whole());
+        chat.turn_to(function("run"));
+        chat.recalled("src/main.rs#run", "It picks a mode.");
+        let ask = chat.asked("Why?");
+        done(&mut chat, ask, "For speed.");
         let mut next = Chat::default();
-        let tour = chat.requested("Walkthrough");
-        done(&mut chat, tour);
-        next.restore(&chat.kept());
-        assert!(next.folded(next.msgs.len() - 1));
+        next.turn_to(whole());
+        assert_eq!(next.restore(&chat.kept(), &BTreeMap::new()), 3);
+        assert!(next.here().next().is_none());
+        let run = next.known("src/main.rs#run").cloned().unwrap();
+        assert_eq!((run.name.as_str(), run.line, run.about), ("run", 46, About::Gone));
+        next.turn_to(run);
+        assert_eq!(next.here().count(), 3);
+        assert!(next.settled());
+    }
+
+    #[test]
+    fn the_one_conversation_of_before_is_sorted_by_what_it_was_about() {
+        let old = serde_json::json!({ "version": 1, "messages": [
+            { "you": true, "title": "", "text": "What is this?" },
+            { "you": false, "title": "", "text": "A tool." },
+            { "you": false, "title": "canvas.rs, src/canvas.rs:281", "text": "The state." },
+            { "you": false, "title": "with_view, src/main.rs:46", "text": "It defers." },
+            { "you": true, "title": "", "text": "Which lines?" },
+            { "you": false, "title": "", "text": "Line 47." },
+            { "you": false, "title": "Timeline", "placed": true, "text": "1 | x" },
+        ] });
+        // One of them is still kept with the map, and the other has gone out of date.
+        let cards = BTreeMap::from([("src/canvas.rs#canvas".to_string(), "The state.".to_string())]);
+        let mut chat = Chat::default();
+        chat.turn_to(whole());
+        assert_eq!(chat.restore(&old, &cards), 7);
+        assert_eq!(chat.here().map(|(_, m)| m.what).collect::<Vec<_>>(), vec![What::Question, What::Answer, What::Report]);
+        let list: Vec<(&str, String)> = chat.before().into_iter().map(|(s, near)| (s.name.as_str(), near)).collect();
+        assert_eq!(list, vec![("app", "the whole project, 1 question".into()), ("with_view", "main.rs, 1 question".to_string()), ("canvas.rs", "canvas.rs".into())]);
+        assert_eq!(chat.known("src/main.rs#with_view").unwrap().line, 46);
+        assert_eq!((chat.explained("src/canvas.rs#canvas"), chat.explained("src/main.rs#with_view")), (true, false));
+        let of = |title: &str| explained(title, "", &BTreeMap::new()).map(|s| s.key);
+        assert_eq!(of("crates/recon-ai"), Some("crates/recon-ai".into()));
+        assert_eq!(of("main.rs, src/main.rs:1"), Some("src/main.rs".into()));
+        assert_eq!([of("Timeline"), of("What changed"), of("Walkthrough  \u{b7}  run  \u{b7}  src/main.rs:7")], [None, None, None]);
     }
 
     #[test]

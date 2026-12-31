@@ -15,7 +15,7 @@ use crate::guide::{Small, SmallCell, Tab};
 use crate::pen::{BODY, Face, SMALL, TITLE};
 use crate::scene::{Kind, Part, compact};
 use crate::settings::Choice;
-use crate::surface::{self, BUTTON_H, button, clipped, raise, ring, round, rule, shadow, wedge, wire};
+use crate::surface::{self, chevron, BUTTON_H, button, clipped, raise, ring, round, rule, shadow, wedge, wire};
 use crate::theme::*;
 use crate::way::Way;
 
@@ -572,6 +572,18 @@ impl MapView {
                 }
                 surface::cross(window, shut.x + 15.0, shut.y + 15.0, col(if over { TEXT } else { SOFT }, 1.0));
                 self.hot.push((shut, Hot::Close));
+                if self.side == Side::Ask && self.chat.has_before() {
+                    let w = self.pen.width(&"Asked before".into(), Face::Plain, BODY, window) + 40.0;
+                    let t = Rect { x: shut.x - 4.0 - w, y: top, w, h: BUTTON_H };
+                    let on = self.chat.listing || self.hot_hover == Some(Hot::Before);
+                    if on {
+                        round(window, &t, 6.0, col(L2, 1.0));
+                    }
+                    let tint = col(if on { TEXT } else { SOFT }, 1.0);
+                    self.pen.text(&"Asked before".into(), Face::Plain, t.x + 10.0, t.y + 6.0, BODY, tint, window, cx);
+                    chevron(window, t.x + w - 16.0, t.y + BUTTON_H / 2.0, true, tint);
+                    self.hot.push((t, Hot::Before));
+                }
                 let body = self.side_body();
                 clipped(window, &body, |window| match self.side {
                     Side::Code => {
@@ -586,9 +598,13 @@ impl MapView {
                     }
                     Side::Ask => {
                         self.chat.hint = self.hint();
+                        self.chat.selected = self.selected_beside();
                         self.chat.paint(&self.pen, &self.guide, &body, window, cx);
                     }
                 });
+                if self.side == Side::Ask {
+                    self.chat.paint_list(&self.pen, &whole, BAR_H - 6.0, window, cx);
+                }
             });
     }
 

@@ -1,9 +1,9 @@
-//! One conversation with the model, on its own thread. The window sends
+//! The conversations with the model, on a thread of their own. The window sends
 //! questions and reads events and never waits. Codex is started the first
 //! time something is asked and then kept, so later questions skip its
 //! start-up.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use recon_core::query::{Flow, Place};
 use recon_core::store::Store;
 use serde_json::{Value, json};
 
-use crate::broker::{self, Turn};
+use crate::broker::{self, Topic, Turn};
 use crate::cards::{self, Cache};
 use crate::codex::{self, Client, Incoming};
 use crate::timeline;
@@ -71,8 +71,8 @@ impl Usage {
 }
 
 pub enum Kind {
-    /// A question, with a few lines on where the user is looking.
-    Chat { question: String, looking_at: Vec<String> },
+    /// A question, what it is about, and a few lines on where the user is looking.
+    Chat { topic: Topic, question: String, looking_at: Vec<String> },
     /// What one part of the code is for.
     Card { place: Place },
     /// A line of narration for each stop of a path.
@@ -153,7 +153,7 @@ enum Cmd {
     Ask(Ask),
     Stop,
     Forget,
-    Recall(Vec<Turn>),
+    Recall(HashMap<String, Vec<Turn>>),
 }
 
 pub struct Session {
@@ -181,10 +181,10 @@ impl Session {
             client: None,
             model: String::new(),
             thread: None,
-            turns: Vec::new(),
+            turns: HashMap::new(),
             allowance: None,
             forget_pending: false,
-            stood_in: std::collections::HashMap::new(),
+            stood_in: HashMap::new(),
         };
         std::thread::Builder::new().name("recon-ai".into()).spawn(move || worker.run())?;
         Ok(Session { cmds, events })
@@ -199,16 +199,16 @@ impl Session {
         let _ = self.cmds.send(Cmd::Stop);
     }
 
-    /// Starts the conversation over: the next question begins a new thread
-    /// that is told nothing of this one.
+    /// Forgets every conversation: the next question begins a new thread
+    /// that is told nothing of them.
     pub fn forget(&self) {
         let _ = self.cmds.send(Cmd::Forget);
     }
 
-    /// Tells the session what was asked and answered before it started, so
-    /// that a follow-up to a conversation from an earlier launch has
-    /// something to follow.
-    pub fn recall(&self, turns: Vec<Turn>) {
+    /// Tells the session what was asked and answered before it started, by
+    /// the key of what it was about, so that a follow-up to a conversation
+    /// from an earlier launch has something to follow.
+    pub fn recall(&self, turns: HashMap<String, Vec<Turn>>) {
         let _ = self.cmds.send(Cmd::Recall(turns));
     }
 
@@ -229,6 +229,9 @@ impl Session {
 struct Thread {
     id: String,
     developer: String,
+    /// What it has been told that its questions are about. One about
+    /// anything else starts a thread of its own.
+    topic: Topic,
     /// Input tokens of the last request made on it.
     last_input: i64,
 }
@@ -246,15 +249,16 @@ struct Worker {
     model: String,
     thread: Option<Thread>,
     tools: Tools,
-    turns: Vec<Turn>,
+    /// What was asked and answered, by the key of what it was about.
+    turns: HashMap<String, Vec<Turn>>,
     cache: Cache,
     /// What the request being answered may still spend.
     allowance: Option<i64>,
-    /// "New conversation" arrived while an answer was being written.
+    /// Everything was to be forgotten while an answer was being written.
     forget_pending: bool,
     /// What the stand-in has written, so that it too can say "kept". Never
     /// saved: made-up text must not be found later as a real result.
-    stood_in: std::collections::HashMap<String, String>,
+    stood_in: HashMap<String, String>,
 }
 
 struct Answer {
@@ -322,7 +326,7 @@ impl Worker {
 
     fn answer(&mut self, ask: Ask) -> Result<()> {
         match ask.kind {
-            Kind::Chat { question, looking_at } => self.chat(ask.id, &question, &looking_at, ask.effort),
+            Kind::Chat { topic, question, looking_at } => self.chat(ask.id, topic, &question, &looking_at, ask.effort),
             Kind::Card { place } => {
                 let store = Store::open_reader(&self.db)?;
                 let prompt = cards::card_prompt(&store, &self.root, &self.repo, &place)?;
@@ -431,11 +435,11 @@ impl Worker {
         Ok(id)
     }
 
-    fn chat(&mut self, ask: u64, question: &str, looking_at: &[String], effort: Option<String>) -> Result<()> {
+    fn chat(&mut self, ask: u64, topic: Topic, question: &str, looking_at: &[String], effort: Option<String>) -> Result<()> {
         // A thread that has grown long is retired: the next one is told a
         // short recap instead of carrying every earlier lookup with it.
         let limit = self.options.thread_tokens.unwrap_or(broker::THREAD_TOKENS);
-        if self.thread.as_ref().is_some_and(|t| t.last_input > limit) {
+        if self.thread.as_ref().is_some_and(|t| t.last_input > limit || t.topic.key != topic.key) {
             self.retire();
         }
         self.tools.begin(tools::MAX_CALLS)?;
@@ -444,32 +448,19 @@ impl Worker {
             let map = self.tools.store().map(broker::repo_map).transpose()?.unwrap_or_default();
             let developer = format!("{}\n\nThe repository, {}:\n{map}", broker::DEVELOPER, self.repo);
             let id = self.start_thread(broker::BASE, &developer, true)?;
-            self.thread = Some(Thread { id, developer, last_input: 0 });
+            self.thread = Some(Thread { id, developer, topic: Topic::default(), last_input: 0 });
         }
-        let mut message = String::new();
-        if new_thread {
-            let recap = broker::recap(&self.turns);
-            if !recap.is_empty() {
-                message.push_str(&recap);
-                message.push('\n');
-            }
-        }
-        let header = broker::header(looking_at);
-        if !header.is_empty() {
-            message.push_str("The developer is looking at:\n");
-            message.push_str(&header);
-            message.push('\n');
-        }
-        message.push_str(question.trim());
-
-        let thread = self.thread.as_ref().expect("just set");
+        let turns = self.turns.get(&topic.key).filter(|_| new_thread).map(Vec::as_slice).unwrap_or_default();
+        let thread = self.thread.as_mut().expect("just set");
+        let message = broker::message(&topic, thread.topic == topic, turns, looking_at, question);
+        thread.topic = topic.clone();
         let (thread_id, developer) = (thread.id.clone(), thread.developer.clone());
         let answer = self.turn(ask, &thread_id, &message, effort)?;
         if let (Some(thread), Some(last)) = (&mut self.thread, answer.requests.last()) {
             thread.last_input = last.input;
         }
         if !answer.text.trim().is_empty() {
-            self.turns.push(Turn { question: question.to_string(), answer: answer.text.clone() });
+            self.turns.entry(topic.key).or_default().push(Turn { question: question.to_string(), answer: answer.text.clone() });
         }
         let sent = Sent {
             base: broker::BASE.to_string(),
@@ -667,19 +658,19 @@ impl Worker {
             self.model = "stand-in".to_string();
             self.send(Event::Ready { model: self.model.clone(), server: String::new() });
         }
+        if std::env::var_os("RECON_FAKE_FAIL").is_some() && !ask.kept_only {
+            bail!("The stand-in was told to fail, as when the model cannot be reached");
+        }
         let id = ask.id;
         // What the reply is read into, for the two requests that are read here.
         let mut spots: Vec<cards::Spot> = Vec::new();
         let mut parts: Vec<cards::Part> = Vec::new();
         let mut numbered: Vec<(usize, usize)> = Vec::new();
         let (text, message, calls, show): (String, String, Vec<Call>, Vec<&str>) = match &ask.kind {
-            Kind::Chat { question, looking_at } => {
-                let mut message = broker::header(looking_at);
-                if !message.is_empty() {
-                    message.insert_str(0, "The developer is looking at:\n");
-                    message.push('\n');
-                }
-                message.push_str(question);
+            Kind::Chat { topic, question, looking_at } => {
+                // As if each question began a thread, as most of them do.
+                let turns = self.turns.get(&topic.key).map(Vec::as_slice).unwrap_or_default();
+                let message = broker::message(topic, false, turns, looking_at, question);
                 let call = |name: &str, item: &str, tokens: usize| Call {
                     name: name.to_string(),
                     items: vec![item.to_string()],
@@ -846,13 +837,13 @@ impl Worker {
                 message,
                 calls,
                 requests,
-                new_thread: self.turns.is_empty(),
+                new_thread: true,
             }
         } else {
             Sent { base: broker::NARRATOR.to_string(), message, requests, new_thread: true, ..Sent::default() }
         };
-        if chat {
-            self.turns.push(Turn { question: String::new(), answer: written.clone() });
+        if let Kind::Chat { topic, question, .. } = &ask.kind {
+            self.turns.entry(topic.key.clone()).or_default().push(Turn { question: question.clone(), answer: written.clone() });
         } else if !stopped {
             self.stood_in.insert(key, written.clone());
         }

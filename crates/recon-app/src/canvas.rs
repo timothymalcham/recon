@@ -89,6 +89,8 @@ pub enum Hot {
     Ways,
     Find,
     Show(Side),
+    /// List what was asked about before.
+    Before,
     Close,
     Explain,
     /// List the paths from the selected function to the outside.
@@ -264,6 +266,8 @@ pub struct MapView {
     /// Requests for what a box is for, by their ids, with the key of the box
     /// and whether the request is one the reader made (and so is in the chat).
     pub(crate) card_asks: HashMap<u64, (String, bool)>,
+    /// The Ask panel has been in view since the panel was last opened.
+    ask_seen: bool,
     /// The id of the next request made without the reader asking.
     pub(crate) quiet_ask: u64,
     /// The requests for "Start here" and for the domains that are still out.
@@ -448,6 +452,7 @@ impl MapView {
             walking: Vec::new(),
             notes: crate::notes::Notes::default(),
             card_asks: HashMap::new(),
+            ask_seen: false,
             quiet_ask: 1 << 40,
             start_ask: None,
             domains_ask: None,
@@ -505,6 +510,7 @@ impl MapView {
         self.code_stale = true;
         self.ai = None;
         self.chat = Chat::default();
+        self.ask_seen = false;
         self.chat.cap = self.settings.token_cap;
         self.pointed = None;
         self.pointed_ran = None;
@@ -545,7 +551,7 @@ impl MapView {
                 }
                 // The conversation about this repository, as it was left.
                 if let Some(kept) = std::fs::read_to_string(engine.db.with_extension("chat.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
-                    self.chat.restore(&kept);
+                    self.chat.restore(&kept, &self.notes.cards);
                 }
                 window.set_window_title(&format!("Recon \u{2014} {}", self.repo_name));
                 self.error = None;
@@ -715,6 +721,7 @@ impl MapView {
         self.stale = Some(false);
         self.apply_notes();
         self.chat.suggestions = self.suggestions();
+        self.refresh_subject();
         // The index has caught up with the files, so what is compared is current.
         self.refresh_changes(self.present);
         // What was being read is read on.
@@ -738,7 +745,7 @@ impl MapView {
     }
 
     /// Finds an item by the key it had, reading its file's symbols if it is one.
-    fn item_called(&mut self, key: &str) -> Option<usize> {
+    pub(crate) fn item_called(&mut self, key: &str) -> Option<usize> {
         if let Some((path, _)) = key.split_once('#') {
             let file = self.scene.as_ref()?.file_item(path)?;
             self.load_file(file);
@@ -747,7 +754,7 @@ impl MapView {
     }
 
     /// Reads a file's symbols into the scene. False if they cannot be read.
-    fn load_file(&mut self, item: usize) -> bool {
+    pub(crate) fn load_file(&mut self, item: usize) -> bool {
         let (Some(scene), Some(engine)) = (&mut self.scene, &self.engine) else { return false };
         let Some(file) = scene.needs_file(item) else { return true };
         if self.reader.is_none() {
@@ -853,8 +860,13 @@ impl MapView {
     /// Brings the panel out, or turns it to the other of the two things it shows.
     pub fn show_side(&mut self, side: Side) {
         self.side = side;
+        self.chat.list(false);
         if side == Side::Code {
             self.chat.typing = false;
+        } else if !std::mem::replace(&mut self.ask_seen, true) && !self.chat.busy() {
+            // It opens on what is selected. Come back to, it is as it was left:
+            // it is an answer that led to the code.
+            self.face();
         }
         if !self.side_out() {
             self.side_open.retarget(1.0, crate::geom::moving(MOTION), Instant::now());
@@ -864,6 +876,8 @@ impl MapView {
 
     pub fn close_side(&mut self) {
         self.chat.typing = false;
+        self.chat.list(false);
+        self.ask_seen = false;
         self.code_unwanted |= std::mem::take(&mut self.code_lent) && self.side == Side::Code;
         if self.side_out() {
             self.side_open.retarget(0.0, crate::geom::moving(MOTION), Instant::now());
@@ -1004,6 +1018,7 @@ impl MapView {
         };
         self.lit_stale = true;
         self.code_stale = true;
+        self.follow_pick();
         self.recall_card();
     }
 
@@ -1552,6 +1567,7 @@ impl MapView {
                     self.chat.input.take();
                 }
             }
+            "escape" if self.chat.listing => self.chat.list(false),
             "escape" if self.chat.busy() => self.stop_answer(),
             "escape" => self.chat.typing = false,
             "backspace" => self.chat.input.backspace(),
@@ -1645,6 +1661,10 @@ impl MapView {
         }
         if self.chat.typing {
             return self.type_key(key, false);
+        }
+        if self.chat.listing && key == "escape" {
+            self.chat.list(false);
+            return true;
         }
         if self.guide.ways_open && key == "escape" {
             self.guide.ways_open = false;
@@ -1847,6 +1867,12 @@ impl MapView {
             return;
         }
         let press = self.press_at(x, y);
+        // A click beside the list of what was asked before puts it away, and does nothing else.
+        if self.chat.listing && press != Press::Hot(Hot::Before) && !self.chat.on_list(x, y) {
+            self.chat.list(false);
+            self.press = None;
+            return;
+        }
         self.press = Some(press);
         if press != Press::Side {
             self.chat.typing = false;
@@ -1986,6 +2012,7 @@ impl MapView {
                 self.show_side(Side::Code);
             }
             Hot::Show(Side::Ask) => self.start_typing(),
+            Hot::Before => self.list_before(),
             Hot::Close => self.close_side(),
             Hot::Explain => self.explain(),
             Hot::Paths => self.paths_from_selected(),
@@ -2017,7 +2044,7 @@ impl MapView {
                 let body = self.side_body();
                 match self.side {
                     Side::Code => self.drawer.scroll_by(&body, dy, Instant::now()),
-                    Side::Ask => self.chat.scroll_by(&body, dy),
+                    Side::Ask => self.chat.scroll_by(&body, x, y, dy),
                 }
             }
             Press::Timeline => self.timeline.scroll_by(dy),
@@ -2281,7 +2308,7 @@ impl MapView {
             return;
         }
         let id = if asked {
-            self.chat.requested("What changed")
+            self.chat.requested("", "What changed")
         } else {
             self.quiet_ask += 1;
             self.quiet_ask - 1
@@ -2439,7 +2466,7 @@ impl MapView {
         if self.spent() {
             return;
         }
-        let id = self.chat.requested(if start { "Start here" } else { "Domains" });
+        let id = self.chat.requested("", if start { crate::chat::START } else { crate::chat::DOMAINS });
         if start {
             self.start_ask = Some(id);
         } else {
@@ -2459,7 +2486,7 @@ impl MapView {
             self.domains_ask = None;
         }
         if self.timeline_ask == Some(id) {
-            self.timeline_failed("The model did not write a timeline. What it said, if anything, is in the chat.".to_string());
+            self.timeline_failed("The model did not write a timeline. What it said, if anything, is in the Ask panel, under the whole project.".to_string());
         }
         self.guide.set_asking(self.start_ask.is_some(), self.domains_ask.is_some());
     }
@@ -2558,7 +2585,7 @@ impl MapView {
             self.timeline.again = false;
             return;
         }
-        let id = self.chat.requested("Timeline");
+        let id = self.chat.requested("", "Timeline");
         self.timeline_ask = Some(id);
         self.timeline.phase = Phase::Writing;
         let kind = AskKind::Timeline { history, parts: self.timeline_parts.clone(), domains: self.notes.domains.clone() };

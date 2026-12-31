@@ -908,6 +908,21 @@ It also showed a fault in the index that had been there all along: nearly every 
 
 Not done: a line is drawn only from a thing to what is in it. What uses what is said with dots and words, not lines. In the smallest window long names are cut in the middle, and the leftmost cards make way.
 
+**Phase 19. The Ask panel talks about one thing at a time.** **Built, and checked by tests, by pictures from scripted runs on Recon, dark and light and in the smallest window, and by one short exchange with the real model (1,777 tokens): an explanation, then "What did you mean by the last sentence of that explanation?", which it answered without looking anything up. Nobody has used it by hand.** The panel was one long log of everything asked, with the lists for the whole repository always at its top. This replaces it, after a round of mockups, and with it what Phase 17 says of the panel.
+
+- **Each thing has its own conversation**: a function, a file, a package, or the repository. The title says which, and the box says "Ask about main".
+- **The explanation stays at the top** of the conversation it began, whatever is asked after it, and the model is told it. Before, it folded to its title at the first question and the model never saw it, so "why?" had nothing to refer to.
+- **"Start here" and Domains are on the repository's page only.** So are the questions that suit it. Every other page suggests three of its own until something is asked.
+- **Selecting something else does not take the conversation away.** A line over the box says what is selected and offers to switch. A page with nothing on it follows the selection by itself.
+- **"Asked before"** lists what has been talked about, with the tokens used this session, once. "Clear all" is there and has to be pressed twice.
+- **Under an answer is one quiet line**: showing it on the map, and what it cost and looked at.
+- **Answers read as text.** A name is the link and its path is not written out, "line 47" is a link, and what belongs to a bullet or a number keeps its indent.
+- **Reaching the token limit is said in the box**, with a button for the settings.
+
+Conversations kept by earlier versions are sorted into the new ones by what they were about. An explanation no longer kept with the map is marked as possibly out of date.
+
+Not done: a conversation cannot be cleared by itself, only all of them.
+
 ## Left out on purpose
 
 In rough order of when to revisit:

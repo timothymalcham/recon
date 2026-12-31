@@ -11,5 +11,5 @@ pub mod session;
 pub mod timeline;
 pub mod tools;
 
-pub use broker::Turn;
+pub use broker::{Topic, Turn};
 pub use session::{Ask, Event, Kind, Options, Sent, Session, Usage};
