@@ -18,6 +18,8 @@ use crate::tree::{Card, DOT, Kind, Plan, Row, Slab};
 
 /// How far to the left a new card starts from, and one that goes ends up.
 const SLIDE: f32 = 22.0;
+/// How much of each end of an edge has no lines leaving it.
+const CLEAR: f32 = 0.27;
 /// The words on what is new start to come this far through.
 const HANDOVER: f32 = 0.3;
 
@@ -427,7 +429,9 @@ impl MapView {
             // How much of the edge of what is open is in view. Scrolled out of
             // sight, its lines come from the end of the card it went past.
             let (top, end) = (before.body.y.max(from_card.y + 8.0), (before.body.y + before.body.h).min(from_card.y + from_card.h - 8.0));
-            let (lo, hi) = ((from.y + 7.0).clamp(top, end.max(top)), (from.y + from.h - 7.0).clamp(top, end.max(top)));
+            // They keep to the middle of it, well clear of its corners.
+            let clear = (from.h * CLEAR).max(9.0);
+            let (lo, hi) = ((from.y + clear).clamp(top, end.max(top)), (from.y + from.h - clear).clamp(top, end.max(top)));
             let x0 = if hi > lo { area.x + from.x + from.w } else { edge };
             let shown = |y: f32| y >= card.body.y - 1.0 && y <= card.body.y + card.body.h + 1.0;
             // They leave side by side down that edge, in the order they arrive.
