@@ -1594,7 +1594,8 @@ impl Guide {
         // The line of text of a row, centred in its height.
         let (ty, sy) = (y + (row.h - BODY.line) / 2.0, y + (row.h - SMALL.line) / 2.0 + 0.5);
         let right = x + w - RIGHT;
-        let (text, soft) = (col(TEXT, alpha), col(SOFT, alpha));
+        let inks = inks(chosen);
+        let (text, soft) = (col(inks.text, alpha), col(inks.soft, alpha));
         match row.look {
             Look::Title => {
                 pen.text(&row.first, Face::Strong, x + LEFT, ty, BODY, text, window, cx);
@@ -1633,21 +1634,21 @@ impl Guide {
                 // The dot is for a write that is not told in words.
                 let writes = writes && row.said.is_none();
                 pen.text_to(&row.third, Face::Plain, if writes { right - 14.0 } else { right }, sy, SMALL, soft, window, cx);
-                self.paint_said(pen, row, x, sy, alpha, window, cx);
+                self.paint_said(pen, row, &inks, x, sy, alpha, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(inks.mark, alpha));
                 }
             }
             Look::Place { indent, .. } => {
                 pen.text(&row.first, Face::Plain, x + indent, ty, BODY, text, window, cx);
                 pen.text_to(&row.second, Face::Plain, right, sy, SMALL, soft, window, cx);
-                self.paint_said(pen, row, x, sy, alpha, window, cx);
+                self.paint_said(pen, row, &inks, x, sy, alpha, window, cx);
             }
             Look::Way { chosen, writes, indent } => {
                 let w = pen.text(&row.first, Face::Plain, x + indent, ty, BODY, if chosen { text } else { soft }, window, cx);
                 pen.text(&row.second, Face::Plain, x + indent + w + 8.0, sy, SMALL, soft, window, cx);
                 if writes {
-                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(crate::theme::WRITES_MARK, alpha));
+                    dot(window, right - 3.0, y + row.h / 2.0, 6.0, col(inks.mark, alpha));
                 }
             }
             Look::Table { at } => {
@@ -1657,7 +1658,7 @@ impl Guide {
                     pen.text_to(uses, Face::Plain, x + at + USE_W, sy, SMALL, text, window, cx);
                 }
                 pen.text_to(&row.second, Face::Plain, right - WRITE_W, sy, SMALL, soft, window, cx);
-                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, col(crate::theme::WRITES, alpha), window, cx);
+                pen.text_to(&row.third, Face::Plain, right, sy, SMALL, col(inks.writes, alpha), window, cx);
             }
             Look::Text { small: little, indent } => {
                 let (size, ink) = if little { (SMALL, soft) } else { (BODY, text) };
@@ -1680,13 +1681,13 @@ impl Guide {
 
     /// What an entry point reaches and does, in the column after its name.
     #[allow(clippy::too_many_arguments)]
-    fn paint_said(&self, pen: &Pen, row: &Row, x: f32, y: f32, alpha: f32, window: &mut Window, cx: &mut App) {
+    fn paint_said(&self, pen: &Pen, row: &Row, inks: &Inks, x: f32, y: f32, alpha: f32, window: &mut Window, cx: &mut App) {
         let Some((at, touch, wrote, does)) = &row.said else { return };
         // Only what is written has the colour of a write.
         let (wrote, rest): (SharedString, SharedString) = (touch[..*wrote].to_string().into(), touch[*wrote..].to_string().into());
-        let w = pen.text(&wrote, Face::Plain, x + at, y, SMALL, col(crate::theme::WRITES, alpha), window, cx);
-        let w = w + pen.text(&rest, Face::Plain, x + at + w, y, SMALL, col(TEXT, alpha), window, cx);
-        pen.text(does, Face::Plain, x + at + if w > 0.0 { w + 16.0 } else { 0.0 }, y, SMALL, col(SOFT, alpha), window, cx);
+        let w = pen.text(&wrote, Face::Plain, x + at, y, SMALL, col(inks.writes, alpha), window, cx);
+        let w = w + pen.text(&rest, Face::Plain, x + at + w, y, SMALL, col(inks.text, alpha), window, cx);
+        pen.text(does, Face::Plain, x + at + if w > 0.0 { w + 16.0 } else { 0.0 }, y, SMALL, col(inks.soft, alpha), window, cx);
     }
 
     /// What is listed as text, for a script.

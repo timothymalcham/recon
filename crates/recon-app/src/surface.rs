@@ -38,24 +38,20 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
     }
 }
 
-/// The surface of what is picked, which has an edge all round.
+/// The surface of what is picked, which is the accent, as the wires that lead
+/// to it are. What is written on it is in the [`inks`] for that.
 pub fn pick(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
-    tinted(window, r, radius, 1.0, alpha);
+    edged(window, r, radius, col(ACCENT, alpha), col(PRIMARY_TOP, alpha), col(PRIMARY_LOW, alpha));
 }
 
-/// The surface of what is open on the way to what is picked: as that, with
-/// less of the colour, laid over a surface of its own.
+/// The surface of what is open on the way to what is picked, which has only a
+/// little of the accent and an edge all round.
 pub fn passed(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
-    raise(window, r, L2, radius, alpha);
-    tinted(window, r, radius, 0.4, alpha);
-}
-
-fn tinted(window: &mut Window, r: &Rect, radius: f32, much: f32, alpha: f32) {
     if alpha > 0.004 {
         let corners: Corners<Pixels> = px(radius.min(r.h / 2.0)).into();
         let top = Edges { top: px(1.0), bottom: px(0.0), left: px(0.0), right: px(0.0) };
-        window.paint_quad(quad(bounds(r), corners, col(PICKED, alpha * much), px(1.0), col(PICKED_EDGE, alpha), BorderStyle::Solid));
-        window.paint_quad(quad(bounds(r), corners, transparent_black(), top, col(PICKED_TOP, alpha), BorderStyle::Solid));
+        window.paint_quad(quad(bounds(r), corners, col(PASSED, alpha), px(1.0), col(PASSED_EDGE, alpha), BorderStyle::Solid));
+        window.paint_quad(quad(bounds(r), corners, transparent_black(), top, col(PASSED_TOP, alpha), BorderStyle::Solid));
     }
 }
 

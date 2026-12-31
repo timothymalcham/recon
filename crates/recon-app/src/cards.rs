@@ -297,8 +297,11 @@ impl MapView {
         let pen = &self.pen;
         let look = self.look_of(card, row);
         let over = self.hover == Some(row.part) && !self.playing();
+        let picked = row.open && self.path.last() == Some(&row.part.item);
+        let inks = inks(picked);
+        let (name_in, said_in) = if picked { (inks.text, inks.text) } else { (look.name, look.said_in) };
         if row.open {
-            if self.path.last() == Some(&row.part.item) {
+            if picked {
                 surface::pick(window, &r, 5.0, alpha);
             } else {
                 surface::passed(window, &r, 5.0, alpha);
@@ -330,9 +333,9 @@ impl MapView {
         let names = if beside && about.is_some() { card.name_w.min(room - said_w) } else { room - said_w };
         let name = pen.fit_ends(&row.name, face, BODY, names - if beside && about.is_some() { 8.0 } else { 0.0 }, window);
         clipped(window, &r, |window| {
-            pen.text(&name, face, left, y, BODY, col(look.name, alpha), window, cx);
+            pen.text(&name, face, left, y, BODY, col(name_in, alpha), window, cx);
             if let Some(said) = &said {
-                pen.text_to(said, Face::Plain, r.x + r.w - 10.0, small, SMALL, col(look.said_in, alpha), window, cx);
+                pen.text_to(said, Face::Plain, r.x + r.w - 10.0, small, SMALL, col(said_in, alpha), window, cx);
             }
         });
         let column = if beside { names.max(own.min(names)) } else { 0.0 };
@@ -353,7 +356,7 @@ impl MapView {
             clipped(window, &free, |window| {
                 for (n, line) in lines.iter().enumerate() {
                     let line = pen.fit(line, Face::Plain, SMALL, measure, window);
-                    pen.text(&line, Face::Plain, left + column, r.y + over + n as f32 * SMALL.line, SMALL, col(SOFT, ink), window, cx);
+                    pen.text(&line, Face::Plain, left + column, r.y + over + n as f32 * SMALL.line, SMALL, col(inks.soft, ink), window, cx);
                 }
             });
         }
