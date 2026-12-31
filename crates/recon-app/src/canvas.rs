@@ -716,12 +716,13 @@ impl MapView {
             self.full.insert(self.looking);
         }
         self.saved = saved;
-        // The cards that are up and the names on the trail go by the old numbers.
-        // Something may be opened before the next frame, and must not set out from them.
-        self.plan = Plan::default();
+        // The names on the trail go by the old numbers until they are drawn again.
         self.hot.retain(|(_, hot)| !matches!(hot, Hot::Look(part) if part.item != 0));
         self.hover = None;
+        // Nor is there a way from the old map to the new: something may be
+        // opened before this one is laid out, and would set out from there.
         self.turn = None;
+        self.plan = Plan::default();
         self.stale = Some(false);
         self.apply_notes();
         self.chat.suggestions = self.suggestions();

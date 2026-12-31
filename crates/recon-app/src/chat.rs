@@ -1142,7 +1142,7 @@ impl Chat {
                 round(window, &at, 6.0, col(L2, 1.0));
             }
             let mid = y + UNDER_H / 2.0;
-            curves(window, &[Curve { from: (x + 2.0, mid - 4.0), turns: (x + 3.0, x + 9.0), to: (x + 10.0, mid + 4.0) }], 1.2, col(TEXT, 1.0));
+            curves(window, &[Curve { from: (x + 2.0, mid - 4.0), turns: (x + 3.0, x + 9.0), bend: 0.5, to: (x + 10.0, mid + 4.0) }], 1.2, col(TEXT, 1.0));
             dot(window, x + 2.0, mid - 4.0, 4.0, col(TEXT, 1.0));
             dot(window, x + 10.0, mid + 4.0, 4.0, col(TEXT, 1.0));
             pen.text(&label, Face::Plain, x + 20.0, y + 5.0, BODY, col(TEXT, 1.0), window, cx);

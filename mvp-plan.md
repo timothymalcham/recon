@@ -895,7 +895,8 @@ Not done: at the smallest window size a block with a long name can still have it
 **Phase 18. A tree of cards in place of the rectangles.** **Built, and checked by tests and by pictures from scripted runs on Recon, cal.com, zed, vscode, django, ripgrep and flask, dark and light, in the smallest window and part of the way through its movements, with clicks, keys and the wheel sent through the app's own handlers. No model was called. Nobody has used it by hand.** The map was a grid of rectangles inside rectangles, which showed size and hid order. This replaces it, after a round of mockups.
 
 - **The whole repository is a few cards**: the apps, what the apps use, what everything uses. Each package is a row with its name, what it is for, and a strip of boxes to scale for what is in it.
-- **Opening something puts a card for it to the right**, with a curved line to each row on it, and what it came from stays at the left. The way taken is green. Up to four cards stand side by side; the way further up is in the trail.
+- **Beside what is open, the packages fill the height of the window** and each is a card as tall as it has lines of code, on one scale down the whole column. None is shorter than its name, so the smallest are drawn larger than they are. A tall one says what it is for under its name. Where there are too many to fit, the largest is three rows tall and the column scrolls. (Added after the rest of this phase.)
+- **Opening something puts a card for it to the right**, with a curved line to each row on it that leaves from its own place down the edge of what was opened, and what it came from stays at the left. The way taken is green. Up to four cards stand side by side; the way further up is in the trail.
 - **Rows are in the order the code uses itself**: what uses the others first, what is used by them last. Where things use each other in a circle, the weakest link is ignored for this, so the order there is a judgement. A file lists its types, then its functions, then its values.
 - **What something has to do with the rest is on every card at once.** Whatever is open, all that it uses has a green dot and all that uses it a white one, in its own package and in the others.
 - **"40 more" is a row that opens the rest in place**, and the card scrolls.
@@ -903,6 +904,8 @@ Not done: at the smallest window size a block with a long name can still have it
 - **A table, a domain and what has changed light the rows and boxes they are in**, with how many files that is.
 
 Drawing took 1.5 ms on average and 5.7 ms at worst on cal.com.
+
+A crash was found later and put right: with the index brought up to date and something opened before the next frame, the map set out from the old layout, whose numbers meant other things by then.
 
 It also showed a fault in the index that had been there all along: nearly every Rust file was said to use the `main.rs` or `lib.rs` over it, because `use super::*` in a file's own `mod tests { }` was read as if it stood at the top of the file. Imports inside a module are now read from where they are. The index is rebuilt once for this.
 
