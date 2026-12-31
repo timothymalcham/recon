@@ -38,11 +38,25 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
     }
 }
 
-/// The right side of a surface drawn over it as a line, round its corners.
-pub fn side(window: &mut Window, r: &Rect, radius: f32, width: f32, color: Hsla) {
-    let none = px(0.0);
-    let edge = Edges { top: none, bottom: none, left: none, right: px(width) };
-    window.paint_quad(quad(bounds(r), px(radius.min(r.h / 2.0)), transparent_black(), edge, color, BorderStyle::Solid));
+/// The surface of what is picked, which has an edge all round.
+pub fn pick(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
+    tinted(window, r, radius, 1.0, alpha);
+}
+
+/// The surface of what is open on the way to what is picked: as that, with
+/// less of the colour, laid over a surface of its own.
+pub fn passed(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
+    raise(window, r, L2, radius, alpha);
+    tinted(window, r, radius, 0.4, alpha);
+}
+
+fn tinted(window: &mut Window, r: &Rect, radius: f32, much: f32, alpha: f32) {
+    if alpha > 0.004 {
+        let corners: Corners<Pixels> = px(radius.min(r.h / 2.0)).into();
+        let top = Edges { top: px(1.0), bottom: px(0.0), left: px(0.0), right: px(0.0) };
+        window.paint_quad(quad(bounds(r), corners, col(PICKED, alpha * much), px(1.0), col(PICKED_EDGE, alpha), BorderStyle::Solid));
+        window.paint_quad(quad(bounds(r), corners, transparent_black(), top, col(PICKED_TOP, alpha), BorderStyle::Solid));
+    }
 }
 
 /// How tall a button is.
@@ -52,6 +66,21 @@ pub const BUTTON_H: f32 = 30.0;
 /// the same, so that what can be pressed is known by its look.
 pub fn button(window: &mut Window, r: &Rect, over: bool, alpha: f32) {
     raise(window, r, if over { L4 } else { L3 }, 6.0, alpha);
+}
+
+/// The one button of several that is the main thing to do.
+pub fn primary(window: &mut Window, r: &Rect, over: bool, alpha: f32) {
+    edged(window, r, 6.0, col(if over { PRIMARY_OVER } else { ACCENT }, alpha), col(PRIMARY_TOP, alpha), col(PRIMARY_LOW, alpha));
+}
+
+/// Either of those, and the colour of what is written on it.
+pub fn press(window: &mut Window, r: &Rect, main: bool, over: bool, alpha: f32) -> Hsla {
+    if main {
+        primary(window, r, over, alpha);
+        return col(ON_ACCENT, alpha);
+    }
+    button(window, r, over, alpha);
+    col(TEXT, alpha)
 }
 
 /// The mark on something that goes somewhere, or with `down`, that lists something.

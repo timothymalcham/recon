@@ -20,7 +20,7 @@ use crate::changed::{Loaded, Since};
 use crate::entered::{Entered, Key};
 use crate::geom::Rect;
 use crate::pen::{BODY, Face, Pen, SMALL};
-use crate::surface::{BUTTON_H, button, clipped, cross, dot, raise, ring, round, scrollbar, shadow, strokes};
+use crate::surface::{self, BUTTON_H, clipped, cross, dot, raise, ring, round, scrollbar, shadow, strokes};
 use crate::theme::*;
 
 /// A page's cards are at least this wide, and lie as the blocks of the map do.
@@ -1479,7 +1479,7 @@ impl Guide {
         for (n, row) in page.rows.iter().enumerate() {
             let at = Rect { x: area.x + row.x, y: y + row.y, w: row.w, h: row.h };
             if at.intersects(area) {
-                self.paint_row(pen, row, page.hover == Some(n), &at, false, alpha, small, window, cx);
+                self.paint_row(pen, row, page.hover == Some(n), false, &at, false, alpha, small, window, cx);
             }
         }
         scrollbar(window, area, page.height, page.scroll);
@@ -1492,7 +1492,7 @@ impl Guide {
             for (n, row) in sheet.rows.iter().enumerate() {
                 let at = Rect { x: body.x + row.x, y: body.y + row.y - sheet.scroll, w: row.w, h: row.h };
                 if at.intersects(&body) {
-                    self.paint_row(pen, row, sheet.hover == Some(n) || marked == Some(n), &at, true, 1.0, &none, window, cx);
+                    self.paint_row(pen, row, sheet.hover == Some(n), marked == Some(n), &at, true, 1.0, &none, window, cx);
                 }
             }
             scrollbar(window, &body, sheet.height, sheet.scroll);
@@ -1581,16 +1581,15 @@ impl Guide {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_row(&self, pen: &Pen, row: &Row, over: bool, at: &Rect, high: bool, alpha: f32, small: &Small, window: &mut Window, cx: &mut App) {
+    fn paint_row(&self, pen: &Pen, row: &Row, over: bool, marked: bool, at: &Rect, high: bool, alpha: f32, small: &Small, window: &mut Window, cx: &mut App) {
         let (x, y, w) = (at.x, at.y, at.w);
         let plate = Rect { x: x + INSET, y, w: w - INSET * 2.0, h: row.h };
-        let chosen = matches!(row.look, Look::Route { chosen: true, .. } | Look::Place { chosen: true, .. });
-        // One up from what it is on, and one more for what was chosen.
-        let (one, two) = if high { (L3, L4) } else { (L2, L3) };
+        let chosen = marked || matches!(row.look, Look::Route { chosen: true, .. } | Look::Place { chosen: true, .. } | Look::Way { chosen: true, .. });
         if chosen {
-            raise(window, &plate, two, 4.0, alpha);
+            surface::pick(window, &plate, 4.0, alpha);
         } else if over && !matches!(row.look, Look::Button | Look::Map) {
-            raise(window, &plate, one, 4.0, alpha);
+            // One up from what it is on.
+            raise(window, &plate, if high { L3 } else { L2 }, 4.0, alpha);
         }
         // The line of text of a row, centred in its height.
         let (ty, sy) = (y + (row.h - BODY.line) / 2.0, y + (row.h - SMALL.line) / 2.0 + 0.5);
@@ -1645,9 +1644,6 @@ impl Guide {
                 self.paint_said(pen, row, x, sy, alpha, window, cx);
             }
             Look::Way { chosen, writes, indent } => {
-                if chosen {
-                    round(window, &Rect { x: x + indent - 9.0, y: y + 5.0, w: 2.0, h: row.h - 10.0 }, 1.0, col(ACCENT, alpha));
-                }
                 let w = pen.text(&row.first, Face::Plain, x + indent, ty, BODY, if chosen { text } else { soft }, window, cx);
                 pen.text(&row.second, Face::Plain, x + indent + w + 8.0, sy, SMALL, soft, window, cx);
                 if writes {
@@ -1668,8 +1664,8 @@ impl Guide {
                 pen.text(&row.first, Face::Plain, x + indent, y, size, ink, window, cx);
             }
             Look::Button => {
-                button(window, at, over, alpha);
-                pen.text(&row.first, Face::Plain, x + 12.0, y + 6.0, BODY, text, window, cx);
+                let ink = surface::press(window, at, matches!(row.act, Some(Act::OnMap)), over, alpha);
+                pen.text(&row.first, Face::Plain, x + 12.0, y + 6.0, BODY, ink, window, cx);
             }
             Look::File { open } => {
                 pen.text(&row.first, if open { Face::Strong } else { Face::Plain }, x + LEFT, ty, BODY, if row.act.is_some() { text } else { soft }, window, cx);

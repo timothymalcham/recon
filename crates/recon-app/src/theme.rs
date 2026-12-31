@@ -1,7 +1,9 @@
 //! The colours. Surfaces are greys that get lighter the higher they sit,
 //! each with a light top edge and a dark bottom one, as if lit from above.
-//! There are two greys for text, one accent for where the reader is, and one
-//! orange for code that writes to a database. Nothing else has a colour.
+//! There are two greys for text, and one orange for code that writes to a
+//! database. Green is where the reader is and what to do next: a surface
+//! tinted with it is picked, and one filled with it is the main thing to
+//! press. Nothing else has a colour.
 //!
 //! A colour is named here and looked up by [`col`] in the palette in use, so
 //! nothing that draws needs to know whether that is the light one.
@@ -26,32 +28,38 @@ pub fn is_light() -> bool {
 pub struct Tint(usize);
 
 /// The dark value and the light one.
-const PALETTE: [(u32, u32); 21] = [
-    (0x0a0b0c, 0xbfc5ce),
-    (0x141518, 0xd3d8df),
-    (0x1f2125, 0xe3e7ec),
-    (0x2b2d32, 0xf2f4f7),
-    (0x393c42, 0xffffff),
-    (0x26282d, 0xe9ecf0),
-    (0x363940, 0xf4f6f8),
-    (0x494d55, 0xffffff),
-    (0x5e636d, 0xffffff),
-    (0x050607, 0xa7aeb9),
-    (0xeceef1, 0x15171b),
-    (0xabb0b9, 0x434953),
+const PALETTE: [(u32, u32); 27] = [
+    (0x050607, 0xb0b8c3),
+    (0x16181c, 0xcfd5dd),
+    (0x26282d, 0xe5e9ee),
+    (0x373a41, 0xf4f6f9),
+    (0x484d57, 0xffffff),
+    (0x31353c, 0xe9edf1),
+    (0x484d57, 0xf8f9fb),
+    (0x626975, 0xffffff),
+    (0x7a828f, 0xffffff),
+    (0x000000, 0x8791a0),
+    (0xfcfcfd, 0x0a0c0f),
+    (0xc2c7d0, 0x333943),
     (0x7bf1a8, 0x00c950),
-    (0x7bf1a8, 0x15171b),
-    (0xf0a24e, 0x9a3800),
-    (0x33271a, 0xf7e4cd),
-    (0x5c616b, 0x7d848f),
+    (0x7bf1a8, 0x0a0c0f),
+    (0xffb35f, 0x8f3300),
+    (0x40301d, 0xf7dfc2),
+    (0x838b98, 0x5d6572),
     (0x000000, 0x141923),
-    (0xf0a24e, 0xe06a00),
-    (0x1a1c1f, 0xdce1e7),
-    (0x0a0b0c, 0x15171b),
+    (0xffb35f, 0xd96400),
+    (0x1e2126, 0xdae0e7),
+    (0x04120a, 0x0a0c0f),
+    (0x1d5636, 0x9deebb),
+    (0x2f8052, 0x1f9d50),
+    (0x56bd85, 0x45bd74),
+    (0xa4f7c4, 0x2bd970),
+    (0xc8fbdc, 0x86edae),
+    (0x3aa368, 0x008f39),
 ];
 
 /// The surfaces, lowest first: the ground, the panels, what stands on a
-/// panel, what is picked or can be pressed, what is on top. Nothing is ever
+/// panel, what can be pressed, what is on top. Nothing is ever
 /// sunk into what is around it.
 pub const L0: Tint = Tint(0);
 pub const L1: Tint = Tint(1);
@@ -81,6 +89,16 @@ pub const WRITES_MARK: Tint = Tint(18);
 pub const BAND: Tint = Tint(19);
 /// What is written on the accent.
 pub const ON_ACCENT: Tint = Tint(20);
+/// What is picked or open: a surface of its own, its edge, and that edge
+/// along the top.
+pub const PICKED: Tint = Tint(21);
+pub const PICKED_EDGE: Tint = Tint(22);
+pub const PICKED_TOP: Tint = Tint(23);
+/// The one thing to press that matters most, which is the accent: under the
+/// pointer, and its edges above and below.
+pub const PRIMARY_OVER: Tint = Tint(24);
+pub const PRIMARY_TOP: Tint = Tint(25);
+pub const PRIMARY_LOW: Tint = Tint(26);
 
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
@@ -147,9 +165,20 @@ mod tests {
     }
 
     #[test]
+    fn what_is_picked_is_not_taken_for_what_is_to_be_pressed() {
+        for look in 0..2 {
+            assert!(contrast(both(PICKED)[look], both(ACCENT)[look]) >= 1.5);
+            assert!(light(both(PICKED_TOP)[look]) > light(both(PICKED_EDGE)[look]));
+            assert!(light(both(PRIMARY_TOP)[look]) > light(both(PRIMARY_LOW)[look]));
+        }
+    }
+
+    #[test]
     fn a_name_can_be_read_on_the_accent() {
         for look in 0..2 {
-            assert!(contrast(both(ON_ACCENT)[look], both(ACCENT)[look]) >= 4.5);
+            for on in [ACCENT, PRIMARY_OVER] {
+                assert!(contrast(both(ON_ACCENT)[look], both(on)[look]) >= 4.5);
+            }
         }
     }
 
@@ -158,7 +187,7 @@ mod tests {
         for (low, high) in [(L0, L1), (L1, L2), (L2, L3), (L3, L4)] {
             for look in 0..2 {
                 let step = contrast(both(low)[look], both(high)[look]);
-                assert!(step >= 1.07, "{low:?} {high:?}: {step:.2}");
+                assert!(step >= 1.08, "{low:?} {high:?}: {step:.2}");
             }
         }
     }
@@ -167,7 +196,7 @@ mod tests {
     fn text_can_be_read_on_every_surface_it_is_written_on() {
         for look in 0..2 {
             for text in [TEXT, SOFT, ACCENT_TEXT, WRITES] {
-                for level in [L0, L1, BAND, L2, L3, WRITES_LINE] {
+                for level in [L0, L1, BAND, L2, L3, WRITES_LINE, PICKED] {
                     // Nothing about writing is written on the ground.
                     if (text, level) == (WRITES, L0) {
                         continue;

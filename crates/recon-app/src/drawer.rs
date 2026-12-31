@@ -13,7 +13,7 @@ use recon_core::query::Place;
 
 use crate::geom::{Rect, Tween};
 use crate::pen::{BODY, Face, Pen, SMALL, TITLE};
-use crate::surface::{BUTTON_H, button, clipped, fill, round, rule, scrollbar, strokes};
+use crate::surface::{self, BUTTON_H, clipped, fill, round, rule, scrollbar, strokes};
 use crate::theme::*;
 
 /// At most this many lines of one function are read: as far as a walkthrough reaches.
@@ -399,8 +399,8 @@ impl Drawer {
             if asking {
                 pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(SOFT, 1.0), window, cx);
             } else {
-                button(window, &r, self.hover == Some(DrawerHit::Walk), 1.0);
-                pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+                let ink = surface::press(window, &r, !walking, self.hover == Some(DrawerHit::Walk), 1.0);
+                pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, ink, window, cx);
                 hits.push((r, DrawerHit::Walk));
             }
             room -= w + 12.0;

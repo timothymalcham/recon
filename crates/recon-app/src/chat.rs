@@ -18,7 +18,7 @@ use crate::geom::{self, Rect};
 use crate::guide::{Act, Guide};
 use crate::pen::{BODY, Face, Pen, SMALL, TITLE};
 use crate::prose::{self, LINE, Laid};
-use crate::surface::{BUTTON_H, Curve, button, chevron, clipped, curves, dot, fill, raise, ring, round, rule, scrollbar, shadow, strokes};
+use crate::surface::{self, BUTTON_H, Curve, button, chevron, clipped, curves, dot, fill, raise, ring, round, rule, scrollbar, shadow, strokes};
 use crate::theme::*;
 
 /// Beside what is read.
@@ -1069,8 +1069,8 @@ impl Chat {
             Piece::Press(label, hit) => {
                 let label = pen.fit(label, Face::Plain, BODY, r.w - 24.0, window);
                 let at = Rect { w: pen.width(&label, Face::Plain, BODY, window) + 24.0, ..*r };
-                button(window, &at, ink.over(hit), 1.0);
-                pen.text(&label, Face::Plain, at.x + 12.0, at.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+                let tint = surface::press(window, &at, true, ink.over(hit), 1.0);
+                pen.text(&label, Face::Plain, at.x + 12.0, at.y + 6.0, BODY, tint, window, cx);
                 ink.hits.push((at, hit.clone()));
             }
             Piece::Rows(rows) => {
@@ -1205,8 +1205,8 @@ impl Chat {
             // Nothing more can be asked, but what is in the way can be changed.
             let w = pen.width(&"Settings".into(), Face::Plain, BODY, window) + 24.0;
             let at = Rect { x: right - w, y, w, h: BUTTON_H };
-            button(window, &at, ink.over(&Hit::Settings), 1.0);
-            pen.text(&"Settings".into(), Face::Plain, at.x + 12.0, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            let tint = surface::press(window, &at, true, ink.over(&Hit::Settings), 1.0);
+            pen.text(&"Settings".into(), Face::Plain, at.x + 12.0, y + 6.0, BODY, tint, window, cx);
             ink.hits.push((at, Hit::Settings));
             right = at.x;
         } else {
@@ -1217,8 +1217,7 @@ impl Chat {
             if busy || empty {
                 button(window, &at, over, 1.0);
             } else {
-                raise(window, &at, L4, 6.0, 1.0);
-                round(window, &at, 6.0, col(ACCENT, if over { 0.85 } else { 1.0 }));
+                surface::primary(window, &at, over, 1.0);
             }
             if busy {
                 round(window, &Rect { x: mx - 4.5, y: my - 4.5, w: 9.0, h: 9.0 }, 1.5, col(TEXT, 1.0));
@@ -1277,7 +1276,7 @@ impl Chat {
                 let on = subject.key == self.subject.key;
                 let hit = Hit::Turn(subject.key.clone());
                 if on {
-                    raise(window, &at, L4, 6.0, 1.0);
+                    surface::pick(window, &at, 6.0, 1.0);
                 } else if ink.over(&hit) {
                     round(window, &at, 6.0, col(L4, 1.0));
                 }
@@ -1425,7 +1424,7 @@ impl Line {
         let pen = ink.pen;
         let over = ink.over(&self.hit);
         if self.on {
-            raise(window, r, L3, 6.0, 1.0);
+            surface::pick(window, r, 6.0, 1.0);
         } else if over {
             round(window, r, 6.0, col(L3, 1.0));
         }

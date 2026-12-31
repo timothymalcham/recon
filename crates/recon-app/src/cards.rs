@@ -298,7 +298,11 @@ impl MapView {
         let look = self.look_of(card, row);
         let over = self.hover == Some(row.part) && !self.playing();
         if row.open {
-            raise(window, &r, L3, 5.0, alpha);
+            if self.path.last() == Some(&row.part.item) {
+                surface::pick(window, &r, 5.0, alpha);
+            } else {
+                surface::passed(window, &r, 5.0, alpha);
+            }
         } else if card.kind != Kind::Inner {
             raise(window, &r, L2, 5.0, alpha);
             if over {
@@ -411,11 +415,6 @@ impl MapView {
                 curves(window, &grey, 1.0, col(WIRE, alpha * 0.85));
                 green.iter().for_each(|&line| curves(window, &[line], 1.5, col(ACCENT, alpha)));
             });
-            // The edge they leave from, over where they meet it.
-            let body = Rect { x: from_card.x, w: from_card.w, ..before.body };
-            // As quiet as its other edges: the light one above, or on a light surface the dark one below.
-            let edge = if is_light() { LOW } else { top_of(L3) };
-            clipped(window, &off(area, &body), |window| surface::side(window, &off(area, &from), 5.0, 1.0, col(edge, alpha * seen)));
         }
     }
 }

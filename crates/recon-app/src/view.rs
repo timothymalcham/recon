@@ -15,7 +15,7 @@ use crate::guide::{Small, SmallCell, Tab};
 use crate::pen::{BODY, Face, SMALL, TITLE};
 use crate::scene::{Kind, Part, compact};
 use crate::settings::Choice;
-use crate::surface::{self, chevron, BUTTON_H, button, clipped, raise, ring, round, rule, shadow, wedge, wire};
+use crate::surface::{self, chevron, BUTTON_H, button, clipped, raise, round, rule, shadow, wedge, wire};
 use crate::theme::*;
 use crate::way::Way;
 
@@ -208,8 +208,7 @@ impl MapView {
             }
             raise(window, &r, if over { L3 } else { L2 }, 6.0, alpha);
             if on > 0.0 {
-                raise(window, &r, L4, 6.0, alpha * on);
-                ring(window, &Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, 5.0, alpha * on);
+                surface::pick(window, &r, 6.0, alpha * on);
             }
             let number: SharedString = (n + 1).to_string().into();
             let x = r.x + 12.0;
@@ -312,7 +311,7 @@ impl MapView {
         let mut control = |hot: Hot, w: f32, window: &mut Window| {
             let b = Rect { x, y, w, h: BUTTON_H };
             if hot == Hot::Play {
-                raise(window, &b, L4, 6.0, alpha);
+                surface::primary(window, &b, self.hot_hover == Some(hot), alpha);
             } else if self.hot_hover == Some(hot) {
                 round(window, &b, 6.0, col(L4, alpha));
             }
@@ -327,10 +326,10 @@ impl MapView {
         wedge(window, [(ix + 10.0, iy + 2.0), (ix + 10.0, iy + 10.0), (ix + 4.5, iy + 6.0)], ink(step > 0));
         let (ix, iy) = control(Hot::Play, 38.0, window);
         if auto {
-            bar(window, ix + 2.5, iy + 2.0, 2.5, ink(true));
-            bar(window, ix + 7.0, iy + 2.0, 2.5, ink(true));
+            bar(window, ix + 2.5, iy + 2.0, 2.5, col(ON_ACCENT, alpha));
+            bar(window, ix + 7.0, iy + 2.0, 2.5, col(ON_ACCENT, alpha));
         } else {
-            wedge(window, [(ix + 3.0, iy + 1.5), (ix + 10.0, iy + 6.0), (ix + 3.0, iy + 10.5)], ink(true));
+            wedge(window, [(ix + 3.0, iy + 1.5), (ix + 10.0, iy + 6.0), (ix + 3.0, iy + 10.5)], col(ON_ACCENT, alpha));
         }
         let more = step + 1 < steps;
         let (ix, iy) = control(Hot::Next, 32.0, window);
@@ -364,8 +363,10 @@ impl MapView {
     }
 
     /// Draws buttons side by side from `right` leftward, as many as stay
-    /// clear of `left`. Returns where the last one starts.
-    fn paint_buttons(&mut self, buttons: &[(&'static str, Hot)], left: f32, mut right: f32, y: f32, window: &mut Window, cx: &mut App) -> f32 {
+    /// clear of `left`, with `main` the one that stands out. Returns where
+    /// the last one starts.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_buttons(&mut self, buttons: &[(&'static str, Hot)], main: Option<Hot>, left: f32, mut right: f32, y: f32, window: &mut Window, cx: &mut App) -> f32 {
         for &(label, hot) in buttons {
             let label: SharedString = label.into();
             let w = self.pen.width(&label, Face::Plain, BODY, window) + 24.0;
@@ -373,8 +374,8 @@ impl MapView {
                 break;
             }
             let r = Rect { x: right - w, y, w, h: BUTTON_H };
-            button(window, &r, self.hot_hover == Some(hot), 1.0);
-            self.pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            let ink = surface::press(window, &r, main == Some(hot), self.hot_hover == Some(hot), 1.0);
+            self.pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, ink, window, cx);
             self.hot.push((r, hot));
             right -= w + 8.0;
         }
@@ -392,7 +393,7 @@ impl MapView {
         const LEAST: f32 = 84.0;
         let back_w = if self.playing() && self.pointed.is_none() && self.guide.flows.len() > 1 { 250.0 } else { 120.0 };
         let buttons = self.bar_buttons();
-        let right = self.paint_buttons(&buttons, bar.x + back_w + LEAST + 40.0, bar.x + bar.w - 16.0, y, window, cx) - 16.0;
+        let right = self.paint_buttons(&buttons, None, bar.x + back_w + LEAST + 40.0, bar.x + bar.w - 16.0, y, window, cx) - 16.0;
 
         // The trail has the room it needs, if that leaves enough for the box.
         const FIELD: f32 = 200.0;
@@ -494,7 +495,11 @@ impl MapView {
         }
         if let Some(said) = ways {
             let r = Rect { x: x + if plain { 14.0 } else { 8.0 }, y, w: ways_w, h: BUTTON_H };
-            button(window, &r, self.guide.ways_open || self.hot_hover == Some(Hot::Ways), 1.0);
+            if self.guide.ways_open {
+                surface::pick(window, &r, 6.0, 1.0);
+            } else {
+                button(window, &r, self.hot_hover == Some(Hot::Ways), 1.0);
+            }
             pen.text(&said, Face::Plain, r.x + 12.0, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
             surface::chevron(window, r.x + r.w - 15.0, y + BUTTON_H / 2.0 + 0.5, true, col(SOFT, 1.0));
             self.hot.push((r, Hot::Ways));
@@ -520,7 +525,13 @@ impl MapView {
                 buttons.push(("Explain", Hot::Explain));
             }
         }
-        let right = if alpha > 0.99 { self.paint_buttons(&buttons, foot.x + 120.0, foot.x + foot.w - 16.0, y, window, cx) - 20.0 } else { foot.x + foot.w - 16.0 };
+        // To read it is what there is to do with something that can be read.
+        let main = buttons.iter().map(|b| b.1).max_by_key(|hot| match hot {
+            Hot::Show(_) => 2,
+            Hot::Explain => 1,
+            _ => 0,
+        });
+        let right = if alpha > 0.99 { self.paint_buttons(&buttons, main, foot.x + 120.0, foot.x + foot.w - 16.0, y, window, cx) - 20.0 } else { foot.x + foot.w - 16.0 };
         let mut x = foot.x + 16.0;
         // What the index is doing, while it is doing something.
         let state = Some(self.state_text()).filter(|s| s.1).map(|s| (s.0.to_string(), false));
@@ -555,9 +566,9 @@ impl MapView {
                     let w = self.pen.width(&label, Face::Plain, BODY, window) + 28.0;
                     let t = Rect { x, y: top, w, h: BUTTON_H };
                     let over = self.hot_hover == Some(Hot::Show(side));
-                    // The one that is open stands up, and the other lies flat.
+                    // The one that is open is picked, and the other lies flat.
                     if self.side == side {
-                        raise(window, &t, L3, 6.0, 1.0);
+                        surface::pick(window, &t, 6.0, 1.0);
                     } else if over {
                         round(window, &t, 6.0, col(L2, 1.0));
                     }
@@ -627,14 +638,14 @@ impl MapView {
 
         let mut row = r.y + 64.0;
         let hits = &mut self.settings_hits;
-        // One row of choices, the chosen one standing up from it.
+        // One row of choices, one of them picked.
         let mut choices = |label: &str, options: &[(&str, SetHit, bool)], row: &mut f32, window: &mut Window, cx: &mut App| {
             pen.text(&label.to_string().into(), Face::Plain, left, *row, SMALL, col(SOFT, 1.0), window, cx);
             let each = (right - left) / options.len() as f32;
             for (n, (name, hit, chosen)) in options.iter().enumerate() {
                 let at = Rect { x: left + n as f32 * each, y: *row + 22.0, w: each, h: BUTTON_H };
                 if *chosen {
-                    raise(window, &at, L4, 6.0, 1.0);
+                    surface::pick(window, &at, 6.0, 1.0);
                 }
                 let name: SharedString = name.to_string().into();
                 let wide = pen.width(&name, Face::Plain, BODY, window);
@@ -691,8 +702,8 @@ impl MapView {
             let label: SharedString = label.to_string().into();
             let w = self.pen.width(&label, Face::Plain, BODY, window) + 28.0;
             let r = Rect { x: (mx - w / 2.0).round(), y: y.round(), w, h: BUTTON_H };
-            surface::button(window, &r, self.hot_hover == Some(Hot::Folder), 1.0);
-            self.pen.text(&label, Face::Plain, r.x + 14.0, r.y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            surface::primary(window, &r, self.hot_hover == Some(Hot::Folder), 1.0);
+            self.pen.text(&label, Face::Plain, r.x + 14.0, r.y + 6.0, BODY, col(ON_ACCENT, 1.0), window, cx);
             r
         };
         if let Some(error) = &self.error {

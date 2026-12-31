@@ -22,7 +22,7 @@ use crate::geom::{Rect, Tween};
 use crate::notes::Kept;
 use crate::pen::{BODY, Face, Pen, SMALL, Size, TITLE};
 use crate::scene::compact;
-use crate::surface::{BUTTON_H, button, clipped, dot, fill, raise, round, rule, scrollbar};
+use crate::surface::{self, BUTTON_H, clipped, dot, fill, raise, round, rule, scrollbar};
 use crate::theme::*;
 
 const FADE: Duration = Duration::from_millis(220);
@@ -564,7 +564,7 @@ impl Timeline {
                 let lit = chosen || matches!(hover, Some(Hit::Milestone(m) | Hit::Part(m, _)) if m == n);
                 let band = Rect { x: tx - 10.0, y: top - 6.0, w: tw + 10.0, h: l.h - 4.0 };
                 if chosen {
-                    raise(window, &band, L2, 6.0, a);
+                    surface::pick(window, &band, 6.0, a);
                 } else if lit {
                     round(window, &band, 6.0, col(L1, a));
                 }
@@ -672,8 +672,8 @@ impl Timeline {
     fn button(&mut self, pen: &Pen, label: &str, x: f32, y: f32, hover: Option<Hit>, a: f32, window: &mut Window, cx: &mut App) {
         let label: SharedString = label.to_string().into();
         let r = Rect { x, y, w: pen.width(&label, Face::Plain, BODY, window) + 24.0, h: BUTTON_H };
-        button(window, &r, hover == Some(Hit::Go), a);
-        pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, col(TEXT, a), window, cx);
+        let ink = surface::press(window, &r, true, hover == Some(Hit::Go), a);
+        pen.text(&label, Face::Plain, r.x + 12.0, r.y + 6.0, BODY, ink, window, cx);
         self.hits.push((r, Hit::Go));
     }
 
@@ -701,8 +701,8 @@ impl Timeline {
             match hit {
                 Some(hit) => {
                     let at = Rect { x: right - w - 24.0, y: y - 6.0, w: w + 24.0, h: BUTTON_H };
-                    button(window, &at, hover == Some(hit), a);
-                    pen.text(&text, Face::Plain, at.x + 12.0, y, BODY, col(TEXT, a), window, cx);
+                    let ink = surface::press(window, &at, true, hover == Some(hit), a);
+                    pen.text(&text, Face::Plain, at.x + 12.0, y, BODY, ink, window, cx);
                     self.hits.push((at, hit));
                     right = at.x;
                 }
