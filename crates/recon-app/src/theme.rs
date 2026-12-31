@@ -82,8 +82,6 @@ pub const BAND: Tint = Tint(19);
 /// What is written on the accent.
 pub const ON_ACCENT: Tint = Tint(20);
 
-/// How far back something steps while something else is picked out.
-pub const BACK: f32 = 0.4;
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
     TOPS[level.0.clamp(1, 4) - 1]

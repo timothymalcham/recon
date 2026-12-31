@@ -14,7 +14,7 @@ use crate::pen::{BODY, Face, SMALL, TITLE};
 use crate::scene::{Kind as Item, Part, commas, compact, lines};
 use crate::surface::{self, Curve, clipped, curves, dot, raise, round};
 use crate::theme::*;
-use crate::tree::{Card, DOT, Kind, Plan, Row, Slab};
+use crate::tree::{Card, DOT, Kind, Plan, Row};
 
 /// How far to the left a new card starts from, and one that goes ends up.
 const SLIDE: f32 = 22.0;
@@ -22,6 +22,8 @@ const SLIDE: f32 = 22.0;
 const CLEAR: f32 = 0.27;
 /// How far they go straight out from it before they turn.
 const OUT: f32 = 6.0;
+/// The longest line of what something is for, where it has several.
+const MEASURE: f32 = 520.0;
 /// The words on what is new start to come this far through.
 const HANDOVER: f32 = 0.3;
 
@@ -33,15 +35,13 @@ pub(crate) struct Turn {
     pub start: Instant,
     cards: HashMap<(usize, usize), Rect>,
     rows: HashMap<Part, Rect>,
-    slabs: HashMap<(usize, Part), Rect>,
 }
 
 impl Turn {
     pub fn new(from: Plan, doors: Vec<DoorCard>, start: Instant) -> Turn {
         let cards = from.cards.iter().map(|c| ((c.of, c.group), c.rect)).collect();
         let rows = from.cards.iter().flat_map(|c| &c.rows).map(|r| (r.part, r.rect)).collect();
-        let slabs = from.cards.iter().flat_map(|c| &c.slabs).map(|s| ((s.of, s.part), s.rect)).collect();
-        Turn { from, doors, start, cards, rows, slabs }
+        Turn { from, doors, start, cards, rows }
     }
 }
 
@@ -95,21 +95,10 @@ impl MapView {
         }
     }
 
-    /// How far what is listed on a card stands off it. The packages do beside
-    /// what is open, and come down again when they have the window.
-    fn stands(&self, card: &Card) -> f32 {
-        let now = |kind: Kind| if kind == Kind::First { 1.0 } else { 0.0 };
-        let to = now(card.kind);
+    /// How far a card has become what it is now, where it was another kind.
+    fn settled(&self, card: &Card) -> f32 {
         let from = self.turned().and_then(|(turn, t)| Some((turn.from.cards.iter().find(|c| (c.of, c.group) == (card.of, card.group))?, t)));
-        from.map_or(to, |(from, t)| now(from.kind) * (1.0 - t) + to * t)
-    }
-
-    fn slab_now(&self, slab: &Slab) -> (Rect, f32) {
-        let Some((turn, t)) = self.turned() else { return (slab.rect, 1.0) };
-        match turn.slabs.get(&(slab.of, slab.part)) {
-            Some(from) => (from.toward(&slab.rect, t), 1.0),
-            None => (slab.rect, t),
-        }
+        from.filter(|(from, _)| from.kind != card.kind).map_or(1.0, |(_, t)| t)
     }
 
     /// The map with everything where it is at this moment.
@@ -119,7 +108,6 @@ impl MapView {
             for (card, laid) in now.cards.iter_mut().zip(&self.plan.cards) {
                 card.rect = self.card_now(laid).0;
                 card.rows.iter_mut().zip(&laid.rows).for_each(|(r, l)| r.rect = self.row_now(laid, l).0);
-                card.slabs.iter_mut().zip(&laid.slabs).for_each(|(s, l)| s.rect = self.slab_now(l).0);
             }
         }
         now
@@ -227,12 +215,6 @@ impl MapView {
                     self.paint_row(area, card, &card.rect, row, &at(&row.rect), fade, window, cx);
                 }
             }
-            // Boxes that go: those that are still there fly to where they are now.
-            for slab in turn.from.cards.iter().flat_map(|c| &c.slabs) {
-                if fade > 0.01 && !self.plan.cards.iter().any(|c| c.slabs.iter().any(|s| (s.of, s.part) == (slab.of, slab.part))) {
-                    round(window, &off(area, &slab.rect), 2.0, col(L3, fade));
-                }
-            }
             if self.doors.is_empty() {
                 turn.doors.iter().for_each(|card| self.paint_door(area, card, &card.rect, fade, fade, window, cx));
             }
@@ -265,11 +247,6 @@ impl MapView {
                         surface::scrollbar(window, &Rect { w: clip.w + 1.0, ..clip }, card.height, card.scroll);
                     }
                 });
-            }
-            for card in &self.plan.cards {
-                for slab in &card.slabs {
-                    self.paint_slab(area, card, slab, alpha, window, cx);
-                }
             }
             self.paint_lines(area, t, alpha, window);
             if let Some(card) = self.plan.cards.iter().find(|c| c.kind != Kind::Inner && c.height > c.body.h + 0.5) {
@@ -320,11 +297,10 @@ impl MapView {
         let pen = &self.pen;
         let look = self.look_of(card, row);
         let over = self.hover == Some(row.part) && !self.playing();
-        let stands = self.stands(card);
         if row.open {
             raise(window, &r, L3, 5.0, alpha);
-        } else if stands > 0.0 {
-            raise(window, &r, L2, 5.0, alpha * stands);
+        } else if card.kind != Kind::Inner {
+            raise(window, &r, L2, 5.0, alpha);
             if over {
                 raise(window, &r, L3, 5.0, alpha * 0.6);
             }
@@ -333,8 +309,7 @@ impl MapView {
         } else if row.band {
             round(window, &r, 5.0, col(BAND, alpha));
         }
-        // In the middle of a row, and at the top of anything taller.
-        let y = r.y + ((r.h - BODY.line) / 2.0).floor().min(9.0);
+        let y = r.y + words(r.h);
         let small = y + 1.5;
         let left = r.x + 10.0;
         // Where words go is worked out for where the row will be.
@@ -343,40 +318,41 @@ impl MapView {
         let own = pen.width(&row.name.clone().into(), face, BODY, window);
         let said = look.said.iter().map(|s| SharedString::from(s.clone())).find(|s| own.min(card.name_w) + 12.0 + pen.width(s, Face::Plain, SMALL, window) <= room);
         let said_w = said.as_ref().map_or(0.0, |s| pen.width(s, Face::Plain, SMALL, window) + 12.0);
-        // What it is for has a column of its own, where there is room for one.
-        // On something tall that is under its name, over as many lines as it takes.
-        let tall = card.kind == Kind::First && row.rect.h >= 56.0;
-        if let Some((about, seen)) = tall.then(|| self.told_of(row.part)).flatten() {
-            let most = (((row.rect.h - 38.0) / SMALL.line) as usize).clamp(1, 4);
-            let mut lines = pen.wrap(&about, Face::Plain, SMALL, room, window);
-            if lines.len() > most {
-                let rest = lines.split_off(most - 1).join(" ");
-                lines.push(pen.fit(&rest, Face::Plain, SMALL, room, window));
-            }
-            clipped(window, &r, |window| {
-                for (n, line) in lines.iter().enumerate() {
-                    let line = pen.fit(line, Face::Plain, SMALL, room, window);
-                    pen.text(&line, Face::Plain, left, y + BODY.line + 3.0 + n as f32 * SMALL.line, SMALL, col(SOFT, alpha * seen * stands), window, cx);
-                }
-            });
-        }
-        let about = (!tall && card.wide() && (card.kind != Kind::Home || card.slabs.iter().all(|s| s.rect.y > row.rect.y || s.rect.y + s.rect.h <= row.rect.y))).then(|| self.told_of(row.part)).flatten();
-        let beside = card.slabs.iter().any(|s| s.rect.y == row.rect.y);
-        let names = if about.is_some() || beside { card.name_w.min(room - said_w) } else { room - said_w };
-        let name = pen.fit_ends(&row.name, face, BODY, names - if about.is_some() || beside { 8.0 } else { 0.0 }, window);
+        // What it is for has a column of its own, where there is room for one,
+        // and is under its name where there is not. It takes as many lines as
+        // the row is tall enough for.
+        let beside = card.wide();
+        let about = (beside || row.rect.h >= 56.0).then(|| self.told_of(row.part)).flatten();
+        let names = if beside && about.is_some() { card.name_w.min(room - said_w) } else { room - said_w };
+        let name = pen.fit_ends(&row.name, face, BODY, names - if beside && about.is_some() { 8.0 } else { 0.0 }, window);
         clipped(window, &r, |window| {
             pen.text(&name, face, left, y, BODY, col(look.name, alpha), window, cx);
             if let Some(said) = &said {
                 pen.text_to(said, Face::Plain, r.x + r.w - 10.0, small, SMALL, col(look.said_in, alpha), window, cx);
             }
-            let left_over = room - names.max(own.min(names)) - said_w;
-            if let Some((about, seen)) = about.filter(|_| left_over > 48.0) {
-                let about = pen.fit(&about, Face::Plain, SMALL, left_over, window);
-                // On a card that is still growing, only as far as what is said after it.
-                let free = Rect { w: (r.w - 10.0 - said_w).max(0.0), ..r };
-                clipped(window, &free, |window| pen.text(&about, Face::Plain, left + names, small, SMALL, col(SOFT, alpha * seen), window, cx));
-            }
         });
+        let column = if beside { names.max(own.min(names)) } else { 0.0 };
+        let (over, wide) = if beside { (small - r.y, room - column - said_w) } else { (y - r.y + BODY.line + 3.0, room) };
+        if let Some((about, seen)) = about.filter(|_| wide > 48.0) {
+            let most = (((row.rect.h - over - 3.0) / SMALL.line) as usize).clamp(1, 4);
+            // Where it takes more than one line, those are not too long to read.
+            let whole = pen.width(&about, Face::Plain, SMALL, window) <= wide;
+            let measure = if most > 1 && !whole { wide.min(MEASURE) } else { wide };
+            let mut lines = pen.wrap(&about, Face::Plain, SMALL, measure, window);
+            if lines.len() > most {
+                let rest = lines.split_off(most - 1).join(" ");
+                lines.push(rest.into());
+            }
+            // On a card that is still growing, only as far as what is said after it.
+            let free = Rect { w: (r.w - 10.0 - if beside { said_w } else { 0.0 }).max(0.0), ..r };
+            let ink = alpha * seen * self.settled(card);
+            clipped(window, &free, |window| {
+                for (n, line) in lines.iter().enumerate() {
+                    let line = pen.fit(line, Face::Plain, SMALL, measure, window);
+                    pen.text(&line, Face::Plain, left + column, r.y + over + n as f32 * SMALL.line, SMALL, col(SOFT, ink), window, cx);
+                }
+            });
+        }
         // The dot its line ends in stands beside it. The packages have no
         // lines to them, and only those that matter now have a dot.
         let (size, tint) = look.dot;
@@ -391,32 +367,6 @@ impl MapView {
             }
             _ if size == 6.0 => dot(window, r.x + 4.0, middle, 5.0, col(tint, alpha)),
             _ => {}
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_slab(&self, area: &Rect, card: &Card, slab: &Slab, alpha: f32, window: &mut Window, cx: &mut App) {
-        let (at, seen) = self.slab_now(slab);
-        let r = off(area, &at);
-        if !r.intersects(area) {
-            return;
-        }
-        let open = !slab.part.rest && self.path.contains(&slab.part.item);
-        let over = self.hover == Some(slab.part) && !self.playing();
-        let lit = self.lit.as_ref().map(|(_, of)| of.contains_key(&slab.part) || self.lit_rest.contains(&slab.part));
-        let near = self.lit.is_none() && self.touched.contains_key(&slab.part);
-        let back = if lit == Some(false) && !open { BACK } else { 1.0 };
-        let tint = if open { ACCENT } else if over || near || lit == Some(true) { top_of(L3) } else { L3 };
-        round(window, &r, 2.0, col(tint, alpha * seen * back));
-        // A name on a box is whole or not there.
-        if card.last && !slab.name.is_empty() && slab.rect.h >= 20.0 && slab.rect.w > 28.0 {
-            let name: SharedString = slab.name.clone().into();
-            if self.pen.width(&name, Face::Plain, SMALL, window) + 16.0 <= slab.rect.w {
-                let ink = col(if open { ON_ACCENT } else if slab.part.rest || back < 1.0 { SOFT } else { TEXT }, alpha * seen);
-                clipped(window, &r, |window| {
-                    self.pen.text(&name, Face::Plain, r.x + 8.0, r.y + (r.h - SMALL.line) / 2.0, SMALL, ink, window, cx);
-                });
-            }
         }
     }
 
@@ -437,7 +387,7 @@ impl MapView {
             let x0 = if hi > lo { area.x + from.x + from.w } else { edge };
             let shown = |y: f32| y >= card.body.y - 1.0 && y <= card.body.y + card.body.h + 1.0;
             // They leave side by side down that edge, in the order they arrive.
-            let middles = || card.rows.iter().map(|row| self.row_now(card, row).0).map(|at| at.y + at.h / 2.0).filter(|&y| shown(y));
+            let middles = || card.rows.iter().map(|row| self.row_now(card, row).0).map(|at| arrives(&at)).filter(|&y| shown(y));
             let leaves = spread((lo, hi), (middles().fold(f32::MAX, f32::min), middles().fold(f32::MIN, f32::max)));
             // Those that go furthest turn first, which keeps them apart on a
             // long way up or down. On a short one they turn midway.
@@ -447,7 +397,7 @@ impl MapView {
             let (mut grey, mut green) = (Vec::new(), None);
             for row in &card.rows {
                 let at = self.row_now(card, row).0;
-                let y = at.y + at.h / 2.0;
+                let y = arrives(&at);
                 if !shown(y) {
                     continue;
                 }
@@ -468,6 +418,17 @@ impl MapView {
             clipped(window, &off(area, &body), |window| surface::side(window, &off(area, &from), 5.0, 1.0, col(edge, alpha * seen)));
         }
     }
+}
+
+/// How far down a row its name is: in the middle of it, and at the top of
+/// anything taller.
+fn words(h: f32) -> f32 {
+    ((h - BODY.line) / 2.0).floor().min(9.0)
+}
+
+/// Where the line to a row ends, which is level with its name.
+fn arrives(row: &Rect) -> f32 {
+    row.y + words(row.h) + BODY.line / 2.0
 }
 
 /// Where along an edge a line leaves for somewhere among `to`. They are as far

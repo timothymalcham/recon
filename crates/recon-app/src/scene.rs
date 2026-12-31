@@ -10,10 +10,8 @@ use recon_core::atlas::{Atlas, FileView, NodeKind};
 use recon_core::model::{F_EXPORTED, F_TEST, Prov, SymKind};
 use recon_core::project::PackageKind;
 
-/// How many blocks the whole repository has at most, and how many parts one
-/// is given. The layout draws fewer of the parts where there is no room.
+/// How many blocks the whole repository has at most.
 const BLOCKS: usize = 26;
-const PARTS: usize = 90;
 /// What constants and the like are listed under, the last of a file.
 pub const VALUES: &str = "Values";
 /// How many things on one card are put in the order they use each other. The
@@ -74,7 +72,7 @@ impl Part {
     }
 }
 
-/// A block inside a block.
+/// One of the small things that a block stands for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kid {
     pub item: usize,
@@ -87,9 +85,8 @@ pub struct Block {
     pub part: Part,
     pub name: String,
     pub size: u64,
-    /// Its own parts, largest first.
+    /// For a block of small things, each of them, largest first.
     pub kids: Vec<Kid>,
-    /// For a block of small things, what they are.
     pub holds: Vec<usize>,
 }
 
@@ -147,8 +144,6 @@ pub struct Column {
     pub sections: Vec<Section>,
     /// Which of them is open, or picked.
     pub open: Option<usize>,
-    /// The parts of each, for the whole repository while nothing in it is open.
-    pub inside: HashMap<usize, Vec<Entry>>,
 }
 
 impl Column {
@@ -470,14 +465,6 @@ impl Scene {
             .collect()
     }
 
-    fn block(&self, i: usize, name: String, focus: usize) -> Block {
-        let mut parts = self.parts(i, focus);
-        parts.truncate(PARTS);
-        let names = self.names(&parts);
-        let kids = parts.iter().zip(names).map(|(&p, name)| Kid { item: p, name, size: self.size(p, focus) }).collect();
-        Block { part: Part::of(i), name, size: self.size(i, focus), kids, holds: Vec::new() }
-    }
-
     /// The names of the largest things in an item, as far as they are known.
     pub fn largest(&self, i: usize, most: usize) -> Vec<String> {
         let mut parts = self.parts(i, i);
@@ -495,7 +482,7 @@ impl Scene {
         }
         let rest = parts.split_off(keep);
         let names = self.names(&parts);
-        let blocks: Vec<Block> = parts.iter().zip(names).map(|(&p, name)| self.block(p, name, 0)).collect();
+        let blocks: Vec<Block> = parts.iter().zip(names).map(|(&p, name)| Block { part: Part::of(p), name, size: self.size(p, 0), kids: Vec::new(), holds: Vec::new() }).collect();
         let small = (!rest.is_empty()).then(|| {
             let what = if rest.iter().all(|&p| matches!(self.items[p].kind, Kind::Package(_))) { "smaller packages" } else { "smaller parts" };
             Block {
@@ -652,21 +639,7 @@ impl Scene {
             })
             .collect();
         self.add_test(open, 0, &mut sections);
-        let mut inside = HashMap::new();
-        if open.is_none() {
-            // Worked out for all of them at once, since each time goes
-            // through every use there is.
-            let blocks: Vec<&Block> = map.blocks().filter(|b| !b.part.rest && !b.kids.is_empty()).collect();
-            let all: Vec<usize> = blocks.iter().flat_map(|b| b.kids.iter().map(|k| k.item)).collect();
-            let links = self.links_between(&all);
-            for b in blocks {
-                let kids: Vec<usize> = b.kids.iter().map(|k| k.item).collect();
-                let names: HashMap<usize, &str> = b.kids.iter().map(|k| (k.item, k.name.as_str())).collect();
-                let kids = if self.items[b.part.item].kind == Kind::File { kids } else { self.arranged(kids, &links) };
-                inside.insert(b.part.item, kids.into_iter().map(|k| self.entry(k, names[&k].to_string(), 0)).collect());
-            }
-        }
-        Column { of: 0, title: String::new(), size: self.items[0].code, said: false, sections, open, inside }
+        Column { of: 0, title: String::new(), size: self.items[0].code, said: false, sections, open }
     }
 
     fn column(&self, of: usize, open: Option<usize>) -> Column {
@@ -703,7 +676,7 @@ impl Scene {
         self.add_test(open, of, &mut sections);
         let title = self.names(&[of]).remove(0);
         let size = if item.code > 0 { item.code } else { item.loc };
-        Column { of, title, size, said: false, sections, open, inside: HashMap::new() }
+        Column { of, title, size, said: false, sections, open }
     }
 
     /// Lists test code that has been gone to, which is otherwise left out.
@@ -862,7 +835,7 @@ mod tests {
         let map = scene.whole();
         assert_eq!(named(&map), ["api", "core", "tools"]);
         let api = map.blocks().next().unwrap();
-        assert_eq!(api.kids.iter().map(|k| (k.name.as_str(), k.size)).collect::<Vec<_>>(), [("a.py", 301), ("b.py", 101)]);
+        assert_eq!(scene.column(api.part.item, None).rows().map(|r| (r.name.as_str(), r.size)).collect::<Vec<_>>(), [("a.py", 301), ("b.py", 101)]);
         // The way down to a file, which starts below what is stepped through.
         let m = scene.file_item("src/core/model/m.py").unwrap();
         let path = scene.path_to(m, &map);
@@ -894,7 +867,6 @@ mod tests {
         let columns = scene.columns(&[], &map);
         assert_eq!(columns.len(), 1);
         assert_eq!(columns[0].rows().map(|r| r.small).collect::<Vec<_>>(), [vec![false; 2], vec![true; 30]].concat());
-        assert_eq!(columns[0].inside.len(), 2);
         let d03 = scene.file_item("d03/a.py").unwrap();
         assert_eq!(scene.path_to(d03, &map).len(), 2);
         assert_eq!(scene.block_in(d03, &map).map(|b| b.part), Some(Part::rest(0)));

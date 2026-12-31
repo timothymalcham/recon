@@ -494,12 +494,12 @@ pub fn dump(view: &MapView) {
     }
     for card in &view.plan.cards {
         let (at, scrolled) = (card.rect, if card.height > card.body.h + 0.5 { format!(", {:.0} of {:.0} down", card.scroll, card.height - card.body.h) } else { String::new() });
-        eprintln!("  {:?} {} [{:.0},{:.0} {:.0}x{:.0}{scrolled}] {} boxes", card.kind, card.title, at.x, at.y, at.w, at.h, card.slabs.len());
+        eprintln!("  {:?} {} [{:.0},{:.0} {:.0}x{:.0}{scrolled}]", card.kind, card.title, at.x, at.y, at.w, at.h);
         for row in &card.rows {
             let mark = if row.open { "*" } else { "" };
             let near = view.touched.get(&row.part).map(|(used, uses)| format!(" used {used}, uses {uses}")).unwrap_or_default();
             let lit = view.lit.as_ref().and_then(|(_, of)| of.get(&row.part)).map(|n| format!(" lit {n:?}")).unwrap_or_default();
-            eprintln!("    {mark}{} {}{near}{lit}", row.name, crate::scene::compact(row.size));
+            eprintln!("    {mark}{} {} {:.0} tall{near}{lit}", row.name, crate::scene::compact(row.size), row.rect.h);
         }
     }
 }

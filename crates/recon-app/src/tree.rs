@@ -1,6 +1,6 @@
 //! Where everything on the map goes: a card for each thing on the way down
-//! to what is open, side by side, with what is in it listed under a strip of
-//! boxes that says how large each is. No GPUI types: `cards` draws it.
+//! to what is open, side by side, with what is in it listed on it, each as
+//! tall as it is large. No GPUI types: `cards` draws it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,29 +22,21 @@ const EARLIER: f32 = 188.0;
 const FIRST: (f32, f32) = (280.0, 190.0);
 /// From here on a card has room to say what things are for.
 pub const WIDE: f32 = 300.0;
-/// How tall one thing on a list is, and a heading over some of them.
+/// How tall the smallest thing on a list is, and a heading over some of them.
 pub const ROW: f32 = 26.0;
 const FIRST_ROW: f32 = 28.0;
-/// Beside what is open each package is a card as tall as it is large: how far
-/// apart they are, and how tall the largest is where they do not all fit, if
-/// it is that much larger than the smallest.
+/// How tall the largest thing on a list is, if it is that much larger than
+/// the smallest: at most, and at least, for which others give up their places.
+const MOST: f32 = 130.0;
+const LEAST: f32 = 68.0;
+/// Each package is a card: how far apart they are, and how tall the largest
+/// is beside what is open where they do not all fit, if it is that much larger
+/// than the smallest.
 const APART: f32 = 4.0;
 const TALL: f32 = 84.0;
 /// Less than this and it could not be told from the smallest.
 const TOLD: f32 = 44.0;
 const HEADING: f32 = 22.0;
-/// The strip of boxes on the last card, and on those before it.
-const STRIP: f32 = 36.0;
-const THIN: f32 = 8.0;
-/// The boxes of the whole repository, where there are few enough packages
-/// for each to have two lines, and how many are few enough.
-const BOXES: f32 = 46.0;
-const EACH: f32 = 86.0;
-const FEW: usize = 8;
-/// The least and the most room for a package where there are more.
-const PITCH: (f32, f32) = (28.0, 44.0);
-/// A box is never thinner than this, and this far from the next.
-const SLIVER: f32 = 2.0;
 /// Where a list starts, from the left edge of its card, and what lines end at.
 pub const LIST: f32 = 28.0;
 pub const DOT: f32 = 18.5;
@@ -77,15 +69,6 @@ pub struct Row {
     pub test: bool,
 }
 
-/// One box of a strip, by what it is of and which strip it is in.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Slab {
-    pub of: usize,
-    pub part: Part,
-    pub name: String,
-    pub rect: Rect,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub kind: Kind,
@@ -105,7 +88,6 @@ pub struct Card {
     pub height: f32,
     pub scroll: f32,
     pub rows: Vec<Row>,
-    pub slabs: Vec<Slab>,
     /// The headings between rows.
     pub heads: Vec<(&'static str, f32)>,
     /// How much of a row its name has. Measured when it is first drawn.
@@ -134,15 +116,14 @@ impl Plan {
     pub fn row(&self, part: Part) -> Option<&Row> {
         self.cards.iter().flat_map(|c| &c.rows).find(|r| r.part == part)
     }
-    /// Where a part is drawn: its row, or if it has none its box.
+    /// Where a part is drawn.
     pub fn place(&self, part: Part) -> Option<Rect> {
-        self.row(part).map(|r| r.rect).or_else(|| self.cards.iter().flat_map(|c| &c.slabs).find(|s| s.part == part).map(|s| s.rect))
+        self.row(part).map(|r| r.rect)
     }
     /// What is at a point.
     pub fn at(&self, x: f32, y: f32) -> Option<Part> {
         let card = self.cards.iter().find(|c| c.rect.contains(x, y))?;
-        let slab = card.slabs.iter().find(|s| s.rect.contains(x, y) && (card.kind != Kind::Inner || !card.body.contains(x, y)));
-        slab.map(|s| s.part).or_else(|| card.rows.iter().find(|r| card.body.contains(x, y) && r.hit.contains(x, y)).map(|r| r.part))
+        card.rows.iter().find(|r| card.body.contains(x, y) && r.hit.contains(x, y)).map(|r| r.part)
     }
     pub fn pane_at(&self, x: f32, y: f32) -> Option<usize> {
         self.panes.iter().find(|(_, r)| r.contains(x, y)).map(|p| p.0)
@@ -252,36 +233,6 @@ fn chosen(column: &Column, room: usize) -> (HashSet<usize>, usize) {
     (keep, more)
 }
 
-/// Divides a strip among things by their size. Where there are too many to
-/// tell apart, the smallest go in with what stands for the rest.
-fn slabs(of: usize, mut items: Vec<(Part, String, u64)>, at: Rect) -> Vec<Slab> {
-    let most = ((at.w * 0.6) / (SLIVER * 2.0)).max(1.0) as usize;
-    let rest = |i: &(Part, String, u64)| i.0 == Part::rest(of);
-    if items.len() > most {
-        let mut by_size: Vec<usize> = (0..items.len()).filter(|&n| !rest(&items[n])).collect();
-        by_size.sort_by_key(|&n| (std::cmp::Reverse(items[n].2), n));
-        let gone: HashSet<usize> = by_size.into_iter().skip(most - 1).collect();
-        let size: u64 = gone.iter().map(|&n| items[n].2).sum::<u64>() + items.iter().filter(|i| rest(i)).map(|i| i.2).sum::<u64>();
-        items = items.into_iter().enumerate().filter(|(n, i)| !gone.contains(n) && !rest(i)).map(|(_, i)| i).collect();
-        items.push((Part::rest(of), String::new(), size));
-    }
-    let total = items.iter().map(|i| i.2).sum::<u64>().max(1) as f32;
-    let free = (at.w - items.len().saturating_sub(1) as f32 * SLIVER).max(1.0);
-    let sliver = |size: u64| free * size as f32 / total < SLIVER;
-    let (thin, thick) = items.iter().fold((0.0, 0.0), |(n, sum), i| if sliver(i.2) { (n + SLIVER, sum) } else { (n, sum + i.2 as f32) });
-    let unit = (free - thin).max(0.0) / f32::max(thick, 1.0);
-    let mut x = at.x;
-    items
-        .into_iter()
-        .map(|(part, name, size)| {
-            let w = if sliver(size) { SLIVER } else { size as f32 * unit };
-            let rect = Rect { x, w, ..at };
-            x += w + SLIVER;
-            Slab { of, part, name, rect }
-        })
-        .collect()
-}
-
 /// How tall each of these is, by its size, for them to fill the room there
 /// is. None is too short for its name. They take more than there is where
 /// they would not fit, or where nothing could be told from how tall they are.
@@ -316,6 +267,59 @@ fn heights(sizes: &[u64], room: f32) -> Vec<f32> {
     out
 }
 
+/// How tall things on a list are: the smallest has one line, `low`, and each
+/// of the others is taller by how much larger it is.
+#[derive(Clone, Copy)]
+struct Scale {
+    low: f32,
+    smallest: f32,
+    /// How much taller for each line of code.
+    unit: f32,
+}
+
+impl Scale {
+    /// The scale for these to be in the room there is, and whether the
+    /// largest can be told on it. It is that many times taller as it is
+    /// larger if there is room for that, up to `MOST`.
+    fn of(sizes: &[u64], room: f32, low: f32) -> (Scale, bool) {
+        let size = |s: Option<&u64>| s.copied().unwrap_or(1).max(1) as f32;
+        let (largest, smallest) = (size(sizes.iter().max()), size(sizes.iter().min()));
+        let beyond: f32 = sizes.iter().map(|&s| s.max(1) as f32 - smallest).sum();
+        let whole = (low / smallest).min((MOST - low) / (largest - smallest).max(1.0));
+        let least = whole.min((LEAST.min(room / 6.0) - low).max(0.0) / (largest - smallest).max(1.0));
+        let unit = ((room - low * sizes.len() as f32) / beyond.max(1.0)).clamp(0.0, whole);
+        (Scale { low, smallest, unit: unit.max(least) }, unit >= least)
+    }
+
+    fn tall(&self, size: u64) -> f32 {
+        (self.low + (size as f32 - self.smallest).max(0.0) * self.unit).floor()
+    }
+}
+
+/// Which rows of a list there is room for, how many that leaves out, and how
+/// tall they are. As many are listed as can be while the largest is still
+/// told from the others.
+fn fitted(column: &Column, room: f32) -> (HashSet<usize>, usize, Scale) {
+    let all: Vec<u64> = column.rows().map(|r| r.size).collect();
+    let tried = |n: usize| {
+        let (keep, more) = chosen(column, n);
+        let sizes: Vec<u64> = keep.iter().map(|&n| all[n]).collect();
+        let (scale, told) = Scale::of(&sizes, room - if more > 0 { ROW } else { 0.0 }, ROW);
+        (told, (keep, more, scale))
+    };
+    // The most rows for which that holds.
+    let (mut low, mut high) = (3, ((room / ROW).floor() as usize).max(3));
+    let whole = tried(high);
+    if whole.0 {
+        return whole.1;
+    }
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if tried(middle).0 { low = middle } else { high = middle }
+    }
+    tried(low).1
+}
+
 fn blank() -> Rect {
     Rect::default()
 }
@@ -345,16 +349,13 @@ fn inner(column: &Column, x: f32, w: f32, last: bool, wanted: &Wanted, out: &mut
     let y = wanted.top + SIDE;
     let room = wanted.h - y - FOOT;
     let said = column.said && w >= WIDE;
-    let strip = if last { STRIP } else { THIN };
-    let strip_y = 14.0 + 22.0 + if said { 17.0 } else { 0.0 } + 12.0;
-    let head = strip_y + strip + 12.0;
+    let head = 14.0 + 22.0 + if said { 17.0 } else { 0.0 } + 12.0;
     let named = column.sections.iter().filter(|s| !s.name.is_empty()).count();
     let headings = named as f32 * HEADING + named.saturating_sub(1) as f32 * 8.0;
     let view = (room - head - 10.0).max(ROW * 3.0);
-    let (keep, more) = chosen(column, ((view - headings) / ROW).floor().max(3.0) as usize);
+    let (keep, more, scale) = fitted(column, view - headings);
     let full = more > 0 && wanted.full.contains(&column.of);
 
-    let mut boxes = Vec::new();
     let mut left = 0;
     let mut rows = Vec::new();
     let mut heads = Vec::new();
@@ -372,128 +373,89 @@ fn inner(column: &Column, x: f32, w: f32, last: bool, wanted: &Wanted, out: &mut
             n += 1;
             if !kept {
                 left += entry.size;
-            } else if !entry.test {
-                boxes.push((Part::of(entry.item), entry.name.clone(), entry.size));
             }
             if kept || full {
-                let rect = Rect { x: x + LIST, y: at, w: w - LIST - INSET, h: ROW };
+                let h = scale.tall(entry.size);
+                let rect = Rect { x: x + LIST, y: at, w: w - LIST - INSET, h };
                 rows.push(Row { rect, hit: Rect { x: x + INSET, w: w - INSET * 2.0, ..rect }, band, ..row_of(entry, column.open) });
                 band = !band;
-                at += ROW;
+                at += h;
             }
         }
     }
     if more > 0 {
-        if left > 0 {
-            boxes.push((Part::rest(column.of), format!("{more} more"), left));
-        }
         let rect = Rect { x: x + LIST, y: at, w: w - LIST - INSET, h: ROW };
         let band = rows.last().is_some_and(|r| !r.band);
         rows.push(Row { rect, hit: Rect { x: x + INSET, w: w - INSET * 2.0, ..rect }, band, ..more_row(column.of, if full { 0 } else { more }, if full { 0 } else { left }) });
         at += ROW;
     }
     let body = Rect { x, y: y + head, w, h: at.min(view) };
-    let follow = wanted.follow.and_then(|f| rows.iter().find(|r| r.part == Part::of(f))).map(|r| (r.rect.y, r.rect.y + ROW));
+    let follow = wanted.follow.and_then(|f| rows.iter().find(|r| r.part == Part::of(f))).map(|r| (r.rect.y, r.rect.y + r.rect.h));
     let scroll = followed(wanted.scrolls.get(&column.of).copied().unwrap_or(0.0), body.h, at, follow);
     for row in &mut rows {
         row.rect.y += body.y - scroll;
         row.hit.y += body.y - scroll;
     }
     heads.iter_mut().for_each(|h| h.1 += body.y - scroll);
-    let slabs = slabs(column.of, boxes, Rect { x: x + SIDE, y: y + strip_y, w: w - SIDE * 2.0, h: strip });
     let rect = Rect { x, y, w, h: head + body.h + 10.0 };
     out.panes.push((column.of, Rect { y: wanted.top, h: wanted.h - wanted.top, ..rect }));
     out.scrolls.insert(column.of, scroll);
-    out.cards.push(Card { kind: Kind::Inner, of: column.of, group: 0, rect, title: column.title.clone(), size: column.size, said, last, body, height: at, scroll, rows, slabs, heads, name_w: 0.0 });
+    out.cards.push(Card { kind: Kind::Inner, of: column.of, group: 0, rect, title: column.title.clone(), size: column.size, said, last, body, height: at, scroll, rows, heads, name_w: 0.0 });
 }
 
-/// The packages: a card for each heading, one under another. Beside what is
-/// open they fill the height of the window, each as tall as it is large, and
-/// on their own each has its boxes.
+/// The packages: a card for each heading, one under another, and each package
+/// the taller the larger it is. Beside what is open they fill the height of
+/// the window. On their own they are too wide for that to be anything but empty.
 fn stacked(column: &Column, x: f32, w: f32, alone: bool, wanted: &Wanted, out: &mut Plan) {
     let full = wanted.full.contains(&0);
     // What is small is listed if it is asked for, or if it is what is open.
     let listed = |r: &Entry| !r.small || full || column.open == Some(r.item);
-    let count = column.rows().filter(|r| listed(r)).count();
-    let largest = column.rows().filter(|r| !r.test).map(|r| r.size).max().unwrap_or(1).max(1) as f32;
     let room = wanted.h - wanted.top - SIDE - FOOT;
-    // Whatever else has a place among them: headings, and the row for the rest.
-    let more = column.sections.iter().filter(|s| s.rows.iter().any(|r| r.small)).count();
-    let heads = column.sections.len() as f32 * (14.0 + 22.0 + 8.0 + 6.0 + STACK) + more as f32 * FIRST_ROW;
-    let few = count <= FEW && heads + count as f32 * EACH <= room + STACK;
-    let pitch = ((room + STACK - heads) / count.max(1) as f32).floor().clamp(PITCH.0, PITCH.1);
-    // The names of packages are in one column down all the cards.
-    let longest = column.rows().filter(|r| listed(r)).map(|r| r.name.chars().count()).max().unwrap_or(0) as f32;
-    let names = (longest * 7.6 + 20.0).clamp(104.0, (w * 0.24).clamp(104.0, 200.0));
 
-    // How tall each is beside what is open, and after those of each heading
-    // the row for what is small, which is one line whatever that comes to.
+    // How tall each is, and after those of each heading the row for what is
+    // small, which is one line whatever that comes to.
     let mut sizes: Vec<u64> = Vec::new();
-    if !alone {
-        for section in &column.sections {
-            sizes.extend(section.rows.iter().filter(|r| listed(r)).map(|r| r.size));
-            if section.rows.iter().any(|r| r.small) {
-                sizes.push(0);
-            }
+    for section in &column.sections {
+        sizes.extend(section.rows.iter().filter(|r| listed(r)).map(|r| r.size));
+        if section.rows.iter().any(|r| r.small) {
+            sizes.push(0);
         }
     }
     let apart = sizes.len().saturating_sub(column.sections.len()) as f32 * APART;
     let around = column.sections.len() as f32 * (14.0 + 22.0 + 10.0 + INSET + STACK) - STACK;
-    let mut tall = heights(&sizes, room - around - apart).into_iter();
+    let left = room - around - apart;
+    let mut tall = if alone {
+        let real: Vec<u64> = sizes.iter().copied().filter(|&s| s > 0).collect();
+        let scale = Scale::of(&real, left - (sizes.len() - real.len()) as f32 * FIRST_ROW, FIRST_ROW).0;
+        sizes.iter().map(|&s| scale.tall(s)).collect()
+    } else {
+        heights(&sizes, left)
+    }
+    .into_iter();
 
     let first = out.cards.len();
     let mut y = 0.0;
     for (group, section) in column.sections.iter().enumerate() {
         let title = if section.name.is_empty() { wanted.title.to_string() } else { section.name.to_string() };
         let mut rows: Vec<Row> = Vec::new();
-        let mut boxes: Vec<Slab> = Vec::new();
         let plate = |at: f32, h: f32| Rect { x: x + INSET, y: at, w: w - INSET * 2.0, h };
-        let mut at = y + 14.0 + 22.0;
-        if alone {
-            at += 8.0;
-            for entry in section.rows.iter().filter(|r| listed(r)) {
-                let inside = column.inside.get(&entry.item).filter(|i| !i.is_empty());
-                let long = |left: f32| ((w - SIDE - left) * entry.size as f32 / largest).max(60.0);
-                let mut row = row_of(entry, column.open);
-                let kids = |at: Rect| {
-                    let kids = inside.into_iter().flatten().map(|k| (Part::of(k.item), k.name.clone(), k.size)).collect();
-                    slabs(entry.item, kids, at)
-                };
-                if few {
-                    (row.rect, row.hit) = (plate(at, 28.0), plate(at, if inside.is_some() { EACH - 8.0 } else { 28.0 }));
-                    if inside.is_some() {
-                        boxes.extend(kids(Rect { x: x + SIDE, y: at + 29.0, w: long(SIDE), h: BOXES }));
-                    }
-                    at += if inside.is_some() { EACH } else { 28.0 };
-                } else {
-                    let h = if pitch >= 36.0 { pitch - 8.0 } else { pitch - 4.0 };
-                    (row.rect, row.hit) = (plate(at, h), plate(at, h));
-                    // How many lines it is has the far end of the row.
-                    let left = SIDE + names;
-                    boxes.extend(kids(Rect { x: x + left, y: at, w: long(left + 90.0), h }).into_iter().filter(|_| inside.is_some()));
-                    at += pitch;
-                }
-                rows.push(row);
-            }
-        } else {
-            at += 10.0;
-            for entry in section.rows.iter().filter(|r| listed(r)) {
-                let h = tall.next().unwrap_or(FIRST_ROW);
-                rows.push(Row { rect: plate(at, h), hit: plate(at, h), ..row_of(entry, column.open) });
-                at += h + APART;
-            }
+        let mut at = y + 14.0 + 22.0 + 10.0;
+        for entry in section.rows.iter().filter(|r| listed(r)) {
+            let h = tall.next().unwrap_or(FIRST_ROW);
+            rows.push(Row { rect: plate(at, h), hit: plate(at, h), ..row_of(entry, column.open) });
+            at += h + APART;
         }
         let small = section.rows.iter().filter(|r| r.small).count();
         if small > 0 {
             let (count, size) = section.rows.iter().filter(|r| !listed(r)).fold((0, 0), |(n, sum), r| (n + 1, sum + r.size));
             let h = tall.next().unwrap_or(FIRST_ROW);
             rows.push(Row { rect: plate(at, h), hit: plate(at, h), ..more_row(0, count, size) });
-            at += if alone { h } else { h + APART };
+            at += h + APART;
         }
-        let h = at + if alone { 6.0 } else { INSET - APART } - y;
+        let h = at + INSET - APART - y;
         let kind = if alone { Kind::Home } else { Kind::First };
         let rect = Rect { x, y, w, h };
-        out.cards.push(Card { kind, of: 0, group, rect, title, size: 0, said: false, last: alone, body: blank(), height: 0.0, scroll: 0.0, rows, slabs: boxes, heads: Vec::new(), name_w: if alone && !few { names } else { 0.0 } });
+        out.cards.push(Card { kind, of: 0, group, rect, title, size: 0, said: false, last: alone, body: blank(), height: 0.0, scroll: 0.0, rows, heads: Vec::new(), name_w: 0.0 });
         y += h + STACK;
     }
     // All of them move together.
@@ -508,7 +470,6 @@ fn stacked(column: &Column, x: f32, w: f32, alone: bool, wanted: &Wanted, out: &
             r.rect.y += down;
             r.hit.y += down;
         });
-        card.slabs.iter_mut().for_each(|s| s.rect.y += down);
         (card.body, card.height, card.scroll) = (pane, height + SIDE + FOOT, scroll);
     }
     out.panes.push((0, pane));
@@ -550,14 +511,13 @@ mod tests {
         rows[4].small = true;
         rows[5].small = true;
         let lib = rows.split_off(2);
-        let inside = if open.is_none() { rows.iter().chain(&lib).filter(|r| !r.small).map(|r| (r.item, (0..30).map(|k| entry(r.item * 1000 + k, r.size / 30 + k as u64)).collect())).collect() } else { HashMap::new() };
-        Column { sections: vec![Section { name: "Entry points", rows }, Section { name: "Used by everything", rows: lib }], open, inside, ..Default::default() }
+        Column { sections: vec![Section { name: "Entry points", rows }, Section { name: "Used by everything", rows: lib }], open, ..Default::default() }
     }
 
     /// What is in `of`: so many things, the later the smaller.
     fn list(of: usize, rows: usize, open: Option<usize>) -> Column {
         let rows = (0..rows).map(|k| entry(of * 1000 + k, 1000 - k as u64)).collect();
-        Column { of, title: format!("thing_{of}"), size: 9, said: true, sections: vec![Section { name: "", rows }], open, inside: HashMap::new() }
+        Column { of, title: format!("thing_{of}"), size: 9, said: true, sections: vec![Section { name: "", rows }], open }
     }
 
     fn laid(columns: &[Column], w: f32, h: f32, full: &[usize], scrolls: &[(usize, f32)], follow: Option<usize>) -> Plan {
@@ -574,9 +534,6 @@ mod tests {
             }
             for pair in a.rows.windows(2) {
                 assert!(pair[0].rect.y + pair[0].rect.h <= pair[1].rect.y + 0.1, "{pair:?}");
-            }
-            for s in &a.slabs {
-                assert!(s.rect.w >= SLIVER - 0.01 && s.rect.x >= a.rect.x + SIDE - 0.1 && s.rect.x + s.rect.w <= a.rect.x + a.rect.w - SIDE + 0.5, "{s:?} on {:?}", a.rect);
             }
             if a.kind != Kind::Inner {
                 assert!(a.rows.iter().all(|r| r.rect.y + r.rect.h <= a.rect.y + a.rect.h));
@@ -628,18 +585,33 @@ mod tests {
     }
 
     #[test]
-    fn a_strip_is_divided_by_size() {
-        let at = Rect { x: 10.0, y: 0.0, w: 400.0, h: 8.0 };
-        let items = |sizes: &[u64]| sizes.iter().enumerate().map(|(n, &s)| (Part::of(n + 1), String::new(), s)).collect::<Vec<_>>();
-        let out = slabs(0, items(&[600, 200, 1]), at);
-        assert!((out[0].rect.w / out[1].rect.w - 3.0).abs() < 0.01 && out[2].rect.w == SLIVER);
-        assert!((out[2].rect.x + out[2].rect.w - 410.0).abs() < 0.1, "it is filled");
-        // More than can be told apart: the smallest go together.
-        let many: Vec<u64> = (1..=300).collect();
-        let out = slabs(7, items(&many), at);
-        assert_eq!(out.len(), 60);
-        assert_eq!((out[58].part, out[59].part), (Part::of(300), Part::rest(7)));
-        assert!((out[59].rect.x + out[59].rect.w - 410.0).abs() < 0.1);
+    fn what_is_on_a_list_is_the_taller_the_larger_it_is() {
+        let of = |sizes: &[u64], h: f32| {
+            let mut column = list(1, sizes.len(), None);
+            column.sections[0].rows.iter_mut().zip(sizes).for_each(|(r, &s)| r.size = s);
+            let plan = laid(&[first(Some(1)), column], 1400.0, h, &[], &[], None);
+            plan.cards.last().unwrap().rows.iter().map(|r| r.rect.h).collect::<Vec<_>>()
+        };
+        // As many times taller as they are larger, as long as there is room.
+        assert_eq!(of(&[100, 200, 300], 850.0), [26.0, 52.0, 78.0]);
+        // No taller than is any use, and never too short for a name.
+        assert_eq!(of(&[1, 4001, 2001], 850.0), [ROW, MOST, 78.0]);
+        // As large as each other, they are as tall as each other.
+        assert_eq!(of(&[70; 4], 850.0), [ROW; 4]);
+        assert_eq!(of(&[0, 0], 850.0), [ROW; 2]);
+        // With no room for all of them, the smallest make way for the others to be told apart.
+        let many: Vec<u64> = (0..60).map(|n| 6000 / (n + 1)).collect();
+        let out = of(&many, 850.0);
+        assert!(out[0] >= LEAST - 1.0 && out[0] > out[3] && out[3] > out[8], "{out:?}");
+        assert_eq!(*out.last().unwrap(), ROW, "what stands for the rest");
+    }
+
+    #[test]
+    fn the_whole_repository_is_on_one_scale() {
+        let plan = laid(&[first(None)], 1400.0, 850.0, &[], &[], None);
+        let tall = |item: usize| plan.row(Part::of(item)).unwrap().rect.h;
+        assert_eq!((tall(1), tall(4)), (MOST, FIRST_ROW));
+        assert!(tall(1) > tall(2) && tall(2) > tall(3) && tall(3) > tall(4));
     }
 
     #[test]
@@ -650,7 +622,6 @@ mod tests {
         let more = card.rows.last().unwrap();
         assert_eq!((more.part, more.count), (Part::rest(1), 100 - (card.rows.len() - 1)));
         assert_eq!(more.name, format!("{} more", more.count));
-        assert!(card.slabs.iter().any(|s| s.part == Part::rest(1)));
         // Asked for, they are all there, and the list goes past its card.
         let full = laid(&columns, 1400.0, 850.0, &[1], &[(1, 1e9)], None);
         let card = full.cards.last().unwrap();
@@ -697,12 +668,10 @@ mod tests {
     }
 
     #[test]
-    fn a_click_lands_on_a_box_or_on_the_row_it_belongs_to() {
+    fn a_click_lands_on_the_row_it_is_over() {
         let plan = laid(&[first(None)], 1400.0, 850.0, &[], &[], None);
-        let slab = &plan.cards[0].slabs[0];
-        assert_eq!(plan.at(slab.rect.x + 1.0, slab.rect.y + 10.0), Some(slab.part));
-        let two = plan.row(Part::of(2)).unwrap();
-        assert_eq!(plan.at(1300.0, two.rect.y + 50.0), Some(Part::of(2)), "beside its boxes");
+        let two = plan.row(Part::of(2)).unwrap().rect;
+        assert_eq!(plan.at(1300.0, two.y + two.h - 2.0), Some(Part::of(2)));
         assert_eq!(plan.at(4.0, 4.0), None);
         assert_eq!(plan.pane_at(700.0, 840.0), Some(0));
     }

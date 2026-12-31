@@ -36,8 +36,6 @@ use crate::way::Way;
 /// How long the map takes to go from one part of the code to another, and
 /// the panel on the right to come out.
 pub const MOTION: Duration = Duration::from_millis(320);
-/// How many of the files among the packages have their functions read, to be drawn as boxes.
-const FILES_READ: usize = 24;
 /// The strip above the map that says where the reader is, and the one under
 /// it that says what they are looking at.
 pub const BAR_H: f32 = 52.0;
@@ -126,7 +124,7 @@ enum Press {
     Side,
     Timeline,
     Hot(Hot),
-    /// A row or a box on a card, or nothing.
+    /// A row on a card, or nothing.
     Map(Option<Part>),
 }
 
@@ -199,9 +197,6 @@ pub struct MapView {
     /// What is lit, by the part of the map it is drawn in: how many files
     /// there, those that write to the table before those that do not.
     pub(crate) lit: Option<(Lit, HashMap<Part, (u32, u32)>)>,
-    /// The boxes for what is too small to have its own that hold something
-    /// lit. The row of the same name may not: more things have rows than boxes.
-    pub(crate) lit_rest: HashSet<Part>,
     lit_stale: bool,
     /// What everything on the map has to do with what is picked: how often it
     /// is used by it, and how often it uses it.
@@ -419,7 +414,6 @@ impl MapView {
             near: Near::default(),
             hover: None,
             lit: None,
-            lit_rest: HashSet::new(),
             lit_stale: false,
             touched: HashMap::new(),
             abouts: Default::default(),
@@ -704,7 +698,6 @@ impl MapView {
             self.map = scene.whole();
             self.mini = tree::small(&self.map, MINI.0, MINI.1);
         }
-        self.read_boxes();
         // Whatever goes by these numbers now is something else.
         self.full = full.iter().filter_map(|key| self.item_called(key)).collect();
         self.scrolls = scrolls.iter().filter_map(|(key, s)| Some((self.item_called(key)?, *s))).collect();
@@ -962,31 +955,13 @@ impl MapView {
         let scene = self.scene.as_ref()?;
         for column in self.columns.iter().rev().filter(|c| scene.within(item, c.of)) {
             let Some(row) = column.rows().find(|r| scene.within(item, r.item)) else { continue };
-            let boxed = column.inside.get(&row.item).and_then(|kids| kids.iter().find(|k| scene.within(item, k.item))).map(|k| Part::of(k.item));
-            let own = [boxed, Some(Part::of(row.item))].into_iter().flatten().find(|&p| self.plan.place(p).is_some());
             // The first cards are left out where there is no room for them.
-            return own.or(Some(Part::rest(column.of)).filter(|&p| self.plan.place(p).is_some()));
+            return [Part::of(row.item), Part::rest(column.of)].into_iter().find(|&p| self.plan.row(p).is_some());
         }
         None
     }
 
     // ---- looking around the map ----------------------------------------------------
-
-    /// Reads the functions of files that stand among the packages, if there
-    /// are not too many, for the boxes that show what is in them.
-    fn read_boxes(&mut self) {
-        let Some(scene) = &self.scene else { return };
-        let files: Vec<usize> = self.map.blocks().map(|b| b.part.item).filter(|&i| scene.needs_file(i).is_some()).take(FILES_READ).collect();
-        if files.is_empty() {
-            return;
-        }
-        for file in files {
-            self.load_file(file);
-        }
-        if let Some(scene) = &self.scene {
-            self.map = scene.whole();
-        }
-    }
 
     /// What the reader has picked, while the map is what they see.
     pub(crate) fn picked(&self) -> Option<Part> {
@@ -1117,7 +1092,6 @@ impl MapView {
     fn light(&mut self) {
         self.lit_stale = false;
         self.lit = None;
-        self.lit_rest.clear();
         self.touched.clear();
         let Some(scene) = &self.scene else { return };
         // Those that are not listed are in the row that stands for them.
@@ -1162,30 +1136,22 @@ impl MapView {
             return;
         }
         let mut of: HashMap<Part, (u32, u32)> = HashMap::new();
-        let boxes: HashMap<Part, usize> = self.plan.cards.iter().flat_map(|c| &c.slabs).map(|s| (s.part, s.of)).collect();
         let mut lit = Vec::new();
         for (item, first) in files {
             lit.push(item);
             // Everything it is in, and what stands for those that are not drawn.
             let mut at = Some(item);
-            // What has a box for this file already: the folders in between
-            // that are stepped through have none, and are not in the rest.
-            let mut boxed: HashSet<usize> = HashSet::new();
             while let Some(i) = at.filter(|&i| i != 0) {
                 add(&mut of, Part::of(i), first);
                 if let Some(&rest) = hidden.get(&i) {
                     add(&mut of, rest, first);
                 }
-                boxed.extend(boxes.get(&Part::of(i)));
                 at = scene.items[i].parent;
-                if let Some(up) = at.filter(|up| *up != 0 && !boxed.contains(up) && boxes.contains_key(&Part::rest(*up))) {
-                    self.lit_rest.insert(Part::rest(up));
-                }
             }
         }
         // What belongs to a domain belongs to it with all its parts.
         if kind == Lit::Domain {
-            let drawn: Vec<Part> = self.plan.cards.iter().flat_map(|c| c.rows.iter().map(|r| r.part).chain(c.slabs.iter().map(|s| s.part))).collect();
+            let drawn: Vec<Part> = self.plan.cards.iter().flat_map(|c| c.rows.iter().map(|r| r.part)).collect();
             for part in drawn {
                 if !of.contains_key(&part) && lit.iter().any(|&l| scene.within(part.item, l)) {
                     of.insert(part, (1, 0));

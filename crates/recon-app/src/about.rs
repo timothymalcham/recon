@@ -110,8 +110,7 @@ impl MapView {
         let mut wants = Vec::new();
         // A long list is read as it is scrolled through.
         let rows = self.plan.cards.iter().flat_map(|c| c.rows.iter().filter(|r| !r.part.rest && r.rect.intersects(&c.body)).map(|r| r.part.item));
-        let boxes = self.plan.cards.iter().filter(|c| c.kind == crate::tree::Kind::Home).flat_map(|c| &c.slabs).filter(|s| !s.part.rest).map(|s| s.part.item);
-        for at in rows.chain(boxes).chain(self.path.iter().copied()) {
+        for at in rows.chain(self.path.iter().copied()) {
             let item = &scene.items[at];
             if !self.abouts.asked.insert(item.key.clone()) {
                 continue;
