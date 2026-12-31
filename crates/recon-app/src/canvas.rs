@@ -716,6 +716,10 @@ impl MapView {
             self.full.insert(self.looking);
         }
         self.saved = saved;
+        // The cards that are up and the names on the trail go by the old numbers.
+        // Something may be opened before the next frame, and must not set out from them.
+        self.plan = Plan::default();
+        self.hot.retain(|(_, hot)| !matches!(hot, Hot::Look(part) if part.item != 0));
         self.hover = None;
         self.turn = None;
         self.stale = Some(false);
