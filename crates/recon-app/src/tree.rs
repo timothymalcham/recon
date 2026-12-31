@@ -18,6 +18,8 @@ const NARROW: f32 = 1100.0;
 /// The least there has to be for the card of what is open, and for each before it.
 const LAST: f32 = 340.0;
 const EARLIER: f32 = 188.0;
+/// How wide the packages are, with one card after them and with more.
+const FIRST: (f32, f32) = (280.0, 190.0);
 /// From here on a card has room to say what things are for.
 pub const WIDE: f32 = 300.0;
 /// How tall one thing on a list is, and a heading over some of them.
@@ -176,12 +178,16 @@ fn widths(columns: usize, w: f32) -> (Vec<f32>, f32) {
     // What is opened last has the room, and what is before it steps back.
     let mut out = match n {
         1 => Vec::new(),
-        2 => vec![(free * 0.245).clamp(214.0_f32.min(EARLIER + spare), 340.0)],
+        2 => vec![(free * 0.205).clamp(FIRST.1.min(EARLIER + spare), FIRST.0)],
         3 => {
-            let first = 214.0_f32.min(EARLIER + spare);
+            let first = FIRST.1.min(EARLIER + spare);
             vec![first, (free * 0.317).min(EARLIER + (spare - (first - EARLIER)) * 0.6).max(EARLIER)]
         }
-        _ => vec![(EARLIER + spare / n as f32).min(206.0); n - 1],
+        _ => {
+            let mut before = vec![(EARLIER + spare / n as f32).min(206.0); n - 1];
+            before[0] = before[0].min(FIRST.1);
+            before
+        }
     };
     out.iter_mut().for_each(|w| *w = w.round());
     out.push(free - out.iter().sum::<f32>());
@@ -545,7 +551,7 @@ mod tests {
         rows[5].small = true;
         let lib = rows.split_off(2);
         let inside = if open.is_none() { rows.iter().chain(&lib).filter(|r| !r.small).map(|r| (r.item, (0..30).map(|k| entry(r.item * 1000 + k, r.size / 30 + k as u64)).collect())).collect() } else { HashMap::new() };
-        Column { sections: vec![Section { name: "Apps", rows }, Section { name: "Used by everything", rows: lib }], open, inside, ..Default::default() }
+        Column { sections: vec![Section { name: "Entry points", rows }, Section { name: "Used by everything", rows: lib }], open, inside, ..Default::default() }
     }
 
     /// What is in `of`: so many things, the later the smaller.

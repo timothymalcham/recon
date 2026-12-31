@@ -545,8 +545,9 @@ impl Scene {
         let entered = top.iter().any(starts);
         if bottom.is_empty() && !middle.is_empty() { middle.extend(small) } else { bottom.extend(small) }
         [
-            (if entered { "Apps" } else { "Used by nothing else here" }, top),
-            (if entered { "Used by the apps" } else { "Used by those above" }, middle),
+            // Short enough to be whole over the narrowest column.
+            (if entered { "Entry points" } else { "Top level" }, top),
+            ("Supporting code", middle),
             ("Used by everything", bottom),
         ]
         .into_iter()
