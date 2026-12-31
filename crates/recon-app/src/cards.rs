@@ -463,7 +463,9 @@ impl MapView {
             });
             // The edge they leave from, over where they meet it.
             let body = Rect { x: from_card.x, w: from_card.w, ..before.body };
-            clipped(window, &off(area, &body), |window| surface::side(window, &off(area, &from), 5.0, 2.0, col(SOFT, 0.75 * alpha * seen)));
+            // As quiet as its other edges: the light one above, or on a light surface the dark one below.
+            let edge = if is_light() { LOW } else { top_of(L3) };
+            clipped(window, &off(area, &body), |window| surface::side(window, &off(area, &from), 5.0, 1.0, col(edge, alpha * seen)));
         }
     }
 }
