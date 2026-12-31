@@ -716,6 +716,8 @@ impl MapView {
             self.full.insert(self.looking);
         }
         self.saved = saved;
+        // The names on the trail go by the old numbers until they are drawn again.
+        self.hot.retain(|(_, hot)| !matches!(hot, Hot::Look(part) if part.item != 0));
         self.hover = None;
         // Nor is there a way from the old map to the new: something may be
         // opened before this one is laid out, and would set out from there.
@@ -745,6 +747,8 @@ impl MapView {
         if self.code_open() {
             self.show_code();
         }
+        // What comes before the next frame, a key or a step of a script, finds the new map laid out.
+        self.lay_out();
     }
 
     /// Finds an item by the key it had, reading its file's symbols if it is one.
