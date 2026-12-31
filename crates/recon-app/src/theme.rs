@@ -27,7 +27,7 @@ pub fn is_light() -> bool {
 pub struct Tint(usize);
 
 /// The dark value and the light one.
-const PALETTE: [(u32, u32); 29] = [
+const PALETTE: [(u32, u32); 26] = [
     (0x050607, 0xb0b8c3),
     (0x16181c, 0xcfd5dd),
     (0x26282d, 0xe5e9ee),
@@ -49,9 +49,6 @@ const PALETTE: [(u32, u32); 29] = [
     (0xffb35f, 0xd96400),
     (0x1e2126, 0xdae0e7),
     (0x04120a, 0x0a0c0f),
-    (0x215a3a, 0xa6e6c2),
-    (0x3f9e69, 0x1f9d50),
-    (0x6bd498, 0x45bd74),
     (0xa4f7c4, 0x2bd970),
     (0xc8fbdc, 0x86edae),
     (0x3aa368, 0x008f39),
@@ -90,16 +87,11 @@ pub const WRITES_MARK: Tint = Tint(18);
 pub const BAND: Tint = Tint(19);
 /// What is read on the accent.
 pub const ON_ACCENT: Tint = Tint(20);
-/// What is open on the way to what is picked: a surface of its own, its edge,
-/// and that edge along the top.
-pub const PASSED: Tint = Tint(21);
-pub const PASSED_EDGE: Tint = Tint(22);
-pub const PASSED_TOP: Tint = Tint(23);
 /// The one thing to press that matters most, which is the accent: under the
 /// pointer, and its edges above and below.
-pub const PRIMARY_OVER: Tint = Tint(24);
-pub const PRIMARY_TOP: Tint = Tint(25);
-pub const PRIMARY_LOW: Tint = Tint(26);
+pub const PRIMARY_OVER: Tint = Tint(21);
+pub const PRIMARY_TOP: Tint = Tint(22);
+pub const PRIMARY_LOW: Tint = Tint(23);
 
 /// What words are written in: what is read, what is only glanced at, and what
 /// says that something is written to a database.
@@ -115,7 +107,7 @@ pub struct Inks {
 /// The inks for something that may be picked, which are dark on the accent.
 pub fn inks(picked: bool) -> Inks {
     if picked {
-        Inks { text: ON_ACCENT, soft: Tint(27), writes: Tint(28), mark: Tint(28) }
+        Inks { text: ON_ACCENT, soft: Tint(24), writes: Tint(25), mark: Tint(25) }
     } else {
         Inks { text: TEXT, soft: SOFT, writes: WRITES, mark: WRITES_MARK }
     }
@@ -193,10 +185,8 @@ mod tests {
     }
 
     #[test]
-    fn what_is_on_the_way_is_not_taken_for_what_is_picked() {
+    fn what_is_filled_with_the_accent_is_lit_from_above_too() {
         for look in 0..2 {
-            assert!(contrast(both(PASSED)[look], both(ACCENT)[look]) >= 1.5);
-            assert!(light(both(PASSED_TOP)[look]) > light(both(PASSED_EDGE)[look]));
             assert!(light(both(PRIMARY_TOP)[look]) > light(both(PRIMARY_LOW)[look]));
         }
     }
@@ -228,7 +218,7 @@ mod tests {
     fn text_can_be_read_on_every_surface_it_is_written_on() {
         for look in 0..2 {
             for text in [TEXT, SOFT, ACCENT_TEXT, WRITES] {
-                for level in [L0, L1, BAND, L2, L3, WRITES_LINE, PASSED] {
+                for level in [L0, L1, BAND, L2, L3, WRITES_LINE] {
                     // Nothing about writing is written on the ground.
                     if (text, level) == (WRITES, L0) {
                         continue;

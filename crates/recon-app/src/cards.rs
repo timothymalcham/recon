@@ -297,15 +297,10 @@ impl MapView {
         let pen = &self.pen;
         let look = self.look_of(card, row);
         let over = self.hover == Some(row.part) && !self.playing();
-        let picked = row.open && self.path.last() == Some(&row.part.item);
-        let inks = inks(picked);
-        let (name_in, said_in) = if picked { (inks.text, inks.text) } else { (look.name, look.said_in) };
+        let inks = inks(row.open);
+        let (name_in, said_in) = if row.open { (inks.text, inks.text) } else { (look.name, look.said_in) };
         if row.open {
-            if picked {
-                surface::pick(window, &r, 5.0, alpha);
-            } else {
-                surface::passed(window, &r, 5.0, alpha);
-            }
+            surface::pick(window, &r, 5.0, alpha);
         } else if card.kind != Kind::Inner {
             raise(window, &r, L2, 5.0, alpha);
             if over {
