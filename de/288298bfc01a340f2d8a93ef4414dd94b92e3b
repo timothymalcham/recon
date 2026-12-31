@@ -1,0 +1,45 @@
+crates/recon-app/src/surface.rs
+  s_56f6d0e466a12a::t_1fb3384af2f31d 42,54-56,58-59,71-84
+  s_56f6d0e466a12a::t_f4441f14dcdb80 41,43-53,57
+  s_56f6d0e466a12a::t_e2f468b03215a8 85
+crates/recon-app/src/drawer.rs
+  s_56f6d0e466a12a::t_472bfefc97873f 16
+  s_56f6d0e466a12a::t_1fb3384af2f31d 402-403
+crates/recon-app/src/chat.rs
+  s_56f6d0e466a12a::t_1fb3384af2f31d 1072-1073,1208-1209,1220,1279,1427
+  s_56f6d0e466a12a::t_472bfefc97873f 21
+crates/recon-app/src/view.rs
+  s_56f6d0e466a12a::t_1fb3384af2f31d 211,314,329-330,332,366-369,377-378,498-502,528-534,569,571,641,648,705-706
+  s_56f6d0e466a12a::t_bf5210b8b6ae25 18,396
+crates/recon-app/src/theme.rs
+  s_56f6d0e466a12a::t_f4441f14dcdb80 34-35
+  s_56f6d0e466a12a::t_1fb3384af2f31d 3-6,31-33,36-43,45-48,50-58,62,92-101,167-175,179-181,190,199
+crates/recon-app/src/timeline.rs
+  s_56f6d0e466a12a::t_1fb3384af2f31d 567,675-676,704-705
+  s_56f6d0e466a12a::t_bf5210b8b6ae25 25
+crates/recon-app/src/guide.rs
+  s_56f6d0e466a12a::t_472bfefc97873f 23
+  s_56f6d0e466a12a::t_f4441f14dcdb80 1667
+  s_56f6d0e466a12a::t_1fb3384af2f31d 1589,1591-1592,1668
+  s_56f6d0e466a12a::t_da172d4fbf5807 1482,1495,1584,1587
+crates/recon-app/src/cards.rs
+  s_56f6d0e466a12a::t_f4441f14dcdb80 301-305
+mvp-plan.md
+  s_56f6d0e466a12a::t_c468f47d2d3001 814
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "de288298bfc01a340f2d8a93ef4414dd94b92e3b",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
