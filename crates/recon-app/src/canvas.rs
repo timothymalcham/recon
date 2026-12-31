@@ -746,6 +746,8 @@ impl MapView {
         if self.code_open() {
             self.show_code();
         }
+        // What comes before the next frame, a key or a step of a script, finds the new map laid out.
+        self.lay_out();
     }
 
     /// Finds an item by the key it had, reading its file's symbols if it is one.
