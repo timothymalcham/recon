@@ -20,6 +20,8 @@ use crate::tree::{Card, DOT, Kind, Plan, Row, Slab};
 const SLIDE: f32 = 22.0;
 /// How much of each end of an edge has no lines leaving it.
 const CLEAR: f32 = 0.27;
+/// How far they go straight out from it before they turn.
+const OUT: f32 = 6.0;
 /// The words on what is new start to come this far through.
 const HANDOVER: f32 = 0.3;
 
@@ -440,8 +442,8 @@ impl MapView {
             // Those that go furthest turn first, which keeps them apart on a
             // long way up or down. On a short one they turn midway.
             let furthest = middles().map(|y| (y - leaves(y)).abs()).fold(1.0, f32::max);
-            let steep = (furthest / (x2 - x0).max(1.0) / 4.0).min(1.0);
-            let bend = |y: f32| 0.5 + steep * (0.2 - 0.5 * (y - leaves(y)).abs() / furthest);
+            let steep = (furthest / (x2 - x0 - OUT).max(1.0) / 4.0).min(1.0);
+            let bend = |y: f32| 0.5 + steep * (0.2 - 0.38 * (y - leaves(y)).abs() / furthest);
             let (mut grey, mut green) = (Vec::new(), None);
             for row in &card.rows {
                 let at = self.row_now(card, row).0;
@@ -450,7 +452,7 @@ impl MapView {
                     continue;
                 }
                 let size = self.look_of(card, row).dot.0;
-                let line = Curve { from: (x0, area.y + leaves(y)), turns: (x0, x2), bend: bend(y), to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
+                let line = Curve { from: (x0, area.y + leaves(y)), turns: (x0 + OUT, x2), bend: bend(y), to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
                 if row.open { green = Some(line) } else { grey.push(line) }
             }
             // A new card's lines are drawn from what was opened to what is in it.
@@ -459,6 +461,9 @@ impl MapView {
                 curves(window, &grey, 1.0, col(WIRE, alpha * 0.85));
                 green.iter().for_each(|&line| curves(window, &[line], 1.5, col(ACCENT, alpha)));
             });
+            // The edge they leave from, over where they meet it.
+            let body = Rect { x: from_card.x, w: from_card.w, ..before.body };
+            clipped(window, &off(area, &body), |window| surface::side(window, &off(area, &from), 5.0, 2.0, col(SOFT, 0.75 * alpha * seen)));
         }
     }
 }

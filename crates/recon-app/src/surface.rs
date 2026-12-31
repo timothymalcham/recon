@@ -38,6 +38,13 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
     }
 }
 
+/// The right side of a surface drawn over it as a line, round its corners.
+pub fn side(window: &mut Window, r: &Rect, radius: f32, width: f32, color: Hsla) {
+    let none = px(0.0);
+    let edge = Edges { top: none, bottom: none, left: none, right: px(width) };
+    window.paint_quad(quad(bounds(r), px(radius.min(r.h / 2.0)), transparent_black(), edge, color, BorderStyle::Solid));
+}
+
 /// How tall a button is.
 pub const BUTTON_H: f32 = 30.0;
 
