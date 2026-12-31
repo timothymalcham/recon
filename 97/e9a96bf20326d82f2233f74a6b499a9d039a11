@@ -1,0 +1,28 @@
+crates/recon-app/src/cards.rs
+  s_56f6d0e466a12a::t_365de1f68c809b 94-102,319,322-326,332-333,343-359,379
+mvp-plan.md
+  s_56f6d0e466a12a::t_ea56d7dded7cdf 898,908
+  s_56f6d0e466a12a::t_6cda9289363624 909
+crates/recon-app/src/tree.rs
+  s_56f6d0e466a12a::t_365de1f68c809b 26,29-32,279-300,303-312,405-406,423-424,426-427,429,431-433,473,475-477,483-485,487,603-622
+  s_56f6d0e466a12a::t_a817d3cd78ca58 425,428,430,434-436
+  s_56f6d0e466a12a::t_3580a3dade1a26 27-28,301-302,437,623
+crates/recon-app/src/canvas.rs
+  s_56f6d0e466a12a::t_491247eae848e5 720-721,723
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "97e9a96bf20326d82f2233f74a6b499a9d039a11",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
