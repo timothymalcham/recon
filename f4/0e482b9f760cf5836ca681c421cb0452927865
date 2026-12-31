@@ -1,0 +1,19 @@
+crates/recon-app/src/cards.rs
+  s_56f6d0e466a12a::t_e554c8425fff7d 21-22,432-434
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f40e482b9f760cf5836ca681c421cb0452927865",
+  "prompts": {},
+  "sessions": {
+    "s_56f6d0e466a12a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "74a285f1-08c0-4485-8801-b0152e51e4f3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Timothy Malcham <timothymalcham@gmail.com>"
+    }
+  }
+}
