@@ -717,7 +717,10 @@ impl MapView {
         }
         self.saved = saved;
         self.hover = None;
+        // Nor is there a way from the old map to the new: something may be
+        // opened before this one is laid out, and would set out from there.
         self.turn = None;
+        self.plan = Plan::default();
         self.stale = Some(false);
         self.apply_notes();
         self.chat.suggestions = self.suggestions();

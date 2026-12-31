@@ -91,6 +91,15 @@ impl MapView {
         }
     }
 
+    /// How far what is listed on a card stands off it. The packages do beside
+    /// what is open, and come down again when they have the window.
+    fn stands(&self, card: &Card) -> f32 {
+        let now = |kind: Kind| if kind == Kind::First { 1.0 } else { 0.0 };
+        let to = now(card.kind);
+        let from = self.turned().and_then(|(turn, t)| Some((turn.from.cards.iter().find(|c| (c.of, c.group) == (card.of, card.group))?, t)));
+        from.map_or(to, |(from, t)| now(from.kind) * (1.0 - t) + to * t)
+    }
+
     fn slab_now(&self, slab: &Slab) -> (Rect, f32) {
         let Some((turn, t)) = self.turned() else { return (slab.rect, 1.0) };
         match turn.slabs.get(&(slab.of, slab.part)) {
@@ -307,14 +316,21 @@ impl MapView {
         let pen = &self.pen;
         let look = self.look_of(card, row);
         let over = self.hover == Some(row.part) && !self.playing();
+        let stands = self.stands(card);
         if row.open {
             raise(window, &r, L3, 5.0, alpha);
+        } else if stands > 0.0 {
+            raise(window, &r, L2, 5.0, alpha * stands);
+            if over {
+                raise(window, &r, L3, 5.0, alpha * 0.6);
+            }
         } else if over {
             raise(window, &r, L2, 5.0, alpha);
         } else if row.band {
             round(window, &r, 5.0, col(BAND, alpha));
         }
-        let y = r.y + ((r.h - BODY.line) / 2.0).floor();
+        // In the middle of a row, and at the top of anything taller.
+        let y = r.y + ((r.h - BODY.line) / 2.0).floor().min(9.0);
         let small = y + 1.5;
         let left = r.x + 10.0;
         // Where words go is worked out for where the row will be.
@@ -324,7 +340,23 @@ impl MapView {
         let said = look.said.iter().map(|s| SharedString::from(s.clone())).find(|s| own.min(card.name_w) + 12.0 + pen.width(s, Face::Plain, SMALL, window) <= room);
         let said_w = said.as_ref().map_or(0.0, |s| pen.width(s, Face::Plain, SMALL, window) + 12.0);
         // What it is for has a column of its own, where there is room for one.
-        let about = (card.wide() && (card.kind != Kind::Home || card.slabs.iter().all(|s| s.rect.y > row.rect.y || s.rect.y + s.rect.h <= row.rect.y))).then(|| self.told_of(row.part)).flatten();
+        // On something tall that is under its name, over as many lines as it takes.
+        let tall = card.kind == Kind::First && row.rect.h >= 56.0;
+        if let Some((about, seen)) = tall.then(|| self.told_of(row.part)).flatten() {
+            let most = (((row.rect.h - 38.0) / SMALL.line) as usize).clamp(1, 4);
+            let mut lines = pen.wrap(&about, Face::Plain, SMALL, room, window);
+            if lines.len() > most {
+                let rest = lines.split_off(most - 1).join(" ");
+                lines.push(pen.fit(&rest, Face::Plain, SMALL, room, window));
+            }
+            clipped(window, &r, |window| {
+                for (n, line) in lines.iter().enumerate() {
+                    let line = pen.fit(line, Face::Plain, SMALL, room, window);
+                    pen.text(&line, Face::Plain, left, y + BODY.line + 3.0 + n as f32 * SMALL.line, SMALL, col(SOFT, alpha * seen * stands), window, cx);
+                }
+            });
+        }
+        let about = (!tall && card.wide() && (card.kind != Kind::Home || card.slabs.iter().all(|s| s.rect.y > row.rect.y || s.rect.y + s.rect.h <= row.rect.y))).then(|| self.told_of(row.part)).flatten();
         let beside = card.slabs.iter().any(|s| s.rect.y == row.rect.y);
         let names = if about.is_some() || beside { card.name_w.min(room - said_w) } else { room - said_w };
         let name = pen.fit_ends(&row.name, face, BODY, names - if about.is_some() || beside { 8.0 } else { 0.0 }, window);
@@ -344,7 +376,7 @@ impl MapView {
         // The dot its line ends in stands beside it. The packages have no
         // lines to them, and only those that matter now have a dot.
         let (size, tint) = look.dot;
-        let middle = r.y + r.h / 2.0;
+        let middle = y + BODY.line / 2.0;
         match card.kind {
             Kind::Inner => {
                 let x = area.x + card_now.x + DOT;
