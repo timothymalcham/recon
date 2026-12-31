@@ -38,10 +38,25 @@ pub fn raise(window: &mut Window, r: &Rect, level: Tint, radius: f32, alpha: f32
     }
 }
 
-/// The surface of what is picked or open, which is the accent, as the wires that lead
-/// to it are. What is written on it is in the [`inks`] for that.
+/// What is picked or open is lit from its edges: all of the accent there, and
+/// less of it further in, until there is only the surface it has anyway. This
+/// goes over that surface, and under what is written on it.
 pub fn pick(window: &mut Window, r: &Rect, radius: f32, alpha: f32) {
-    edged(window, r, radius, col(ACCENT, alpha), col(PRIMARY_TOP, alpha), col(PRIMARY_LOW, alpha));
+    if alpha > 0.004 {
+        let corners: Corners<Pixels> = px(radius.min(r.h / 2.0)).into();
+        // One that falls off fast, and one that goes on toward the middle,
+        // further in what is larger.
+        let far = (r.h.min(r.w) * 0.2).clamp(4.0, 22.0);
+        let lit = |blur: f32, strength: f32| BoxShadow {
+            color: col(ACCENT, strength * alpha),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(blur),
+            spread_radius: px(0.0),
+            inset: true,
+        };
+        window.paint_inset_shadows(bounds(r), corners, &[lit(far, 0.55), lit(3.0, 0.9)]);
+        window.paint_quad(quad(bounds(r), corners, transparent_black(), px(1.0), col(ACCENT, alpha), BorderStyle::Solid));
+    }
 }
 
 /// How tall a button is.

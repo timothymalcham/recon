@@ -1,15 +1,16 @@
 //! The colours. Surfaces are greys that get lighter the higher they sit,
 //! each with a light top edge and a dark bottom one, as if lit from above.
 //! There are two greys for text, and one orange for code that writes to a
-//! database. Green is where the reader is and what to do next: what is picked,
-//! the way to it, and the main thing to press. Nothing else has a colour.
+//! database. Green is where the reader is and what to do next: what
+//! is edged with it is picked, and what is filled with it is the main thing to
+//! press. Nothing else has a colour.
 //!
 //! A colour is named here and looked up by [`col`] in the palette in use, so
 //! nothing that draws needs to know whether that is the light one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{Hsla, Rgba, rgb};
+use gpui::{Hsla, rgb};
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -27,7 +28,7 @@ pub fn is_light() -> bool {
 pub struct Tint(usize);
 
 /// The dark value and the light one.
-const PALETTE: [(u32, u32); 26] = [
+const PALETTE: [(u32, u32); 24] = [
     (0x050607, 0xb0b8c3),
     (0x16181c, 0xcfd5dd),
     (0x26282d, 0xe5e9ee),
@@ -52,8 +53,6 @@ const PALETTE: [(u32, u32); 26] = [
     (0xa4f7c4, 0x2bd970),
     (0xc8fbdc, 0x86edae),
     (0x3aa368, 0x008f39),
-    (0x1b4a30, 0x07351a),
-    (0x6e2600, 0x5e2000),
 ];
 
 /// The surfaces, lowest first: the ground, the panels, what stands on a
@@ -70,7 +69,7 @@ pub const LOW: Tint = Tint(9);
 /// What is read, and what is only glanced at.
 pub const TEXT: Tint = Tint(10);
 pub const SOFT: Tint = Tint(11);
-/// Where the reader is: what is picked, wires already travelled, the caret.
+/// Where the reader is: rings, wires already travelled, the caret.
 pub const ACCENT: Tint = Tint(12);
 /// The accent as the colour of small text, which the light one is too light for.
 pub const ACCENT_TEXT: Tint = Tint(13);
@@ -85,33 +84,13 @@ pub const SHADOW: Tint = Tint(17);
 pub const WRITES_MARK: Tint = Tint(18);
 /// Every other row of a list, so that the eye keeps to one across a card.
 pub const BAND: Tint = Tint(19);
-/// What is read on the accent.
+/// What is written on the accent.
 pub const ON_ACCENT: Tint = Tint(20);
 /// The one thing to press that matters most, which is the accent: under the
 /// pointer, and its edges above and below.
 pub const PRIMARY_OVER: Tint = Tint(21);
 pub const PRIMARY_TOP: Tint = Tint(22);
 pub const PRIMARY_LOW: Tint = Tint(23);
-
-/// What words are written in: what is read, what is only glanced at, and what
-/// says that something is written to a database.
-#[derive(Clone, Copy)]
-pub struct Inks {
-    pub text: Tint,
-    pub soft: Tint,
-    pub writes: Tint,
-    /// The last of those where it is a dot.
-    pub mark: Tint,
-}
-
-/// The inks for something that may be picked, which are dark on the accent.
-pub fn inks(picked: bool) -> Inks {
-    if picked {
-        Inks { text: ON_ACCENT, soft: Tint(24), writes: Tint(25), mark: Tint(25) }
-    } else {
-        Inks { text: TEXT, soft: SOFT, writes: WRITES, mark: WRITES_MARK }
-    }
-}
 
 /// The top edge of a surface.
 pub fn top_of(level: Tint) -> Tint {
@@ -123,13 +102,6 @@ pub fn col(tint: Tint, alpha: f32) -> Hsla {
     let mut color: Hsla = rgb(if is_light() { light } else { dark }).into();
     color.a = alpha;
     color
-}
-
-/// A colour part of the way from one to another.
-pub fn between(from: Tint, to: Tint, t: f32, alpha: f32) -> Hsla {
-    let (a, b) = (Rgba::from(col(from, 1.0)), Rgba::from(col(to, 1.0)));
-    let mix = |a: f32, b: f32| a + (b - a) * t.clamp(0.0, 1.0);
-    Rgba { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: alpha }.into()
 }
 
 /// The colour of a run of code. The words that are the same in every program
@@ -192,14 +164,10 @@ mod tests {
     }
 
     #[test]
-    fn words_can_be_read_on_the_accent() {
-        let Inks { text, soft, writes, mark } = inks(true);
+    fn a_name_can_be_read_on_the_accent() {
         for look in 0..2 {
-            for ink in [text, soft, writes, mark] {
-                for on in [ACCENT, PRIMARY_OVER] {
-                    let ratio = contrast(both(ink)[look], both(on)[look]);
-                    assert!(ratio >= 4.5, "{ink:?} on {on:?}: {ratio:.2}");
-                }
+            for on in [ACCENT, PRIMARY_OVER] {
+                assert!(contrast(both(ON_ACCENT)[look], both(on)[look]) >= 4.5);
             }
         }
     }

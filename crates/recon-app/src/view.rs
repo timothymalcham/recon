@@ -210,20 +210,18 @@ impl MapView {
             if on > 0.0 {
                 surface::pick(window, &r, 6.0, alpha * on);
             }
-            let to = inks(true);
-            let (text, soft) = (between(TEXT, to.text, on, alpha), between(SOFT, to.soft, on, alpha));
             let number: SharedString = (n + 1).to_string().into();
             let x = r.x + 12.0;
-            pen.text(&number, Face::Strong, x, r.y + 10.0, BODY, between(SOFT, to.text, on, alpha), window, cx);
+            pen.text(&number, Face::Strong, x, r.y + 10.0, BODY, col(if on > 0.5 { ACCENT_TEXT } else { SOFT }, alpha), window, cx);
             let x = x + if steps > 9 { 26.0 } else { 20.0 };
             let room = r.x + r.w - 12.0 - x;
             let name = pen.fit(&card.name, Face::Strong, BODY, room, window);
-            pen.text(&name, Face::Strong, x, r.y + 10.0, BODY, text, window, cx);
+            pen.text(&name, Face::Strong, x, r.y + 10.0, BODY, col(TEXT, alpha), window, cx);
             let place = if card.guess { format!("{}, by name only", card.place) } else { card.place.to_string() };
             let place = pen.fit(&place, Face::Plain, SMALL, room, window);
-            pen.text(&place, Face::Plain, x, r.y + 30.0, SMALL, soft, window, cx);
+            pen.text(&place, Face::Plain, x, r.y + 30.0, SMALL, col(SOFT, alpha), window, cx);
             let call = pen.fit_call(&card.call, card.reach, SMALL, room, window);
-            pen.text(&call, Face::Code, x, r.y + 51.0, SMALL, soft, window, cx);
+            pen.text(&call, Face::Code, x, r.y + 51.0, SMALL, col(SOFT, alpha), window, cx);
             hot.push((r, Hot::Step(n)));
         }
         if !way.ends.is_empty() {
@@ -497,14 +495,12 @@ impl MapView {
         }
         if let Some(said) = ways {
             let r = Rect { x: x + if plain { 14.0 } else { 8.0 }, y, w: ways_w, h: BUTTON_H };
+            button(window, &r, self.hot_hover == Some(Hot::Ways), 1.0);
             if self.guide.ways_open {
                 surface::pick(window, &r, 6.0, 1.0);
-            } else {
-                button(window, &r, self.hot_hover == Some(Hot::Ways), 1.0);
             }
-            let inks = inks(self.guide.ways_open);
-            pen.text(&said, Face::Plain, r.x + 12.0, y + 6.0, BODY, col(inks.text, 1.0), window, cx);
-            surface::chevron(window, r.x + r.w - 15.0, y + BUTTON_H / 2.0 + 0.5, true, col(inks.soft, 1.0));
+            pen.text(&said, Face::Plain, r.x + 12.0, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
+            surface::chevron(window, r.x + r.w - 15.0, y + BUTTON_H / 2.0 + 0.5, true, col(SOFT, 1.0));
             self.hot.push((r, Hot::Ways));
         }
     }
@@ -575,7 +571,7 @@ impl MapView {
                     } else if over {
                         round(window, &t, 6.0, col(L2, 1.0));
                     }
-                    self.pen.text(&label, Face::Plain, t.x + 14.0, t.y + 6.0, BODY, col(if self.side == side { ON_ACCENT } else if over { TEXT } else { SOFT }, 1.0), window, cx);
+                    self.pen.text(&label, Face::Plain, t.x + 14.0, t.y + 6.0, BODY, col(if self.side == side || over { TEXT } else { SOFT }, 1.0), window, cx);
                     self.hot.push((t, Hot::Show(side)));
                     x += w + 4.0;
                 }
@@ -652,7 +648,7 @@ impl MapView {
                 }
                 let name: SharedString = name.to_string().into();
                 let wide = pen.width(&name, Face::Plain, BODY, window);
-                pen.text(&name, Face::Plain, at.x + (at.w - wide) / 2.0, at.y + 6.0, BODY, col(if *chosen { ON_ACCENT } else { SOFT }, 1.0), window, cx);
+                pen.text(&name, Face::Plain, at.x + (at.w - wide) / 2.0, at.y + 6.0, BODY, col(if *chosen { TEXT } else { SOFT }, 1.0), window, cx);
                 hits.push((at, *hit));
             }
             *row += 76.0;

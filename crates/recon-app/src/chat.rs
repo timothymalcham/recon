@@ -1280,12 +1280,11 @@ impl Chat {
                 } else if ink.over(&hit) {
                     round(window, &at, 6.0, col(L4, 1.0));
                 }
-                let inks = inks(on);
                 let right = at.x + at.w - 10.0;
-                let near_w = pen.text_to(&pen.fit(near, Face::Plain, SMALL, at.w * 0.5, window), Face::Plain, right, at.y + 9.0, SMALL, col(inks.soft, 1.0), window, cx);
+                let near_w = pen.text_to(&pen.fit(near, Face::Plain, SMALL, at.w * 0.5, window), Face::Plain, right, at.y + 9.0, SMALL, col(SOFT, 1.0), window, cx);
                 let face = if on { Face::Strong } else { Face::Plain };
                 let name = pen.fit(&subject.name, face, BODY, right - near_w - 12.0 - at.x - 10.0, window);
-                pen.text(&name, face, at.x + 10.0, at.y + 8.0, BODY, col(inks.text, 1.0), window, cx);
+                pen.text(&name, face, at.x + 10.0, at.y + 8.0, BODY, col(TEXT, 1.0), window, cx);
                 ink.hits.push((at, hit));
             }
             scrollbar(window, &list, all, scroll);
@@ -1429,7 +1428,6 @@ impl Line {
         } else if over {
             round(window, r, 6.0, col(L3, 1.0));
         }
-        let inks = inks(self.on);
         let x = r.x + if self.inside { 24.0 } else { 10.0 };
         let right = r.x + r.w - 14.0;
         let face = if self.strong || self.on { Face::Strong } else { Face::Plain };
@@ -1437,11 +1435,11 @@ impl Line {
         let room = right - 12.0 - x;
         // The end of a path is what tells it from the others.
         let name = if self.inside { pen.fit_end(&self.name, face, BODY, room, window) } else { pen.fit(&self.name, face, BODY, room, window) };
-        pen.text(&name, face, x, y, BODY, col(if self.inside && !over { inks.soft } else { inks.text }, 1.0), window, cx);
+        pen.text(&name, face, x, y, BODY, col(if self.inside && !over { SOFT } else { TEXT }, 1.0), window, cx);
         for (i, line) in self.more.iter().enumerate() {
-            pen.text(line, Face::Plain, x, y + (i + 1) as f32 * LINE, BODY, col(inks.soft, 1.0), window, cx);
+            pen.text(line, Face::Plain, x, y + (i + 1) as f32 * LINE, BODY, col(SOFT, 1.0), window, cx);
         }
-        chevron(window, right, r.y + r.h / 2.0, self.on && matches!(self.hit, Hit::Act(Act::Domain(_))), col(if over { inks.text } else { inks.soft }, 1.0));
+        chevron(window, right, r.y + r.h / 2.0, self.on && matches!(self.hit, Hit::Act(Act::Domain(_))), col(if over { TEXT } else { SOFT }, 1.0));
         ink.hits.push((*r, self.hit.clone()));
     }
 }

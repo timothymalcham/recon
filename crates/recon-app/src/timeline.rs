@@ -575,14 +575,13 @@ impl Timeline {
                 }
                 let when: SharedString = if by_month { history::month(row.day) } else { history::date(row.day) }.into();
                 pen.text_to(&when, Face::Plain, line_x - 14.0, top + 1.0, SMALL, col(if lit { TEXT } else { SOFT }, a), window, cx);
-                let inks = inks(chosen);
                 // The mark on the line, which stops at it.
                 dot(window, line_x, top + 9.0, 13.0, col(L0, a));
                 dot(window, line_x, top + 9.0, 7.0, col(if chosen { ACCENT } else { WIRE }, a));
-                pen.text(&pen.fit(&row.title, Face::Strong, BODY, tw, window), Face::Strong, tx, top, BODY, col(inks.text, a), window, cx);
+                pen.text(&pen.fit(&row.title, Face::Strong, BODY, tw, window), Face::Strong, tx, top, BODY, col(TEXT, a), window, cx);
                 let mut y = top + 20.0;
                 for line in &l.about {
-                    pen.text(line, Face::Plain, tx, y, BODY, col(inks.text, a), window, cx);
+                    pen.text(line, Face::Plain, tx, y, BODY, col(TEXT, a), window, cx);
                     y += LINE;
                 }
                 if !l.chips.is_empty() {
@@ -594,7 +593,7 @@ impl Timeline {
                         if c.there {
                             raise(window, &chip, if over { L4 } else { L3 }, 4.0, a);
                         }
-                        pen.text(&c.name, Face::Plain, chip.x + 8.0, chip.y + 2.0, SMALL, col(if c.there { TEXT } else { inks.soft }, a), window, cx);
+                        pen.text(&c.name, Face::Plain, chip.x + 8.0, chip.y + 2.0, SMALL, col(if c.there { TEXT } else { SOFT }, a), window, cx);
                         if c.there && chip.y >= body.y && chip.y + chip.h <= body.y + body.h {
                             self.hits.push((chip, Hit::Part(n, c.part)));
                         }
@@ -602,7 +601,7 @@ impl Timeline {
                     y += l.chip_lines as f32 * CHIP;
                 }
                 if !row.note.is_empty() {
-                    pen.text(&pen.fit(&row.note, Face::Plain, SMALL, tw, window), Face::Plain, tx, y, SMALL, col(inks.soft, a), window, cx);
+                    pen.text(&pen.fit(&row.note, Face::Plain, SMALL, tw, window), Face::Plain, tx, y, SMALL, col(SOFT, a), window, cx);
                 }
             }
             scrollbar(window, &body, self.height, self.scroll);
