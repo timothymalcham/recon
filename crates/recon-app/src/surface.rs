@@ -113,6 +113,8 @@ pub struct Curve {
     pub from: (f32, f32),
     /// Where it starts to turn, and where it has.
     pub turns: (f32, f32),
+    /// How far between those it does most of its turning: 0.5 is midway.
+    pub bend: f32,
     pub to: (f32, f32),
 }
 
@@ -123,7 +125,7 @@ pub fn curves(window: &mut Window, lines: &[Curve], width: f32, color: Hsla) {
     let at = |x: f32, y: f32| point(px(x), px(y));
     for line in lines {
         let ((x0, y0), (x1, x2), (x3, y3)) = (line.from, line.turns, line.to);
-        let middle = (x1 + x2) / 2.0;
+        let middle = x1 + (x2 - x1) * line.bend;
         path.move_to(at(x0, y0));
         path.line_to(at(x1, y0));
         path.cubic_bezier_to(at(x2, y3), at(middle, y0), at(middle, y3));

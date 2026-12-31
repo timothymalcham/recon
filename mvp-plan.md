@@ -896,7 +896,7 @@ Not done: at the smallest window size a block with a long name can still have it
 
 - **The whole repository is a few cards**: the apps, what the apps use, what everything uses. Each package is a row with its name, what it is for, and a strip of boxes to scale for what is in it.
 - **Beside what is open, the packages fill the height of the window** and each is a card as tall as it has lines of code, on one scale down the whole column. None is shorter than its name, so the smallest are drawn larger than they are. A tall one says what it is for under its name. Where there are too many to fit, the largest is three rows tall and the column scrolls. (Added after the rest of this phase.)
-- **Opening something puts a card for it to the right**, with a curved line to each row on it, and what it came from stays at the left. The way taken is green. Up to four cards stand side by side; the way further up is in the trail.
+- **Opening something puts a card for it to the right**, with a curved line to each row on it that leaves from its own place down the edge of what was opened, and what it came from stays at the left. The way taken is green. Up to four cards stand side by side; the way further up is in the trail.
 - **Rows are in the order the code uses itself**: what uses the others first, what is used by them last. Where things use each other in a circle, the weakest link is ignored for this, so the order there is a judgement. A file lists its types, then its functions, then its values.
 - **What something has to do with the rest is on every card at once.** Whatever is open, all that it uses has a green dot and all that uses it a white one, in its own package and in the others.
 - **"40 more" is a row that opens the rest in place**, and the card scrolls.

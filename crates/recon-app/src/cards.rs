@@ -423,13 +423,21 @@ impl MapView {
             let Some((before, open)) = self.plan.cards.iter().find_map(|c| Some((c, c.open_row().filter(|r| r.part == Part::of(card.of))?))) else { continue };
             let ((from, _), (from_card, _), (to, seen)) = (self.row_now(before, open), self.card_now(before), self.card_now(card));
             let edge = area.x + from_card.x + from_card.w;
-            // What is open may have been scrolled out of sight. Its lines then
-            // come from the end of the card it went past.
-            let middle = from.y + from.h / 2.0;
-            let y0 = middle.clamp(before.body.y.max(from_card.y + 8.0), (before.body.y + before.body.h).min(from_card.y + from_card.h - 8.0));
-            let x0 = if y0 == middle { area.x + from.x + from.w } else { edge };
             let x2 = area.x + to.x + 6.0;
+            // How much of the edge of what is open is in view. Scrolled out of
+            // sight, its lines come from the end of the card it went past.
+            let (top, end) = (before.body.y.max(from_card.y + 8.0), (before.body.y + before.body.h).min(from_card.y + from_card.h - 8.0));
+            let (lo, hi) = ((from.y + 7.0).clamp(top, end.max(top)), (from.y + from.h - 7.0).clamp(top, end.max(top)));
+            let x0 = if hi > lo { area.x + from.x + from.w } else { edge };
             let shown = |y: f32| y >= card.body.y - 1.0 && y <= card.body.y + card.body.h + 1.0;
+            // They leave side by side down that edge, in the order they arrive.
+            let middles = || card.rows.iter().map(|row| self.row_now(card, row).0).map(|at| at.y + at.h / 2.0).filter(|&y| shown(y));
+            let leaves = spread((lo, hi), (middles().fold(f32::MAX, f32::min), middles().fold(f32::MIN, f32::max)));
+            // Those that go furthest turn first, which keeps them apart on a
+            // long way up or down. On a short one they turn midway.
+            let furthest = middles().map(|y| (y - leaves(y)).abs()).fold(1.0, f32::max);
+            let steep = (furthest / (x2 - x0).max(1.0) / 4.0).min(1.0);
+            let bend = |y: f32| 0.5 + steep * (0.2 - 0.5 * (y - leaves(y)).abs() / furthest);
             let (mut grey, mut green) = (Vec::new(), None);
             for row in &card.rows {
                 let at = self.row_now(card, row).0;
@@ -438,23 +446,51 @@ impl MapView {
                     continue;
                 }
                 let size = self.look_of(card, row).dot.0;
-                let line = Curve { from: (x0, area.y + y0), turns: (edge, x2), to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
+                let line = Curve { from: (x0, area.y + leaves(y)), turns: (x0, x2), bend: bend(y), to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
                 if row.open { green = Some(line) } else { grey.push(line) }
             }
             // A new card's lines are drawn from what was opened to what is in it.
             let clip = Rect { x: x0 - 2.0, y: area.y, w: (area.x + to.x + DOT - x0 + 4.0) * if seen < 1.0 { t } else { 1.0 }, h: area.h };
             clipped(window, &clip, |window| {
                 curves(window, &grey, 1.0, col(WIRE, alpha * 0.85));
-                match green {
-                    Some(line) => curves(window, &[line], 1.5, col(ACCENT, alpha)),
-                    None => surface::fill(window, &Rect { x: x0, y: area.y + y0 - 0.75, w: edge - x0, h: 1.5 }, col(ACCENT, alpha)),
-                }
+                green.iter().for_each(|&line| curves(window, &[line], 1.5, col(ACCENT, alpha)));
             });
         }
     }
 }
 
+/// Where along an edge a line leaves for somewhere among `to`. They are as far
+/// apart as where they go if there is room for that, and as near level as can be.
+fn spread(edge: (f32, f32), to: (f32, f32)) -> impl Fn(f32) -> f32 {
+    let (room, wanted) = (edge.1 - edge.0, (to.1 - to.0).max(0.0));
+    let part = if wanted > room { room / wanted } else { 1.0 };
+    let start = to.0.clamp(edge.0, (edge.1 - wanted * part).max(edge.0));
+    move |y| start + (y - to.0) * part
+}
+
 /// A place on the map, in the window.
 fn off(area: &Rect, r: &Rect) -> Rect {
     Rect { x: area.x + r.x, y: area.y + r.y, ..*r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_leave_side_by_side() {
+        // More than the edge has room for: they have all of it.
+        let at = spread((100.0, 200.0), (50.0, 850.0));
+        assert_eq!((at(50.0), at(450.0), at(850.0)), (100.0, 150.0, 200.0));
+        // Room for them as they are: level where they can be, and at an end if not.
+        let at = spread((100.0, 200.0), (120.0, 170.0));
+        assert_eq!((at(120.0), at(170.0)), (120.0, 170.0));
+        let at = spread((400.0, 500.0), (120.0, 170.0));
+        assert_eq!((at(120.0), at(170.0)), (400.0, 450.0));
+        let at = spread((100.0, 200.0), (820.0, 870.0));
+        assert_eq!((at(820.0), at(870.0)), (150.0, 200.0));
+        // Out of sight, or only one of them.
+        assert_eq!(spread((100.0, 100.0), (20.0, 700.0))(300.0), 100.0);
+        assert_eq!(spread((100.0, 200.0), (150.0, 150.0))(150.0), 150.0);
+    }
 }
