@@ -388,22 +388,18 @@ impl MapView {
             let x0 = if hi > lo { area.x + from.x + from.w } else { edge };
             let shown = |y: f32| y >= card.body.y - 1.0 && y <= card.body.y + card.body.h + 1.0;
             // They leave side by side down that edge, in the order they arrive.
-            let middles = || card.rows.iter().map(|row| self.row_now(card, row).0).map(|at| arrives(&at)).filter(|&y| shown(y));
-            let leaves = spread((lo, hi), (middles().fold(f32::MAX, f32::min), middles().fold(f32::MIN, f32::max)));
+            let rows: Vec<(&Row, f32)> = card.rows.iter().map(|row| (row, arrives(&self.row_now(card, row).0))).filter(|&(_, y)| shown(y)).collect();
+            let ends = rows.first().map_or((0.0, 0.0), |first| (first.1, rows[rows.len() - 1].1));
+            let leaves = spread((lo, hi), ends, rows.len());
             // Those that go furthest turn first, which keeps them apart on a
             // long way up or down. On a short one they turn midway.
-            let furthest = middles().map(|y| (y - leaves(y)).abs()).fold(1.0, f32::max);
+            let furthest = rows.iter().enumerate().map(|(n, row)| (row.1 - leaves(n)).abs()).fold(1.0, f32::max);
             let steep = (furthest / (x2 - x0 - OUT).max(1.0) / 4.0).min(1.0);
-            let bend = |y: f32| 0.5 + steep * (0.2 - 0.38 * (y - leaves(y)).abs() / furthest);
             let (mut grey, mut green) = (Vec::new(), None);
-            for row in &card.rows {
-                let at = self.row_now(card, row).0;
-                let y = arrives(&at);
-                if !shown(y) {
-                    continue;
-                }
+            for (n, &(row, y)) in rows.iter().enumerate() {
                 let size = self.look_of(card, row).dot.0;
-                let line = Curve { from: (x0, area.y + leaves(y)), turns: (x0 + OUT, x2), bend: bend(y), to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
+                let bend = 0.5 + steep * (0.2 - 0.38 * (y - leaves(n)).abs() / furthest);
+                let line = Curve { from: (x0, area.y + leaves(n)), turns: (x0 + OUT, x2), bend, to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
                 if row.open { green = Some(line) } else { grey.push(line) }
             }
             // A new card's lines are drawn from what was opened to what is in it.
@@ -427,13 +423,15 @@ fn arrives(row: &Rect) -> f32 {
     row.y + words(row.h) + BODY.line / 2.0
 }
 
-/// Where along an edge a line leaves for somewhere among `to`. They are as far
-/// apart as where they go if there is room for that, and as near level as can be.
-fn spread(edge: (f32, f32), to: (f32, f32)) -> impl Fn(f32) -> f32 {
-    let (room, wanted) = (edge.1 - edge.0, (to.1 - to.0).max(0.0));
-    let part = if wanted > room { room / wanted } else { 1.0 };
-    let start = to.0.clamp(edge.0, (edge.1 - wanted * part).max(edge.0));
-    move |y| start + (y - to.0) * part
+/// Where along an edge each of `count` lines leaves for somewhere among `to`.
+/// They are all as far apart as each other, however unevenly they arrive, over
+/// as long a stretch as they arrive on if there is room for that, and as near
+/// level with it as can be.
+fn spread(edge: (f32, f32), to: (f32, f32), count: usize) -> impl Fn(usize) -> f32 {
+    let over = (to.1 - to.0).clamp(0.0, (edge.1 - edge.0).max(0.0));
+    let start = to.0.clamp(edge.0, (edge.1 - over).max(edge.0));
+    let apart = over / count.saturating_sub(1).max(1) as f32;
+    move |n| start + n as f32 * apart
 }
 
 /// A place on the map, in the window.
@@ -447,18 +445,17 @@ mod tests {
 
     #[test]
     fn lines_leave_side_by_side() {
-        // More than the edge has room for: they have all of it.
-        let at = spread((100.0, 200.0), (50.0, 850.0));
-        assert_eq!((at(50.0), at(450.0), at(850.0)), (100.0, 150.0, 200.0));
+        // More than the edge has room for: they have all of it, in even steps.
+        let at = spread((100.0, 200.0), (50.0, 850.0), 5);
+        assert_eq!([0, 1, 2, 3, 4].map(at), [100.0, 125.0, 150.0, 175.0, 200.0]);
         // Room for them as they are: level where they can be, and at an end if not.
-        let at = spread((100.0, 200.0), (120.0, 170.0));
-        assert_eq!((at(120.0), at(170.0)), (120.0, 170.0));
-        let at = spread((400.0, 500.0), (120.0, 170.0));
-        assert_eq!((at(120.0), at(170.0)), (400.0, 450.0));
-        let at = spread((100.0, 200.0), (820.0, 870.0));
-        assert_eq!((at(820.0), at(870.0)), (150.0, 200.0));
-        // Out of sight, or only one of them.
-        assert_eq!(spread((100.0, 100.0), (20.0, 700.0))(300.0), 100.0);
-        assert_eq!(spread((100.0, 200.0), (150.0, 150.0))(150.0), 150.0);
+        let ends = |edge, to| [0, 2].map(spread(edge, to, 3));
+        assert_eq!(ends((100.0, 200.0), (120.0, 170.0)), [120.0, 170.0]);
+        assert_eq!(ends((400.0, 500.0), (120.0, 170.0)), [400.0, 450.0]);
+        assert_eq!(ends((100.0, 200.0), (820.0, 870.0)), [150.0, 200.0]);
+        // Out of sight, or only one of them, or none.
+        assert_eq!(ends((100.0, 100.0), (20.0, 700.0)), [100.0, 100.0]);
+        assert_eq!(spread((100.0, 200.0), (150.0, 150.0), 1)(0), 150.0);
+        assert_eq!(spread((100.0, 200.0), (0.0, 0.0), 0)(0), 100.0);
     }
 }
