@@ -37,9 +37,10 @@ const TALL: f32 = 84.0;
 /// Less than this and it could not be told from the smallest.
 const TOLD: f32 = 44.0;
 const HEADING: f32 = 22.0;
-/// Where a list starts, from the left edge of its card, and what lines end at.
-pub const LIST: f32 = 28.0;
-pub const DOT: f32 = 18.5;
+/// Where a list starts, from the left edge of its card, which is where the name
+/// of the card does, and the middle of what lines end at.
+pub const LIST: f32 = 16.0;
+pub const DOT: f32 = 8.0;
 /// How far a row stands off the edges of its card.
 const INSET: f32 = 6.0;
 

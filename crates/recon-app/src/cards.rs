@@ -22,6 +22,10 @@ const SLIDE: f32 = 22.0;
 const CLEAR: f32 = 0.27;
 /// How far they go straight out from it before they turn.
 const OUT: f32 = 6.0;
+/// How large the dot is that a line ends in, and the light round that of what
+/// is open.
+const ACROSS: f32 = 7.0;
+const HALO: f32 = 13.0;
 /// The longest line of what something is for, where it has several.
 const MEASURE: f32 = 520.0;
 /// The words on what is new start to come this far through.
@@ -51,8 +55,8 @@ struct Look {
     /// At its right end, the first of these there is room for.
     said: Vec<String>,
     said_in: Tint,
-    /// The dot the line to it ends in: how large, and its colour.
-    dot: (f32, Tint),
+    /// The colour of the dot the line to it ends in.
+    dot: Tint,
 }
 
 /// So many files, and what they do.
@@ -154,12 +158,12 @@ impl MapView {
             Kind::Inner if last || (wide && (row.open || over)) => vec![lines(compact(row.size))],
             Kind::Inner => Vec::new(),
         };
-        let mut look = Look { name: if part.rest { SOFT } else { TEXT }, said: size, said_in: SOFT, dot: (3.0, WIRE) };
+        let mut look = Look { name: if part.rest { SOFT } else { TEXT }, said: size, said_in: SOFT, dot: WIRE };
         if row.test {
             look.said.insert(0, format!("{} of test code", lines(compact(row.size))));
         }
         if row.open {
-            look.dot = (10.0, ACCENT);
+            look.dot = ACCENT;
             look.said_in = TEXT;
         }
         if let Some((lit, of)) = &self.lit {
@@ -174,7 +178,7 @@ impl MapView {
                     look.said.splice(0..0, said);
                     look.said_in = tint;
                     if !row.open {
-                        look.dot = (6.0, mark);
+                        look.dot = mark;
                     }
                 }
                 None if !row.open => look.name = SOFT,
@@ -187,7 +191,7 @@ impl MapView {
         }
         match self.touched.get(&part) {
             Some(&(used, uses)) => {
-                look.dot = (6.0, if used >= uses { ACCENT } else { TEXT });
+                look.dot = if used >= uses { ACCENT } else { TEXT };
                 look.name = if part.rest { SOFT } else { TEXT };
                 if card.kind == Kind::First || wide {
                     look.said.splice(0..0, use_said(used, uses, over));
@@ -356,17 +360,16 @@ impl MapView {
         }
         // The dot its line ends in stands beside it. The packages have no
         // lines to them, and only those that matter now have a dot.
-        let (size, tint) = look.dot;
         let middle = y + BODY.line / 2.0;
         match card.kind {
             Kind::Inner => {
                 let x = area.x + card_now.x + DOT;
                 if row.open {
-                    dot(window, x, middle, 18.0, col(ACCENT, 0.22 * alpha));
+                    dot(window, x, middle, HALO, col(ACCENT, 0.3 * alpha));
                 }
-                dot(window, x, middle, size, col(tint, alpha));
+                dot(window, x, middle, ACROSS, col(look.dot, alpha));
             }
-            _ if size == 6.0 => dot(window, r.x + 4.0, middle, 5.0, col(tint, alpha)),
+            _ if !row.open && look.dot != WIRE => dot(window, r.x + 4.0, middle, 5.0, col(look.dot, alpha)),
             _ => {}
         }
     }
@@ -378,7 +381,7 @@ impl MapView {
             let Some((before, open)) = self.plan.cards.iter().find_map(|c| Some((c, c.open_row().filter(|r| r.part == Part::of(card.of))?))) else { continue };
             let ((from, _), (from_card, _), (to, seen)) = (self.row_now(before, open), self.card_now(before), self.card_now(card));
             let edge = area.x + from_card.x + from_card.w;
-            let x2 = area.x + to.x + 6.0;
+            let x2 = area.x + to.x - 2.0;
             // How much of the edge of what is open is in view. Scrolled out of
             // sight, its lines come from the end of the card it went past.
             let (top, end) = (before.body.y.max(from_card.y + 8.0), (before.body.y + before.body.h).min(from_card.y + from_card.h - 8.0));
@@ -397,9 +400,8 @@ impl MapView {
             let steep = (furthest / (x2 - x0 - OUT).max(1.0) / 4.0).min(1.0);
             let (mut grey, mut green) = (Vec::new(), None);
             for (n, &(row, y)) in rows.iter().enumerate() {
-                let size = self.look_of(card, row).dot.0;
                 let bend = 0.5 + steep * (0.2 - 0.38 * (y - leaves(n)).abs() / furthest);
-                let line = Curve { from: (x0, area.y + leaves(n)), turns: (x0 + OUT, x2), bend, to: (area.x + to.x + DOT - size / 2.0, area.y + y) };
+                let line = Curve { from: (x0, area.y + leaves(n)), turns: (x0 + OUT, x2), bend, to: (area.x + to.x + DOT - ACROSS / 2.0, area.y + y) };
                 if row.open { green = Some(line) } else { grey.push(line) }
             }
             // A new card's lines are drawn from what was opened to what is in it.
