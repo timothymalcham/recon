@@ -398,9 +398,9 @@ impl MapView {
         // The trail has the room it needs, if that leaves enough for the box.
         const FIELD: f32 = 200.0;
         let (trail, ways) = (self.trail(), self.ways_said());
-        let wide = trail.iter().enumerate().map(|(n, c)| self.crumb_w(c, n > 0, window)).sum::<f32>() + APART * (trail.len() - 1) as f32;
+        let wide = trail.iter().enumerate().map(|(n, c)| self.crumb_w(c, n + 1 == trail.len(), window)).sum::<f32>() + APART * (trail.len() - 1) as f32;
         // And one over, for the place of the box is rounded.
-        let wide = wide + ways.as_ref().map_or(0.0, |w| self.ways_w(w, window) + 14.0) + 1.0;
+        let wide = wide + ways.as_ref().map_or(0.0, |w| self.ways_w(w, window) + 8.0) + 1.0;
         let back_w = wide.min(right - bar.x - 32.0 - FIELD).max(back_w);
 
         // In the middle of the bar, unless the buttons are in the way of that.
@@ -414,7 +414,7 @@ impl MapView {
         self.paint_trail(trail, ways, bar.x + 16.0, field.x - 16.0, y, window, cx);
     }
 
-    /// The trail as it is drawn: what goes somewhere is a button.
+    /// The trail as it is drawn: each name, and where pressing it goes.
     fn trail(&self) -> Vec<(String, Option<Hot>)> {
         let trail = if self.timeline.is_open() { vec![(self.repo_name.to_string(), Some(Hot::Look(Part::default()))), ("Timeline".to_string(), None)] } else { self.crumbs() };
         let last = trail.len() - 1;
@@ -432,18 +432,17 @@ impl MapView {
         self.pen.width(said, Face::Plain, BODY, window) + 36.0
     }
 
-    /// How wide a name on the trail is. Only a button has an edge for its
-    /// name to stand off from, and only a place under another stands out.
-    fn crumb_w(&self, (name, hot): &(String, Option<Hot>), under: bool, window: &mut Window) -> f32 {
-        let face = if hot.is_none() && under { Face::Strong } else { Face::Plain };
-        self.pen.width(&name.clone().into(), face, BODY, window) + if hot.is_some() { IN * 2.0 } else { 0.0 }
+    /// How wide a name on the trail is, as a button. The last is where the
+    /// reader is, and stands out.
+    fn crumb_w(&self, (name, _): &(String, Option<Hot>), last: bool, window: &mut Window) -> f32 {
+        self.pen.width(&name.clone().into(), if last { Face::Strong } else { Face::Plain }, BODY, window) + IN * 2.0
     }
 
     /// The trail back to the whole map, between `x` and `right`.
     #[allow(clippy::too_many_arguments)]
     fn paint_trail(&mut self, mut trail: Vec<(String, Option<Hot>)>, ways: Option<SharedString>, mut x: f32, right: f32, y: f32, window: &mut Window, cx: &mut App) {
         let ways_w = ways.as_ref().map_or(0.0, |w| self.ways_w(w, window));
-        let right = right - if ways.is_some() { ways_w + 14.0 } else { 0.0 };
+        let right = right - if ways.is_some() { ways_w + 8.0 } else { 0.0 };
         // Where there is no room for all of it, what is left out is the
         // middle, then the start. Where the reader is always stays, and what
         // stands for the rest goes to the last of it.
@@ -452,7 +451,7 @@ impl MapView {
         let room = (right - x).max(0.0);
         let mut first = f32::MAX;
         loop {
-            let wide: Vec<f32> = trail.iter().enumerate().map(|(n, c)| self.crumb_w(c, n > 0, window)).collect();
+            let wide: Vec<f32> = trail.iter().enumerate().map(|(n, c)| self.crumb_w(c, n + 1 == trail.len(), window)).collect();
             let over = wide.iter().sum::<f32>() + APART * (trail.len() - 1) as f32 - room;
             if over <= 0.5 || trail.len() == 1 {
                 break;
@@ -473,20 +472,20 @@ impl MapView {
         }
         let pen = &self.pen;
         let last = trail.len() - 1;
-        let plain = trail[last].1.is_none();
         for (n, (name, hot)) in trail.into_iter().enumerate() {
-            let here = n == last && last > 0;
-            let face = if here && hot.is_none() { Face::Strong } else { Face::Plain };
-            let around = if hot.is_some() { IN * 2.0 } else { 0.0 };
+            let face = if n == last { Face::Strong } else { Face::Plain };
             let most = if n == last { right - x + 0.5 } else if n == 0 { first } else { f32::MAX };
-            let name = pen.fit_middle(&name, face, BODY, (most - around).max(0.0), window);
-            let w = pen.width(&name, face, BODY, window) + around;
+            let name = pen.fit_middle(&name, face, BODY, (most - IN * 2.0).max(0.0), window);
+            let w = pen.width(&name, face, BODY, window) + IN * 2.0;
             let r = Rect { x, y, w, h: BUTTON_H };
+            button(window, &r, hot.is_some() && self.hot_hover == hot, 1.0);
+            if n == last {
+                surface::pick(window, &r, 6.0, 1.0);
+            }
             if let Some(hot) = hot {
-                button(window, &r, self.hot_hover == Some(hot), 1.0);
                 self.hot.push((r, hot));
             }
-            pen.text(&name, face, x + around / 2.0, y + 6.0, BODY, col(if hot.is_some() || n == last { TEXT } else { SOFT }, 1.0), window, cx);
+            pen.text(&name, face, x + IN, y + 6.0, BODY, col(TEXT, 1.0), window, cx);
             x += w;
             if n < last {
                 surface::chevron(window, x + APART / 2.0, y + BUTTON_H / 2.0, false, col(SOFT, 1.0));
@@ -494,7 +493,7 @@ impl MapView {
             }
         }
         if let Some(said) = ways {
-            let r = Rect { x: x + if plain { 14.0 } else { 8.0 }, y, w: ways_w, h: BUTTON_H };
+            let r = Rect { x: x + 8.0, y, w: ways_w, h: BUTTON_H };
             button(window, &r, self.hot_hover == Some(Hot::Ways), 1.0);
             if self.guide.ways_open {
                 surface::pick(window, &r, 6.0, 1.0);

@@ -857,7 +857,7 @@ Not done: the moves have not been watched at full speed by hand. A path opened f
 **Phase 17. Room, and one meaning for a click.** **Built, and checked by tests and by pictures from scripted runs on cal.com, ripgrep, djangoproject.com, the FastAPI template and Recon itself, dark, light and in the smallest window, with clicks and keys sent through the app's own handlers. No model was called. Nobody has used it by hand.** It answers nine faults found by looking through the window again, and four things asked for with them.
 
 - **The search box is in the middle of the bar.** What it finds drops down under it. ⌘F goes to it. A click elsewhere with nothing typed goes where it was aimed.
-- **Each step of the trail is a button**, but for the last, which is where the reader is.
+- **Each step of the trail is a button**, and the last, which is where the reader is, is lit green from its edges as what is picked is.
 - **Nothing is sunk into anything.** Every surface stands on the one under it. The choice between Code and Ask, and those in the settings, are flat words with the chosen one raised.
 - **A line under the map says what is looked at.** What is pointed at or selected is said there in full: its size, what it is for or what it holds, and what can be done with it. The bar has only where the reader is and where they can go.
 - **Routes, Tables and Changes are buttons** over the map, and no longer look like blocks of code.
